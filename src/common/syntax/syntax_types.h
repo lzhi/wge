@@ -38,6 +38,7 @@ enum class SyntaxLang : uint8_t {
   ShellCmd = 4,   // POSIX Shell / PowerShell command injection AST
   Template = 5,   // SSTI (Jinja2 / Twig / SpEL / OGNL / EL / Freemarker / ERB)
   McpJsonRpc = 6, // AI-MCP JSON-RPC 2.0 + Prompt/Tool poisoning structural analyzer
+  SsrfUrl = 7,    // RFC 3986 URL + obfuscated IPv4/IPv6 + cloud IMDS SSRF analyzer
 };
 
 enum class ExecutionContext : uint8_t {
@@ -60,6 +61,7 @@ enum DialectFlag : uint16_t {
   kDialectJinja2 = 1u << 8,
   kDialectSpelOgnl = 1u << 9,
   kDialectMcpJsonRpc = 1u << 10,
+  kDialectRfc3986Url = 1u << 11,
 };
 
 // SQL AST structural flags
@@ -126,6 +128,18 @@ enum McpAstFlag : uint32_t {
   kMcpAstJsonRpcMethodAbuse = 1u << 7,
 };
 
+// SSRF / URL structural flags
+enum SsrfAstFlag : uint32_t {
+  kSsrfAstNone = 0,
+  kSsrfAstDangerousScheme = 1u << 0,
+  kSsrfAstCloudMetadata = 1u << 1,
+  kSsrfAstPrivateOrLoopbackIp = 1u << 2,
+  kSsrfAstObfuscatedIp = 1u << 3,
+  kSsrfAstIpv6Internal = 1u << 4,
+  kSsrfAstUserinfoConfusion = 1u << 5,
+  kSsrfAstInternalHost = 1u << 6,
+};
+
 struct SyntaxEvidence {
   uint32_t offset{0};
   uint32_t length{0};
@@ -185,6 +199,8 @@ constexpr std::string_view langName(SyntaxLang lang) noexcept {
     return "ssti";
   case SyntaxLang::McpJsonRpc:
     return "mcp";
+  case SyntaxLang::SsrfUrl:
+    return "ssrf";
   case SyntaxLang::Any:
   default:
     return "any";

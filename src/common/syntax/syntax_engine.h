@@ -27,6 +27,7 @@
 #include "cmd_ssti_syntax_analyzer.h"
 #include "mcp_syntax_analyzer.h"
 #include "sql_syntax_analyzer.h"
+#include "ssrf_syntax_analyzer.h"
 #include "syntax_types.h"
 #include "xss_syntax_analyzer.h"
 
@@ -103,6 +104,8 @@ public:
       return attachEvasion(CmdSstiSyntaxAnalyzer::analyzeShell(target, cfg));
     case SyntaxLang::Template:
       return attachEvasion(CmdSstiSyntaxAnalyzer::analyzeTemplate(target, cfg));
+    case SyntaxLang::SsrfUrl:
+      return attachEvasion(SsrfSyntaxAnalyzer::analyze(target, cfg));
     case SyntaxLang::Any:
     default: {
       SyntaxVerdict best = attachEvasion(SqlSyntaxAnalyzer::analyzeInjection(target, cfg));
@@ -115,6 +118,7 @@ public:
       pick(attachEvasion(XssSyntaxAnalyzer::analyze(target, cfg)));
       pick(attachEvasion(CmdSstiSyntaxAnalyzer::analyzeShell(target, cfg)));
       pick(attachEvasion(CmdSstiSyntaxAnalyzer::analyzeTemplate(target, cfg)));
+      pick(attachEvasion(SsrfSyntaxAnalyzer::analyze(target, cfg)));
       pick(McpSyntaxAnalyzer::analyze(bounded, cfg));
       return best;
     }

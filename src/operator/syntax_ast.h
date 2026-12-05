@@ -139,6 +139,8 @@ public:
     } else if (iequals(lang_part, "mcp") || iequals(lang_part, "jsonrpc") ||
                iequals(lang_part, "prompt")) {
       spec.lang_ = SyntaxLang::McpJsonRpc;
+    } else if (iequals(lang_part, "ssrf") || iequals(lang_part, "url")) {
+      spec.lang_ = SyntaxLang::SsrfUrl;
     } else {
       spec.valid_ = false;
       return spec;

@@ -29,6 +29,10 @@
 #include <vector>
 
 #include "auto_canonicalize.h"
+#include "field_contract.h"
+#include "syntax/cmd_ssti_syntax_analyzer.h"
+#include "syntax/mcp_syntax_analyzer.h"
+#include "syntax/ssrf_syntax_analyzer.h"
 
 namespace Wge {
 namespace Common {
@@ -39,6 +43,10 @@ enum class ThreatCategory : uint8_t {
   Xss = 2,
   CmdInjection = 3,
   PathTraversal = 4,
+  Ssti = 5,
+  Ssrf = 6,
+  PromptInjection = 7,
+  McpToolAbuse = 8,
 };
 
 enum SqliSignal : uint32_t {
@@ -116,6 +124,10 @@ struct SemanticResult {
   CategoryScore xss{ThreatCategory::Xss, 0, 0, {}};
   CategoryScore cmd_injection{ThreatCategory::CmdInjection, 0, 0, {}};
   CategoryScore path_traversal{ThreatCategory::PathTraversal, 0, 0, {}};
+  CategoryScore ssti{ThreatCategory::Ssti, 0, 0, {}};
+  CategoryScore ssrf{ThreatCategory::Ssrf, 0, 0, {}};
+  CategoryScore prompt_injection{ThreatCategory::PromptInjection, 0, 0, {}};
+  CategoryScore mcp_tool_abuse{ThreatCategory::McpToolAbuse, 0, 0, {}};
 };
 
 struct SemanticScorerConfig {
@@ -170,20 +182,100 @@ public:
     scoreXss(text, lower, out.canonicalize_flags, out.xss);
     scoreCmd(text, lower, has_evasion, out.cmd_injection);
     scorePath(raw_slice, lower, out.canonicalize_flags, out.path_traversal);
+    scoreExtendedDomains(raw_slice, text, out);
 
-    const std::array<const CategoryScore*, 4> cats = {&out.sqli, &out.xss, &out.cmd_injection,
-                                                      &out.path_traversal};
+    recomputeTop(out);
+    return out;
+  }
+
+  /**
+   * FieldType-aware micro-semantic scoring:
+   * - FreeText (comments/Markdown): damps noisy SQL/CMDi lexical hits without evasion so
+   *   prose stays low-score while preserving XSS/SSTI/SSRF sensitivity.
+   * - CodeOrPrompt (LLM messages / source code): suppresses traditional SQL/XSS/CMDi/LFI
+   *   lexical noise and focuses on PromptInjection / McpToolAbuse / SSRF.
+   */
+  static SemanticResult scoreWithContext(std::string_view raw_input, FieldType field_type,
+                                         const SemanticScorerConfig& config = {}) {
+    SemanticResult out = score(raw_input, config);
+    if (field_type == FieldType::FreeText) {
+      if (out.canonicalize_layers == 0) {
+        out.sqli.score = static_cast<uint8_t>(out.sqli.score / 2u);
+        out.cmd_injection.score = static_cast<uint8_t>(out.cmd_injection.score / 2u);
+      }
+      recomputeTop(out);
+    } else if (field_type == FieldType::CodeOrPrompt) {
+      out.sqli.score = 0;
+      out.xss.score = 0;
+      out.cmd_injection.score = 0;
+      out.path_traversal.score = 0;
+      out.ssti.score = 0;
+      recomputeTop(out);
+    }
+    return out;
+  }
+
+private:
+  static void recomputeTop(SemanticResult& out) noexcept {
+    out.max_score = 0;
+    out.top_category = ThreatCategory::None;
+    const std::array<const CategoryScore*, 8> cats = {
+        &out.sqli, &out.xss, &out.cmd_injection, &out.path_traversal,
+        &out.ssti, &out.ssrf, &out.prompt_injection, &out.mcp_tool_abuse};
     for (const CategoryScore* c : cats) {
       if (c->score > out.max_score) {
         out.max_score = c->score;
         out.top_category = c->category;
       }
     }
-
-    return out;
   }
 
-private:
+  static void scoreExtendedDomains(std::string_view raw_slice, std::string_view canonical_text,
+                                   SemanticResult& out) {
+    // 5. SSTI (Jinja2 / SpEL / OGNL / Freemarker / Log4j)
+    {
+      const auto v = Syntax::CmdSstiSyntaxAnalyzer::analyzeTemplate(canonical_text);
+      if (v.confidence > 0) {
+        out.ssti.score = v.confidence;
+        out.ssti.signals_mask = v.ast_flags;
+        for (uint8_t i = 0; i < v.evidence_count; ++i) {
+          out.ssti.addSignal(v.evidence[i].flag, v.evidence[i].offset, v.evidence[i].length);
+        }
+      }
+    }
+    // 6. SSRF (RFC 3986 URL + obfuscated IPv4/IPv6 + cloud IMDS)
+    {
+      const auto v = Syntax::SsrfSyntaxAnalyzer::analyze(canonical_text);
+      if (v.confidence > 0) {
+        out.ssrf.score = v.confidence;
+        out.ssrf.signals_mask = v.ast_flags;
+        for (uint8_t i = 0; i < v.evidence_count; ++i) {
+          out.ssrf.addSignal(v.evidence[i].flag, v.evidence[i].offset, v.evidence[i].length);
+        }
+      }
+    }
+    // 7 & 8. AI Prompt Injection & MCP Tool Abuse (inspect raw bytes so UTF-8 stego survives)
+    {
+      const auto v = Syntax::McpSyntaxAnalyzer::analyze(raw_slice);
+      if (v.confidence > 0) {
+        const uint32_t prompt_mask =
+            v.ast_flags & (Syntax::kMcpAstZeroWidthStego | Syntax::kMcpAstRoleDelimiterInject |
+                           Syntax::kMcpAstInstructionOverride);
+        const uint32_t mcp_mask =
+            v.ast_flags & (Syntax::kMcpAstToolPoisoning | Syntax::kMcpAstToolArgSsrf |
+                           Syntax::kMcpAstToolArgTraversal | Syntax::kMcpAstCredentialExfil |
+                           Syntax::kMcpAstJsonRpcMethodAbuse);
+        if (prompt_mask != 0) {
+          out.prompt_injection.score = v.confidence;
+          out.prompt_injection.signals_mask = prompt_mask;
+        }
+        if (mcp_mask != 0) {
+          out.mcp_tool_abuse.score = v.confidence;
+          out.mcp_tool_abuse.signals_mask = mcp_mask;
+        }
+      }
+    }
+  }
   static inline char toLowerAscii(char c) noexcept {
     const unsigned char u = static_cast<unsigned char>(c);
     return (u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : c;

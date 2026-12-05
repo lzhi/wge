@@ -50,6 +50,10 @@ public:
     Xss = 2,
     CmdInjection = 3,
     PathTraversal = 4,
+    Ssti = 5,
+    Ssrf = 6,
+    PromptInjection = 7,
+    McpToolAbuse = 8,
   };
 
   struct ParsedSpec {
@@ -148,6 +152,14 @@ public:
       spec.target_ = TargetCategory::CmdInjection;
     } else if (cat == "lfi" || cat == "path" || cat == "pathtraversal") {
       spec.target_ = TargetCategory::PathTraversal;
+    } else if (cat == "ssti" || cat == "template") {
+      spec.target_ = TargetCategory::Ssti;
+    } else if (cat == "ssrf" || cat == "url") {
+      spec.target_ = TargetCategory::Ssrf;
+    } else if (cat == "prompt" || cat == "promptinjection" || cat == "jailbreak") {
+      spec.target_ = TargetCategory::PromptInjection;
+    } else if (cat == "mcp" || cat == "toolabuse") {
+      spec.target_ = TargetCategory::McpToolAbuse;
     } else {
       spec.valid_ = false;
       return spec;
@@ -174,6 +186,14 @@ public:
       return "cmdi";
     case Common::ThreatCategory::PathTraversal:
       return "lfi";
+    case Common::ThreatCategory::Ssti:
+      return "ssti";
+    case Common::ThreatCategory::Ssrf:
+      return "ssrf";
+    case Common::ThreatCategory::PromptInjection:
+      return "prompt";
+    case Common::ThreatCategory::McpToolAbuse:
+      return "mcp";
     case Common::ThreatCategory::None:
     default:
       return "none";
@@ -214,6 +234,18 @@ public:
             case Common::ThreatCategory::PathTraversal:
               signals_mask = res.path_traversal.signals_mask;
               break;
+            case Common::ThreatCategory::Ssti:
+              signals_mask = res.ssti.signals_mask;
+              break;
+            case Common::ThreatCategory::Ssrf:
+              signals_mask = res.ssrf.signals_mask;
+              break;
+            case Common::ThreatCategory::PromptInjection:
+              signals_mask = res.prompt_injection.signals_mask;
+              break;
+            case Common::ThreatCategory::McpToolAbuse:
+              signals_mask = res.mcp_tool_abuse.signals_mask;
+              break;
             case Common::ThreatCategory::None:
             default:
               signals_mask = 0;
@@ -239,6 +271,26 @@ public:
             score = res.path_traversal.score;
             signals_mask = res.path_traversal.signals_mask;
             matched_cat = Common::ThreatCategory::PathTraversal;
+            break;
+          case TargetCategory::Ssti:
+            score = res.ssti.score;
+            signals_mask = res.ssti.signals_mask;
+            matched_cat = Common::ThreatCategory::Ssti;
+            break;
+          case TargetCategory::Ssrf:
+            score = res.ssrf.score;
+            signals_mask = res.ssrf.signals_mask;
+            matched_cat = Common::ThreatCategory::Ssrf;
+            break;
+          case TargetCategory::PromptInjection:
+            score = res.prompt_injection.score;
+            signals_mask = res.prompt_injection.signals_mask;
+            matched_cat = Common::ThreatCategory::PromptInjection;
+            break;
+          case TargetCategory::McpToolAbuse:
+            score = res.mcp_tool_abuse.score;
+            signals_mask = res.mcp_tool_abuse.signals_mask;
+            matched_cat = Common::ThreatCategory::McpToolAbuse;
             break;
           }
 
