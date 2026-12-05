@@ -1,0 +1,112 @@
+// Copyright (c) 2024-2026 Stone Rhino and contributors.
+// MIT License (http://opensource.org/licenses/MIT)
+syntax = "proto3";
+
+package stonerhino.wge.explain.v1;
+
+option go_package = "github.com/stone-rhino/wge/proto/explain/v1;explainv1";
+
+// Machine-readable forensic ExplainRecord emitted by WGE on the cold path
+// (Block / GrayZone / ShadowAudit / FullTrace) and consumed by the independent
+// Stone Rhino Visualization, Alerting, and LLM-Narrative Platform.
+// Contains ZERO UI prose or i18n strings; all codes map cleanly in the control plane.
+
+message ThreatTaxonomy {
+  uint32 cwe_id = 1;
+  string owasp_code = 2;     // e.g. "A03:2021", "API1:2023", "LLM01:2025"
+  string mitre_tid = 3;      // e.g. "T1190", "T1059.004", "T1552.005"
+  string attack_family = 4;  // e.g. "sqli", "ssrf", "nosqli", "xxe", "mcp_prompt"
+}
+
+message DecodeLineageStep {
+  uint32 layer = 1;
+  string transform_name = 2; // "urlDecode", "htmlEntityDecode", "mysqlVersionedComment"...
+  uint32 input_len = 3;
+  uint32 output_len = 4;
+  uint32 flags = 5;
+  string preview_redacted = 6;
+}
+
+message ScoreContribution {
+  string source = 1;         // Tier0Contract / Tier2Rule / Tier2SyntaxAst / AntiFpSuppression / Tier4L2Model
+  int32 raw_score = 2;
+  int32 weighted_delta = 3;  // Signed: negative for Anti-FP suppression
+  uint32 weight_pct = 4;
+  string detail_code = 5;
+}
+
+message EvidenceAtom {
+  string source = 1;
+  uint64 rule_id = 2;
+  string signal_code = 3;    // e.g. "sql.ast.versioned_comment", "ssrf.ast.cloud_metadata"
+  uint32 signal_flag_bit = 4;
+  uint32 canonical_offset = 5;
+  uint32 canonical_length = 6;
+  string snippet_redacted = 7;
+  ThreatTaxonomy taxonomy = 8;
+}
+
+message CounterfactualInfo {
+  bool would_have_blocked_without_anti_fp = 1;
+  bool would_have_passed_without_session_boost = 2;
+  int32 distance_to_block_threshold = 3;
+}
+
+message PayloadFingerprint {
+  uint32 raw_bytes = 1;
+  uint32 canonical_bytes = 2;
+  uint32 shannon_entropy_x100 = 3;
+  uint32 non_ascii_ratio_pct = 4;
+  uint32 special_char_ratio_pct = 5;
+  uint64 fnv1a_64_hash = 6;
+}
+
+message EngineCrossMatrix {
+  uint32 contract_verdict = 1;
+  bool tier1_cve_hit = 2;
+  uint32 rule_anomaly_score = 3;
+  string syntax_lang = 4;
+  string syntax_context = 5;
+  uint32 syntax_confidence = 6;
+  uint32 syntax_dialect_mask = 7;
+  uint32 syntax_evasion_depth = 8;
+  uint32 l1_max_score = 9;
+  bool l2_called = 10;
+  float l2_malicious_prob = 11;
+  string l2_action = 12;
+}
+
+message ExplainRecord {
+  uint32 schema_version = 1;
+  uint64 engine_snapshot_version = 2;
+  string request_id = 3;
+  string route_id = 4;
+  string protocol = 5;
+  string field_name = 6;
+  string field_type = 7;
+  uint64 matched_rule_id = 8;
+
+  string final_action = 9;         // "ALLOW" | "BLOCK" | "CHALLENGE" | "REDACT"
+  string tri_route = 10;           // "PassFast" | "GrayZoneEscalateL2" | "BlockHighConfidence" | "ShadowAudit"
+  uint32 l1_fused_score = 11;
+  bool short_circuited = 12;
+  bool anti_fp_capped = 13;
+  bool l2_escalated = 14;
+  bool l2_fallback_used = 15;
+  bool budget_exhausted = 16;
+  bool redacted = 17;
+  uint32 reason_flags = 18;
+  string primary_reason_code = 19;
+
+  CounterfactualInfo counterfactuals = 20;
+  EngineCrossMatrix cross_matrix = 21;
+  PayloadFingerprint fingerprint = 22;
+
+  repeated DecodeLineageStep decode_lineage = 23;
+  repeated ScoreContribution score_ledger = 24;
+  repeated EvidenceAtom evidence = 25;
+  repeated string evasion_codes = 26;
+  repeated string remediation_hint_codes = 27;
+  repeated string redacted_categories = 28;
+  uint32 total_eval_us = 29;
+}

@@ -219,6 +219,10 @@ public:
       if (combined >= cfg.block_threshold) {
         combined = cfg.anti_fp_gray_cap;
         out.reason_flags |= kReasonAntiFpCappedToGray;
+      } else if (rule_part >= cfg.block_threshold) {
+        // Standalone rule engine would have blocked (>= threshold), but AST PureData + fusion
+        // held the request inside Gray Zone for L2 verification instead of false-blocking!
+        out.reason_flags |= kReasonAntiFpCappedToGray;
       }
     }
 
