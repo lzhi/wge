@@ -9,6 +9,7 @@ file(GLOB local_source
   re2/*.cc
   literal_match/*.h
   literal_match/*.cc
+  syntax/*.h
 )
 
 

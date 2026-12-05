@@ -1,0 +1,283 @@
+/**
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
+ *
+ * MIT License (http://opensource.org/licenses/MIT)
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ * associated documentation files (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ * sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or
+ * substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ * NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+namespace Wge {
+namespace Common {
+namespace Syntax {
+
+enum class SyntaxLang : uint8_t {
+  Any = 0,
+  Sql = 1,        // Web SQL injection (multi-context breakout AST)
+  DbSql = 2,      // DB Proxy full-SQL structural audit (exfil/priv-esc/schema dump)
+  HtmlJs = 3,     // XSS (HTML5 tokenizer state machine + lightweight JS lexer)
+  ShellCmd = 4,   // POSIX Shell / PowerShell command injection AST
+  Template = 5,   // SSTI (Jinja2 / Twig / SpEL / OGNL / EL / Freemarker / ERB)
+  McpJsonRpc = 6, // AI-MCP JSON-RPC 2.0 + Prompt/Tool poisoning structural analyzer
+};
+
+enum class ExecutionContext : uint8_t {
+  PureData = 0,          // Benign literal/prose; no syntax breakout
+  SuspiciousExpr = 1,    // Suspicious primitives without complete breakout (gray zone)
+  ConfirmedBreakout = 2, // Verified context escape + executable AST subtree (high confidence)
+  BulkDataExfil = 3,     // Valid SQL/MCP syntax with high-risk bulk exfil/destructive semantics
+};
+
+enum DialectFlag : uint16_t {
+  kDialectNone = 0,
+  kDialectAnsiSql = 1u << 0,
+  kDialectMySql = 1u << 1,
+  kDialectPostgres = 1u << 2,
+  kDialectMsSql = 1u << 3,
+  kDialectOracle = 1u << 4,
+  kDialectHtml5 = 1u << 5,
+  kDialectJs = 1u << 6,
+  kDialectPosixShell = 1u << 7,
+  kDialectJinja2 = 1u << 8,
+  kDialectSpelOgnl = 1u << 9,
+  kDialectMcpJsonRpc = 1u << 10,
+};
+
+// SQL AST structural flags
+enum SqlAstFlag : uint32_t {
+  kSqlAstNone = 0,
+  kSqlAstQuoteBreakout = 1u << 0,
+  kSqlAstTautology = 1u << 1,
+  kSqlAstUnionSelect = 1u << 2,
+  kSqlAstStackedQuery = 1u << 3,
+  kSqlAstSubquery = 1u << 4,
+  kSqlAstTimeBlind = 1u << 5,
+  kSqlAstErrorBased = 1u << 6,
+  kSqlAstSchemaProbe = 1u << 7,
+  kSqlAstFileIo = 1u << 8,
+  kSqlAstOrderGroupHaving = 1u << 9,
+  kSqlAstCommentEvasion = 1u << 10,
+  kSqlAstVersionedComment = 1u << 11,
+  kSqlAstDollarQuote = 1u << 12,
+  kSqlAstHexOrCharObfuscation = 1u << 13,
+  kSqlAstBulkExfil = 1u << 14,
+  kSqlAstDestructiveDdl = 1u << 15,
+};
+
+// XSS / HTML5 / JS AST structural flags
+enum XssAstFlag : uint32_t {
+  kXssAstNone = 0,
+  kXssAstExecutableTag = 1u << 0,
+  kXssAstEventHandler = 1u << 1,
+  kXssAstAttrBreakout = 1u << 2,
+  kXssAstDangerousUri = 1u << 3,
+  kXssAstJsBreakout = 1u << 4,
+  kXssAstJsSink = 1u << 5,
+  kXssAstSvgMathVector = 1u << 6,
+  kXssAstMetaStyleVector = 1u << 7,
+  kXssAstSchemeObfuscation = 1u << 8,
+  kXssAstTemplateLiteralExec = 1u << 9,
+};
+
+// Shell / SSTI AST structural flags
+enum CmdSstiAstFlag : uint32_t {
+  kCmdAstNone = 0,
+  kCmdAstChainedExec = 1u << 0,
+  kCmdAstSubshell = 1u << 1,
+  kCmdAstIfsObfuscation = 1u << 2,
+  kCmdAstReverseShell = 1u << 3,
+  kCmdAstSensitiveTarget = 1u << 4,
+  kCmdAstEncodedPipeExec = 1u << 5,
+  kSstiAstReflectionChain = 1u << 6,
+  kSstiAstCodeExec = 1u << 7,
+  kSstiAstArithmeticProbe = 1u << 8,
+  kSstiAstJavaRuntime = 1u << 9,
+};
+
+// AI-MCP / JSON-RPC structural flags
+enum McpAstFlag : uint32_t {
+  kMcpAstNone = 0,
+  kMcpAstZeroWidthStego = 1u << 0,
+  kMcpAstRoleDelimiterInject = 1u << 1,
+  kMcpAstInstructionOverride = 1u << 2,
+  kMcpAstToolPoisoning = 1u << 3,
+  kMcpAstToolArgSsrf = 1u << 4,
+  kMcpAstToolArgTraversal = 1u << 5,
+  kMcpAstCredentialExfil = 1u << 6,
+  kMcpAstJsonRpcMethodAbuse = 1u << 7,
+};
+
+struct SyntaxEvidence {
+  uint32_t offset{0};
+  uint32_t length{0};
+  uint32_t flag{0};
+};
+
+struct SyntaxConfig {
+  size_t max_input_bytes{8192};
+  uint16_t max_tokens{256};
+  uint8_t max_recursion_depth{16};
+  bool enable_auto_canonicalize{true};
+};
+
+/**
+ * Stack-allocated, zero-heap-allocation verdict returned by all WGE Syntax AST analyzers.
+ */
+struct SyntaxVerdict {
+  SyntaxLang lang{SyntaxLang::Sql};
+  ExecutionContext context{ExecutionContext::PureData};
+  uint8_t confidence{0}; // 0..100
+  uint16_t dialect_mask{kDialectNone};
+  uint32_t ast_flags{0};
+  uint8_t evasion_depth{0};
+  uint16_t tokens_consumed{0};
+  bool budget_exhausted{false};
+  uint8_t evidence_count{0};
+  std::array<SyntaxEvidence, 8> evidence{};
+
+  void addFlag(uint32_t flag, uint32_t offset = 0, uint32_t length = 0) noexcept {
+    ast_flags |= flag;
+    if (evidence_count < evidence.size()) {
+      evidence[evidence_count++] = SyntaxEvidence{offset, length, flag};
+    }
+  }
+
+  [[nodiscard]] constexpr bool isBreakout() const noexcept {
+    return context == ExecutionContext::ConfirmedBreakout ||
+           context == ExecutionContext::BulkDataExfil;
+  }
+
+  [[nodiscard]] constexpr bool isSuspiciousOrWorse() const noexcept {
+    return context != ExecutionContext::PureData;
+  }
+};
+
+constexpr std::string_view langName(SyntaxLang lang) noexcept {
+  switch (lang) {
+  case SyntaxLang::Sql:
+    return "sql";
+  case SyntaxLang::DbSql:
+    return "db_sql";
+  case SyntaxLang::HtmlJs:
+    return "xss";
+  case SyntaxLang::ShellCmd:
+    return "cmd";
+  case SyntaxLang::Template:
+    return "ssti";
+  case SyntaxLang::McpJsonRpc:
+    return "mcp";
+  case SyntaxLang::Any:
+  default:
+    return "any";
+  }
+}
+
+constexpr std::string_view contextName(ExecutionContext ctx) noexcept {
+  switch (ctx) {
+  case ExecutionContext::ConfirmedBreakout:
+    return "breakout";
+  case ExecutionContext::BulkDataExfil:
+    return "exfil";
+  case ExecutionContext::SuspiciousExpr:
+    return "suspicious";
+  case ExecutionContext::PureData:
+  default:
+    return "data";
+  }
+}
+
+namespace detail {
+
+[[nodiscard]] constexpr char toLowerAscii(char c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+[[nodiscard]] constexpr bool isAsciiAlpha(char c) noexcept {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+[[nodiscard]] constexpr bool isAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
+
+[[nodiscard]] constexpr bool isAsciiHex(char c) noexcept {
+  return isAsciiDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+[[nodiscard]] constexpr bool isAsciiAlnum(char c) noexcept {
+  return isAsciiAlpha(c) || isAsciiDigit(c);
+}
+
+[[nodiscard]] constexpr bool isAsciiSpace(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+[[nodiscard]] constexpr bool iequals(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (toLowerAscii(a[i]) != toLowerAscii(b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr bool istartsWith(std::string_view haystack,
+                                         std::string_view prefix) noexcept {
+  if (haystack.size() < prefix.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < prefix.size(); ++i) {
+    if (toLowerAscii(haystack[i]) != toLowerAscii(prefix[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] inline bool icontains(std::string_view haystack, std::string_view needle) noexcept {
+  if (needle.empty() || haystack.size() < needle.size()) {
+    return false;
+  }
+  const char first = toLowerAscii(needle[0]);
+  const size_t limit = haystack.size() - needle.size();
+  for (size_t i = 0; i <= limit; ++i) {
+    if (toLowerAscii(haystack[i]) == first) {
+      bool match = true;
+      for (size_t j = 1; j < needle.size(); ++j) {
+        if (toLowerAscii(haystack[i + j]) != toLowerAscii(needle[j])) {
+          match = false;
+          break;
+        }
+      }
+      if (match) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+} // namespace detail
+} // namespace Syntax
+} // namespace Common
+} // namespace Wge

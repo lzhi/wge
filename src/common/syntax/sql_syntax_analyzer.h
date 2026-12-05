@@ -1,0 +1,1125 @@
+/**
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
+ *
+ * MIT License (http://opensource.org/licenses/MIT)
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ * associated documentation files (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ * sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or
+ * substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ * NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+#include "syntax_types.h"
+
+namespace Wge {
+namespace Common {
+namespace Syntax {
+
+/**
+ * Dialect-aware, zero-heap-allocation SQL Lexer + Bounded Recursive-Descent AST Analyzer.
+ *
+ * Supports two production modes:
+ * 1. analyzeInjection(): Web/API SQL injection detection across unquoted, single-quoted,
+ *    double-quoted, and dollar-quoted host contexts. Strictly distinguishes data literals and
+ *    English prose ("select the best option or update settings", "O'Brien") from real context
+ *    breakout + executable SQL AST subtrees (tautologies, UNION SELECT, stacked DDL/DML,
+ *    subqueries, time-blind / error-based / schema-probe payloads, MySQL conditional comment evasion).
+ * 2. analyzeFullSql(): DB-Proxy full SQL statement audit (unbounded bulk SELECT *, missing WHERE
+ *    on DELETE/UPDATE, schema dumps, file I/O, privilege escalation, stacked queries).
+ */
+class SqlSyntaxAnalyzer final {
+public:
+  enum class TokKind : uint8_t {
+    Eof = 0,
+    Ident,
+    Number,
+    HexLiteral,
+    StringSingle,
+    StringDouble,
+    StringDollar,
+    OpCompare, // =, !=, <>, <=>, <, >, <=, >=
+    OpArith,   // +, -, *, /, %, ^, ~
+    OpConcat,     // ||
+    OpLogicalAnd, // &&
+    OpBitwise,    // &, |
+    LParen,
+    RParen,
+    Comma,
+    Semicolon,
+    Dot,
+    CommentEol, // -- or #
+    // Key SQL keywords
+    KwSelect,
+    KwUnion,
+    KwFrom,
+    KwWhere,
+    KwAnd,
+    KwOr,
+    KwXor,
+    KwNot,
+    KwLike,
+    KwIn,
+    KwExists,
+    KwBetween,
+    KwIs,
+    KwNull,
+    KwTrue,
+    KwFalse,
+    KwOrder,
+    KwGroup,
+    KwBy,
+    KwHaving,
+    KwLimit,
+    KwOffset,
+    KwTop,
+    KwFetch,
+    KwInto,
+    KwOutfile,
+    KwDumpfile,
+    KwAll,
+    KwDistinct,
+    KwCase,
+    KwWhen,
+    KwThen,
+    KwElse,
+    KwEnd,
+    KwAs,
+    KwDmlWrite, // INSERT, UPDATE, DELETE, REPLACE, MERGE
+    KwDdl,      // DROP, ALTER, CREATE, TRUNCATE, GRANT, REVOKE
+    KwExec,     // EXEC, EXECUTE, CALL, DECLARE, WAITFOR, DELAY, COPY
+    KwFuncTime, // SLEEP, PG_SLEEP, BENCHMARK, DBMS_PIPE, DBMS_LOCK, RANDOMBLOB
+    KwFuncErr,  // EXTRACTVALUE, UPDATEXML, EXP, FLOOR, GTID_SUBSET, CONVERT, CAST
+    KwFuncStr,  // CHAR, CHR, CONCAT, CONCAT_WS, GROUP_CONCAT, SUBSTRING, SUBSTR, ASCII, ORD,
+                // LOAD_FILE, VERSION, USER, DATABASE, CURRENT_USER, SYSTEM_USER
+    KwSchema,   // INFORMATION_SCHEMA, PG_CATALOG, PG_SHADOW, SQLITE_MASTER, SYS, ALL_TABLES
+  };
+
+  struct Token {
+    TokKind kind{TokKind::Eof};
+    uint32_t offset{0};
+    uint32_t length{0};
+    bool after_comment{false};
+  };
+
+  struct TokenStream {
+    std::array<Token, 256> tokens{};
+    uint16_t count{0};
+    uint16_t dialect_mask{kDialectAnsiSql};
+    uint8_t evasion_depth{0};
+    uint32_t lex_flags{kSqlAstNone};
+    bool truncated{false};
+  };
+
+public:
+  /**
+   * Analyze a Web/API parameter value for SQL injection across host contexts.
+   * Zero heap allocation.
+   */
+  [[nodiscard]] static SyntaxVerdict analyzeInjection(std::string_view raw,
+                                                      const SyntaxConfig& cfg = {}) noexcept {
+    SyntaxVerdict best;
+    best.lang = SyntaxLang::Sql;
+    if (raw.empty()) {
+      return best;
+    }
+
+    const std::string_view input =
+        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+
+    // Ultra-fast benign pre-gate: if no SQL structural/operator byte and no keyword trigger, bail.
+    if (!hasSqlTrigger(input)) {
+      return best;
+    }
+
+    // Mode 1: Direct / unquoted numeric or identifier context.
+    evaluateContext(input, 0, false, false, cfg, best);
+
+    // Mode 2: Single-quoted host string breakout.
+    // Find the first unescaped single quote that could close a host '...' literal.
+    if (const size_t sq = findBreakoutQuote(input, '\''); sq != std::string_view::npos) {
+      SyntaxVerdict v;
+      v.lang = SyntaxLang::Sql;
+      evaluateContext(input, sq + 1, true, false, cfg, v);
+      if (v.confidence > best.confidence ||
+          (v.confidence == best.confidence && v.isBreakout() && !best.isBreakout())) {
+        best = v;
+      }
+    }
+
+    // Mode 3: Double-quoted host string breakout.
+    if (const size_t dq = findBreakoutQuote(input, '"'); dq != std::string_view::npos) {
+      SyntaxVerdict v;
+      v.lang = SyntaxLang::Sql;
+      evaluateContext(input, dq + 1, true, false, cfg, v);
+      if (v.confidence > best.confidence ||
+          (v.confidence == best.confidence && v.isBreakout() && !best.isBreakout())) {
+        best = v;
+      }
+    }
+
+    // Mode 4: PostgreSQL dollar-quoted breakout ($$...$$ or $tag$...$tag$).
+    if (const size_t dd = input.find("$$"); dd != std::string_view::npos) {
+      SyntaxVerdict v;
+      v.lang = SyntaxLang::Sql;
+      v.dialect_mask |= kDialectPostgres;
+      evaluateContext(input, dd + 2, true, true, cfg, v);
+      if (v.confidence > best.confidence) {
+        best = v;
+      }
+    }
+
+    return best;
+  }
+
+  /**
+   * Analyze a full SQL statement (for Stone Rhino DB Inline Proxy).
+   * Distinguishes legitimate filtered queries from bulk exfiltration, schema dumps, file I/O,
+   * privilege escalation, and stacked/tautology attacks.
+   */
+  [[nodiscard]] static SyntaxVerdict analyzeFullSql(std::string_view raw,
+                                                    const SyntaxConfig& cfg = {}) noexcept {
+    SyntaxVerdict verdict;
+    verdict.lang = SyntaxLang::DbSql;
+    if (raw.empty()) {
+      return verdict;
+    }
+
+    const std::string_view input =
+        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    TokenStream ts;
+    tokenize(input, 0, cfg, ts);
+    verdict.tokens_consumed = ts.count;
+    verdict.dialect_mask = ts.dialect_mask;
+    verdict.evasion_depth = ts.evasion_depth;
+    verdict.budget_exhausted = ts.truncated;
+    if (ts.lex_flags != kSqlAstNone) {
+      verdict.ast_flags |= ts.lex_flags;
+    }
+
+    if (ts.count == 0) {
+      return verdict;
+    }
+
+    bool has_select = false;
+    bool has_select_star = false;
+    bool has_from = false;
+    bool has_where = false;
+    bool has_limit = false;
+    bool has_delete_or_update = false;
+    bool has_union_select = false;
+    uint8_t statement_count = 1;
+    uint8_t score = 0;
+
+    for (uint16_t i = 0; i < ts.count; ++i) {
+      const Token& tok = ts.tokens[i];
+      const std::string_view lex = tokenText(input, tok);
+
+      switch (tok.kind) {
+      case TokKind::KwSelect:
+        has_select = true;
+        if (i + 1 < ts.count && ts.tokens[i + 1].kind == TokKind::OpArith &&
+            tokenText(input, ts.tokens[i + 1]) == "*") {
+          has_select_star = true;
+        }
+        break;
+      case TokKind::KwFrom:
+        has_from = true;
+        break;
+      case TokKind::KwWhere:
+        has_where = true;
+        break;
+      case TokKind::KwLimit:
+      case TokKind::KwTop:
+      case TokKind::KwFetch:
+        has_limit = true;
+        break;
+      case TokKind::KwDmlWrite:
+        if (detail::iequals(lex, "delete") || detail::iequals(lex, "update")) {
+          has_delete_or_update = true;
+        }
+        break;
+      case TokKind::KwDdl:
+        verdict.addFlag(kSqlAstDestructiveDdl, tok.offset, tok.length);
+        score = std::max<uint8_t>(score, 85);
+        break;
+      case TokKind::KwSchema:
+        verdict.addFlag(kSqlAstSchemaProbe, tok.offset, tok.length);
+        score = std::max<uint8_t>(score, 88);
+        break;
+      case TokKind::KwOutfile:
+      case TokKind::KwDumpfile:
+        verdict.addFlag(kSqlAstFileIo, tok.offset, tok.length);
+        score = std::max<uint8_t>(score, 95);
+        break;
+      case TokKind::KwFuncStr:
+        if (detail::iequals(lex, "load_file")) {
+          verdict.addFlag(kSqlAstFileIo, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, 95);
+        }
+        break;
+      case TokKind::KwExec:
+        if (detail::iequals(lex, "copy") && detail::icontains(input, "program")) {
+          verdict.addFlag(kSqlAstFileIo, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, 95);
+        } else if (detail::iequals(lex, "exec") || detail::iequals(lex, "execute")) {
+          if (detail::icontains(input, "xp_cmdshell") || detail::icontains(input, "sp_oacreate")) {
+            verdict.addFlag(kSqlAstFileIo, tok.offset, tok.length);
+            score = std::max<uint8_t>(score, 98);
+          }
+        }
+        break;
+      case TokKind::KwUnion:
+        if (i + 1 < ts.count && (ts.tokens[i + 1].kind == TokKind::KwSelect ||
+                                 (i + 2 < ts.count &&
+                                  (ts.tokens[i + 1].kind == TokKind::KwAll ||
+                                   ts.tokens[i + 1].kind == TokKind::KwDistinct) &&
+                                  ts.tokens[i + 2].kind == TokKind::KwSelect))) {
+          has_union_select = true;
+        }
+        break;
+      case TokKind::Semicolon:
+        if (i + 1 < ts.count && ts.tokens[i + 1].kind != TokKind::CommentEol) {
+          ++statement_count;
+        }
+        break;
+      default:
+        break;
+      }
+
+      // Check for SQL tautology inside WHERE clause (e.g. WHERE user='a' OR 1=1).
+      if (has_where && (tok.kind == TokKind::KwOr || tok.kind == TokKind::OpConcat)) {
+        uint16_t pos = static_cast<uint16_t>(i + 1);
+        if (parseBooleanTautology(input, ts, pos, 0, cfg.max_recursion_depth)) {
+          verdict.addFlag(kSqlAstTautology, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, 92);
+        }
+      }
+    }
+
+    if (statement_count > 1) {
+      verdict.addFlag(kSqlAstStackedQuery, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 85);
+    }
+
+    // Unbounded SELECT * FROM <table> without WHERE or LIMIT -> bulk exfiltration.
+    if (has_select && has_select_star && has_from && !has_where && !has_limit) {
+      verdict.addFlag(kSqlAstBulkExfil, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 80);
+    }
+
+    // DELETE / UPDATE without WHERE -> destructive bulk mutation.
+    if (has_delete_or_update && !has_where) {
+      verdict.addFlag(kSqlAstDestructiveDdl, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 85);
+    }
+
+    if (has_union_select && (verdict.ast_flags & (kSqlAstSchemaProbe | kSqlAstCommentEvasion))) {
+      verdict.addFlag(kSqlAstUnionSelect, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 90);
+    }
+
+    verdict.confidence = score;
+    if (score >= 75) {
+      verdict.context = (verdict.ast_flags & kSqlAstBulkExfil) ? ExecutionContext::BulkDataExfil
+                                                               : ExecutionContext::ConfirmedBreakout;
+    } else if (score >= 40) {
+      verdict.context = ExecutionContext::SuspiciousExpr;
+    }
+    return verdict;
+  }
+
+private:
+  [[nodiscard]] static std::string_view tokenText(std::string_view input,
+                                                  const Token& tok) noexcept {
+    if (tok.offset >= input.size()) {
+      return {};
+    }
+    const size_t len = std::min<size_t>(tok.length, input.size() - tok.offset);
+    return input.substr(tok.offset, len);
+  }
+
+  [[nodiscard]] static bool hasSqlTrigger(std::string_view input) noexcept {
+    for (size_t i = 0; i < input.size(); ++i) {
+      const char c = input[i];
+      switch (c) {
+      case '\'':
+      case '"':
+      case '`':
+      case ';':
+      case '(':
+      case ')':
+      case '=':
+      case '<':
+      case '>':
+      case '!':
+      case '#':
+      case '$':
+      case '|':
+      case '&':
+      case '*':
+      case '/':
+      case '-':
+        return true;
+      default:
+        break;
+      }
+    }
+    // Check bare keyword attacks without punctuation (e.g. "1 union select 1")
+    return detail::icontains(input, "union") || detail::icontains(input, "select") ||
+           detail::icontains(input, "waitfor") || detail::icontains(input, "order by") ||
+           detail::icontains(input, "having") || detail::icontains(input, "sleep");
+  }
+
+  [[nodiscard]] static size_t findBreakoutQuote(std::string_view input, char q) noexcept {
+    for (size_t i = 0; i < input.size(); ++i) {
+      if (input[i] == '\\' && i + 1 < input.size()) {
+        ++i;
+        continue;
+      }
+      if (input[i] == q) {
+        // Check if doubled quote inside an already-escaped sequence; still a valid breakout point
+        // if followed by SQL syntax, so return first closing quote.
+        return i;
+      }
+    }
+    return std::string_view::npos;
+  }
+
+  [[nodiscard]] static TokKind classifyKeyword(std::string_view word) noexcept {
+    switch (word.size()) {
+    case 2:
+      if (detail::iequals(word, "or")) return TokKind::KwOr;
+      if (detail::iequals(word, "in")) return TokKind::KwIn;
+      if (detail::iequals(word, "is")) return TokKind::KwIs;
+      if (detail::iequals(word, "by")) return TokKind::KwBy;
+      if (detail::iequals(word, "as")) return TokKind::KwAs;
+      break;
+    case 3:
+      if (detail::iequals(word, "and")) return TokKind::KwAnd;
+      if (detail::iequals(word, "xor")) return TokKind::KwXor;
+      if (detail::iequals(word, "not")) return TokKind::KwNot;
+      if (detail::iequals(word, "all")) return TokKind::KwAll;
+      if (detail::iequals(word, "top")) return TokKind::KwTop;
+      if (detail::iequals(word, "end")) return TokKind::KwEnd;
+      if (detail::iequals(word, "chr")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "ord")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "exp")) return TokKind::KwFuncErr;
+      if (detail::iequals(word, "sys")) return TokKind::KwSchema;
+      break;
+    case 4:
+      if (detail::iequals(word, "from")) return TokKind::KwFrom;
+      if (detail::iequals(word, "like")) return TokKind::KwLike;
+      if (detail::iequals(word, "null")) return TokKind::KwNull;
+      if (detail::iequals(word, "true")) return TokKind::KwTrue;
+      if (detail::iequals(word, "into")) return TokKind::KwInto;
+      if (detail::iequals(word, "case")) return TokKind::KwCase;
+      if (detail::iequals(word, "when")) return TokKind::KwWhen;
+      if (detail::iequals(word, "then")) return TokKind::KwThen;
+      if (detail::iequals(word, "else")) return TokKind::KwElse;
+      if (detail::iequals(word, "drop")) return TokKind::KwDdl;
+      if (detail::iequals(word, "exec")) return TokKind::KwExec;
+      if (detail::iequals(word, "call")) return TokKind::KwExec;
+      if (detail::iequals(word, "copy")) return TokKind::KwExec;
+      if (detail::iequals(word, "char")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "user")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "cast")) return TokKind::KwFuncErr;
+      break;
+    case 5:
+      if (detail::iequals(word, "union")) return TokKind::KwUnion;
+      if (detail::iequals(word, "where")) return TokKind::KwWhere;
+      if (detail::iequals(word, "false")) return TokKind::KwFalse;
+      if (detail::iequals(word, "order")) return TokKind::KwOrder;
+      if (detail::iequals(word, "group")) return TokKind::KwGroup;
+      if (detail::iequals(word, "limit")) return TokKind::KwLimit;
+      if (detail::iequals(word, "fetch")) return TokKind::KwFetch;
+      if (detail::iequals(word, "alter")) return TokKind::KwDdl;
+      if (detail::iequals(word, "grant")) return TokKind::KwDdl;
+      if (detail::iequals(word, "sleep")) return TokKind::KwFuncTime;
+      if (detail::iequals(word, "delay")) return TokKind::KwExec;
+      if (detail::iequals(word, "ascii")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "floor")) return TokKind::KwFuncErr;
+      if (detail::iequals(word, "rlike")) return TokKind::KwLike;
+      if (detail::iequals(word, "ilike")) return TokKind::KwLike;
+      break;
+    case 6:
+      if (detail::iequals(word, "select")) return TokKind::KwSelect;
+      if (detail::iequals(word, "exists")) return TokKind::KwExists;
+      if (detail::iequals(word, "having")) return TokKind::KwHaving;
+      if (detail::iequals(word, "offset")) return TokKind::KwOffset;
+      if (detail::iequals(word, "insert")) return TokKind::KwDmlWrite;
+      if (detail::iequals(word, "update")) return TokKind::KwDmlWrite;
+      if (detail::iequals(word, "delete")) return TokKind::KwDmlWrite;
+      if (detail::iequals(word, "create")) return TokKind::KwDdl;
+      if (detail::iequals(word, "revoke")) return TokKind::KwDdl;
+      if (detail::iequals(word, "concat")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "substr")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "regexp")) return TokKind::KwLike;
+      break;
+    case 7:
+      if (detail::iequals(word, "between")) return TokKind::KwBetween;
+      if (detail::iequals(word, "outfile")) return TokKind::KwOutfile;
+      if (detail::iequals(word, "execute")) return TokKind::KwExec;
+      if (detail::iequals(word, "declare")) return TokKind::KwExec;
+      if (detail::iequals(word, "waitfor")) return TokKind::KwExec;
+      if (detail::iequals(word, "replace")) return TokKind::KwDmlWrite;
+      if (detail::iequals(word, "convert")) return TokKind::KwFuncErr;
+      if (detail::iequals(word, "version")) return TokKind::KwFuncStr;
+      break;
+    case 8:
+      if (detail::iequals(word, "distinct")) return TokKind::KwDistinct;
+      if (detail::iequals(word, "dumpfile")) return TokKind::KwDumpfile;
+      if (detail::iequals(word, "truncate")) return TokKind::KwDdl;
+      if (detail::iequals(word, "pg_sleep")) return TokKind::KwFuncTime;
+      if (detail::iequals(word, "database")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "pg_users")) return TokKind::KwSchema;
+      break;
+    case 9:
+      if (detail::iequals(word, "benchmark")) return TokKind::KwFuncTime;
+      if (detail::iequals(word, "updatexml")) return TokKind::KwFuncErr;
+      if (detail::iequals(word, "load_file")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "substring")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "concat_ws")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "pg_shadow")) return TokKind::KwSchema;
+      if (detail::iequals(word, "dbms_pipe")) return TokKind::KwFuncTime;
+      if (detail::iequals(word, "dbms_lock")) return TokKind::KwFuncTime;
+      break;
+    case 10:
+      if (detail::iequals(word, "pg_catalog")) return TokKind::KwSchema;
+      if (detail::iequals(word, "all_tables")) return TokKind::KwSchema;
+      if (detail::iequals(word, "randomblob")) return TokKind::KwFuncTime;
+      break;
+    case 11:
+      if (detail::iequals(word, "gtid_subset")) return TokKind::KwFuncErr;
+      if (detail::iequals(word, "system_user")) return TokKind::KwFuncStr;
+      break;
+    case 12:
+      if (detail::iequals(word, "extractvalue")) return TokKind::KwFuncErr;
+      if (detail::iequals(word, "group_concat")) return TokKind::KwFuncStr;
+      if (detail::iequals(word, "current_user")) return TokKind::KwFuncStr;
+      break;
+    case 13:
+      if (detail::iequals(word, "sqlite_master")) return TokKind::KwSchema;
+      break;
+    case 18:
+      if (detail::iequals(word, "information_schema")) return TokKind::KwSchema;
+      break;
+    default:
+      break;
+    }
+    return TokKind::Ident;
+  }
+
+  static void tokenize(std::string_view input, size_t start_pos, const SyntaxConfig& cfg,
+                       TokenStream& out) noexcept {
+    const uint16_t cap = std::min<uint16_t>(cfg.max_tokens, static_cast<uint16_t>(out.tokens.size()));
+    size_t i = start_pos;
+    const size_t n = input.size();
+    bool saw_inline_comment = false;
+
+    auto push = [&](TokKind k, size_t off, size_t len) -> bool {
+      if (out.count >= cap) {
+        out.truncated = true;
+        return false;
+      }
+      out.tokens[out.count++] =
+          Token{k, static_cast<uint32_t>(off), static_cast<uint32_t>(len), saw_inline_comment};
+      saw_inline_comment = false;
+      return true;
+    };
+
+    while (i < n) {
+      const char c = input[i];
+      if (detail::isAsciiSpace(c)) {
+        ++i;
+        continue;
+      }
+
+      // Block comment /* ... */ or MySQL versioned executable comment /*!50000 ... */
+      if (c == '/' && i + 1 < n && input[i + 1] == '*') {
+        if (i + 2 < n && input[i + 2] == '!') {
+          // MySQL conditional execution comment: unwrap the inner SQL tokens!
+          out.dialect_mask |= kDialectMySql;
+          out.lex_flags |= kSqlAstVersionedComment | kSqlAstCommentEvasion;
+          if (out.evasion_depth < 16) ++out.evasion_depth;
+          i += 3;
+          while (i < n && detail::isAsciiDigit(input[i])) {
+            ++i;
+          }
+          saw_inline_comment = true;
+          continue;
+        }
+        // Standard inline comment: skip until */
+        const size_t close = input.find("*/", i + 2);
+        out.lex_flags |= kSqlAstCommentEvasion;
+        if (out.evasion_depth < 16) ++out.evasion_depth;
+        saw_inline_comment = true;
+        if (close == std::string_view::npos) {
+          break;
+        }
+        i = close + 2;
+        continue;
+      }
+
+      // Skip stray closing */ from unwrapped /*!50000 ... */
+      if (c == '*' && i + 1 < n && input[i + 1] == '/') {
+        i += 2;
+        continue;
+      }
+
+      // Line comment: -- (followed by space, +, -, tab, or EOF) or #
+      if (c == '-' && i + 1 < n && input[i + 1] == '-') {
+        if (i + 2 == n || detail::isAsciiSpace(input[i + 2]) || input[i + 2] == '+' ||
+            input[i + 2] == '-') {
+          push(TokKind::CommentEol, i, n - i);
+          break;
+        }
+      }
+      if (c == '#') {
+        out.dialect_mask |= kDialectMySql;
+        push(TokKind::CommentEol, i, n - i);
+        break;
+      }
+
+      // Single or double quoted string literal
+      if (c == '\'' || c == '"') {
+        const size_t start = i;
+        ++i;
+        while (i < n) {
+          if (input[i] == '\\' && i + 1 < n) {
+            i += 2;
+            continue;
+          }
+          if (input[i] == c) {
+            if (i + 1 < n && input[i + 1] == c) {
+              i += 2; // SQL doubled quote escape
+              continue;
+            }
+            ++i;
+            break;
+          }
+          ++i;
+        }
+        if (!push(c == '\'' ? TokKind::StringSingle : TokKind::StringDouble, start, i - start)) {
+          return;
+        }
+        continue;
+      }
+
+      // PostgreSQL dollar-quoted string $$...$$ or $tag$...$tag$
+      if (c == '$') {
+        size_t tag_end = i + 1;
+        while (tag_end < n && (detail::isAsciiAlnum(input[tag_end]) || input[tag_end] == '_')) {
+          ++tag_end;
+        }
+        if (tag_end < n && input[tag_end] == '$') {
+          out.dialect_mask |= kDialectPostgres;
+          out.lex_flags |= kSqlAstDollarQuote;
+          const std::string_view tag = input.substr(i, tag_end - i + 1);
+          const size_t close = input.find(tag, tag_end + 1);
+          const size_t end = (close == std::string_view::npos) ? n : close + tag.size();
+          if (!push(TokKind::StringDollar, i, end - i)) {
+            return;
+          }
+          i = end;
+          continue;
+        }
+      }
+
+      // Backtick identifier (MySQL) or [bracket] identifier (MSSQL)
+      if (c == '`' || c == '[') {
+        const char close_ch = (c == '`') ? '`' : ']';
+        if (c == '`') out.dialect_mask |= kDialectMySql;
+        if (c == '[') out.dialect_mask |= kDialectMsSql;
+        const size_t start = i++;
+        while (i < n && input[i] != close_ch) {
+          ++i;
+        }
+        if (i < n) ++i;
+        const std::string_view inner =
+            (i > start + 2) ? input.substr(start + 1, i - start - 2) : std::string_view{};
+        if (!push(classifyKeyword(inner), start, i - start)) {
+          return;
+        }
+        continue;
+      }
+
+      // Hex literal 0x...
+      if (c == '0' && i + 2 < n && (input[i + 1] == 'x' || input[i + 1] == 'X') &&
+          detail::isAsciiHex(input[i + 2])) {
+        const size_t start = i;
+        i += 2;
+        while (i < n && detail::isAsciiHex(input[i])) {
+          ++i;
+        }
+        out.dialect_mask |= kDialectMsSql | kDialectMySql;
+        out.lex_flags |= kSqlAstHexOrCharObfuscation;
+        if (!push(TokKind::HexLiteral, start, i - start)) {
+          return;
+        }
+        continue;
+      }
+
+      // Numeric literal
+      if (detail::isAsciiDigit(c)) {
+        const size_t start = i++;
+        while (i < n && (detail::isAsciiDigit(input[i]) || input[i] == '.')) {
+          ++i;
+        }
+        if (!push(TokKind::Number, start, i - start)) {
+          return;
+        }
+        continue;
+      }
+
+      // Identifier or SQL keyword (including @@global_var)
+      if (detail::isAsciiAlpha(c) || c == '_' || c == '@') {
+        const size_t start = i++;
+        while (i < n &&
+               (detail::isAsciiAlnum(input[i]) || input[i] == '_' || input[i] == '@' ||
+                input[i] == '$')) {
+          ++i;
+        }
+        const std::string_view word = input.substr(start, i - start);
+        if (!push(classifyKeyword(word), start, i - start)) {
+          return;
+        }
+        continue;
+      }
+
+      // Multi-char operators
+      if (c == '<' && i + 2 < n && input[i + 1] == '=' && input[i + 2] == '>') {
+        if (!push(TokKind::OpCompare, i, 3)) return;
+        i += 3;
+        continue;
+      }
+      if ((c == '!' && i + 1 < n && input[i + 1] == '=') ||
+          (c == '<' && i + 1 < n && (input[i + 1] == '>' || input[i + 1] == '=')) ||
+          (c == '>' && i + 1 < n && input[i + 1] == '=')) {
+        if (!push(TokKind::OpCompare, i, 2)) return;
+        i += 2;
+        continue;
+      }
+      if (c == '|' && i + 1 < n && input[i + 1] == '|') {
+        out.dialect_mask |= kDialectOracle | kDialectPostgres;
+        if (!push(TokKind::OpConcat, i, 2)) return;
+        i += 2;
+        continue;
+      }
+      if (c == '&' && i + 1 < n && input[i + 1] == '&') {
+        out.dialect_mask |= kDialectMySql;
+        if (!push(TokKind::OpLogicalAnd, i, 2)) return;
+        i += 2;
+        continue;
+      }
+
+      // Single-char operators & punctuation
+      switch (c) {
+      case '=':
+      case '<':
+      case '>':
+        if (!push(TokKind::OpCompare, i, 1)) return;
+        break;
+      case '+':
+      case '-':
+      case '*':
+      case '/':
+      case '%':
+      case '^':
+      case '~':
+        if (!push(TokKind::OpArith, i, 1)) return;
+        break;
+      case '&':
+      case '|':
+        if (!push(TokKind::OpBitwise, i, 1)) return;
+        break;
+      case '(':
+        if (!push(TokKind::LParen, i, 1)) return;
+        break;
+      case ')':
+        if (!push(TokKind::RParen, i, 1)) return;
+        break;
+      case ',':
+        if (!push(TokKind::Comma, i, 1)) return;
+        break;
+      case ';':
+        if (!push(TokKind::Semicolon, i, 1)) return;
+        break;
+      case '.':
+        if (!push(TokKind::Dot, i, 1)) return;
+        break;
+      default:
+        break;
+      }
+      ++i;
+    }
+  }
+
+  [[nodiscard]] static bool isLiteral(TokKind k) noexcept {
+    return k == TokKind::Number || k == TokKind::HexLiteral || k == TokKind::StringSingle ||
+           k == TokKind::StringDouble || k == TokKind::StringDollar || k == TokKind::KwTrue ||
+           k == TokKind::KwFalse || k == TokKind::KwNull;
+  }
+
+  [[nodiscard]] static bool isPrimaryExpr(TokKind k) noexcept {
+    return isLiteral(k) || k == TokKind::Ident || k == TokKind::KwFuncStr ||
+           k == TokKind::KwFuncTime || k == TokKind::KwFuncErr;
+  }
+
+  /**
+   * Bounded recursive-descent parser for a SQL boolean tautology or executable predicate
+   * immediately following OR / AND / || / && / XOR / HAVING.
+   * Examples accepted:
+   *   1=1, 'a'='a', 2>1, 1!=2, (1)=(1), NOT 0, TRUE, 1 LIKE 1, 1 IN (1),
+   *   EXISTS(SELECT 1), SLEEP(5), PG_SLEEP(5), (SELECT 1)=1, ASCII(SUBSTR(...))>64
+   * Examples rejected:
+   *   "update your profile", "the best option", "something else"
+   */
+  [[nodiscard]] static bool parseBooleanTautology(std::string_view input, const TokenStream& ts,
+                                                  uint16_t& pos, uint8_t depth,
+                                                  uint8_t max_depth) noexcept {
+    if (pos >= ts.count || depth >= max_depth) {
+      return false;
+    }
+
+    // Strip leading unary NOT / ! / ~ / - / +
+    bool negated = false;
+    while (pos < ts.count &&
+           (ts.tokens[pos].kind == TokKind::KwNot || ts.tokens[pos].kind == TokKind::OpArith)) {
+      if (ts.tokens[pos].kind == TokKind::KwNot) negated = !negated;
+      ++pos;
+    }
+    if (pos >= ts.count) {
+      return false;
+    }
+
+    // Unwrap grouping parentheses: ((1=1)) or (SELECT ...)
+    if (ts.tokens[pos].kind == TokKind::LParen) {
+      uint16_t inner = static_cast<uint16_t>(pos + 1);
+      if (inner < ts.count && ts.tokens[inner].kind == TokKind::KwSelect) {
+        return true; // Subquery predicate: OR (SELECT ...)
+      }
+      if (parseBooleanTautology(input, ts, inner, static_cast<uint8_t>(depth + 1), max_depth)) {
+        pos = inner;
+        return true;
+      }
+      // Fall through to check `(1)=(1)` where left side is a parenthesized literal.
+    }
+
+    const Token& lhs = ts.tokens[pos];
+
+    // Direct boolean constant: OR TRUE / OR NOT FALSE / OR NOT 0
+    if (lhs.kind == TokKind::KwTrue) {
+      ++pos;
+      return true;
+    }
+    if (negated && (lhs.kind == TokKind::KwFalse ||
+                    (lhs.kind == TokKind::Number && tokenText(input, lhs) == "0"))) {
+      ++pos;
+      return true;
+    }
+
+    // EXISTS (SELECT ...)
+    if (lhs.kind == TokKind::KwExists && pos + 2 < ts.count &&
+        ts.tokens[pos + 1].kind == TokKind::LParen &&
+        ts.tokens[pos + 2].kind == TokKind::KwSelect) {
+      return true;
+    }
+
+    // Time-blind / error-based SQL function call: SLEEP(5), PG_SLEEP(5), BENCHMARK(...),
+    // EXTRACTVALUE(...), UPDATEXML(...)
+    if ((lhs.kind == TokKind::KwFuncTime || lhs.kind == TokKind::KwFuncErr) && pos + 1 < ts.count &&
+        ts.tokens[pos + 1].kind == TokKind::LParen) {
+      return true;
+    }
+
+    // Consume LHS atom (possibly parenthesized literal or function call)
+    uint16_t cur = pos;
+    bool lhs_is_const = false;
+    bool lhs_is_func = false;
+    if (ts.tokens[cur].kind == TokKind::LParen && cur + 2 < ts.count &&
+        isPrimaryExpr(ts.tokens[cur + 1].kind) && ts.tokens[cur + 2].kind == TokKind::RParen) {
+      lhs_is_const = isLiteral(ts.tokens[cur + 1].kind);
+      cur = static_cast<uint16_t>(cur + 3);
+    } else if (isPrimaryExpr(ts.tokens[cur].kind)) {
+      lhs_is_const = isLiteral(ts.tokens[cur].kind);
+      if (cur + 1 < ts.count && ts.tokens[cur + 1].kind == TokKind::LParen) {
+        lhs_is_func = (ts.tokens[cur].kind == TokKind::KwFuncStr ||
+                       ts.tokens[cur].kind == TokKind::KwFuncTime ||
+                       ts.tokens[cur].kind == TokKind::KwFuncErr);
+        // Skip balanced parens up to 32 tokens
+        uint16_t pdepth = 0;
+        uint16_t scan = static_cast<uint16_t>(cur + 1);
+        while (scan < ts.count && scan < cur + 32) {
+          if (ts.tokens[scan].kind == TokKind::LParen) ++pdepth;
+          else if (ts.tokens[scan].kind == TokKind::RParen) {
+            if (pdepth > 0) --pdepth;
+            if (pdepth == 0) {
+              ++scan;
+              break;
+            }
+          }
+          ++scan;
+        }
+        cur = scan;
+      } else {
+        ++cur;
+      }
+    } else {
+      return false;
+    }
+
+    // Optional simple arithmetic on LHS: e.g. 1+1 = 2
+    if (cur + 1 < ts.count && ts.tokens[cur].kind == TokKind::OpArith &&
+        isPrimaryExpr(ts.tokens[cur + 1].kind)) {
+      cur = static_cast<uint16_t>(cur + 2);
+    }
+
+    if (cur >= ts.count) {
+      return false;
+    }
+
+    // Comparison operator: =, !=, <>, <, >, <=, >=, LIKE, IS [NOT] NULL, IN (...), BETWEEN
+    const TokKind op = ts.tokens[cur].kind;
+    if (op == TokKind::OpCompare || op == TokKind::KwLike) {
+      uint16_t rhs = static_cast<uint16_t>(cur + 1);
+      if (rhs < ts.count && ts.tokens[rhs].kind == TokKind::OpArith) ++rhs;
+      if (rhs < ts.count && ts.tokens[rhs].kind == TokKind::LParen) {
+        if (rhs + 1 < ts.count && ts.tokens[rhs + 1].kind == TokKind::KwSelect) {
+          return true; // LHS = (SELECT ...)
+        }
+        if (rhs + 2 < ts.count && isPrimaryExpr(ts.tokens[rhs + 1].kind) &&
+            ts.tokens[rhs + 2].kind == TokKind::RParen) {
+          rhs = static_cast<uint16_t>(rhs + 1);
+        }
+      }
+      if (rhs < ts.count && (isLiteral(ts.tokens[rhs].kind) || lhs_is_const || lhs_is_func)) {
+        // Require at least one side to be a SQL literal or SQL function call so English
+        // `foo = bar` isn't over-eagerly flagged unless in broken-out quote context.
+        return isLiteral(ts.tokens[rhs].kind) || lhs_is_const || lhs_is_func;
+      }
+    } else if (op == TokKind::KwIs) {
+      uint16_t rhs = static_cast<uint16_t>(cur + 1);
+      if (rhs < ts.count && ts.tokens[rhs].kind == TokKind::KwNot) ++rhs;
+      if (rhs < ts.count &&
+          (ts.tokens[rhs].kind == TokKind::KwNull || ts.tokens[rhs].kind == TokKind::KwTrue ||
+           ts.tokens[rhs].kind == TokKind::KwFalse)) {
+        return true;
+      }
+    } else if (op == TokKind::KwIn && cur + 2 < ts.count &&
+               ts.tokens[cur + 1].kind == TokKind::LParen &&
+               (isLiteral(ts.tokens[cur + 2].kind) || ts.tokens[cur + 2].kind == TokKind::KwSelect)) {
+      return true;
+    } else if (op == TokKind::KwBetween && cur + 3 < ts.count &&
+               isLiteral(ts.tokens[cur + 1].kind) && ts.tokens[cur + 2].kind == TokKind::KwAnd &&
+               isLiteral(ts.tokens[cur + 3].kind)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  static void evaluateContext(std::string_view input, size_t start_pos, bool quote_broken,
+                              bool dollar_quoted, const SyntaxConfig& cfg,
+                              SyntaxVerdict& verdict) noexcept {
+    TokenStream ts;
+    tokenize(input, start_pos, cfg, ts);
+    verdict.tokens_consumed = std::max(verdict.tokens_consumed, ts.count);
+    verdict.dialect_mask |= ts.dialect_mask;
+    verdict.evasion_depth = std::max(verdict.evasion_depth, ts.evasion_depth);
+    verdict.budget_exhausted |= ts.truncated;
+    if (ts.lex_flags != kSqlAstNone) {
+      verdict.ast_flags |= ts.lex_flags;
+    }
+
+    if (ts.count == 0) {
+      return;
+    }
+
+    uint16_t idx = 0;
+    // If quote was broken, allow optional closing parentheses like `') OR 1=1--`
+    if (quote_broken) {
+      while (idx < ts.count && ts.tokens[idx].kind == TokKind::RParen) {
+        ++idx;
+      }
+    } else {
+      // Unquoted context: allow optional leading numeric/ident prefix e.g. `1 OR 1=1`, `id) UNION`
+      if (idx < ts.count &&
+          (ts.tokens[idx].kind == TokKind::Number || ts.tokens[idx].kind == TokKind::Ident ||
+           ts.tokens[idx].kind == TokKind::HexLiteral)) {
+        ++idx;
+        while (idx < ts.count && ts.tokens[idx].kind == TokKind::RParen) {
+          ++idx;
+        }
+      }
+    }
+
+    uint8_t score = 0;
+    bool confirmed_ast = false;
+    bool has_eol_comment = false;
+
+    for (uint16_t i = 0; i < ts.count; ++i) {
+      if (ts.tokens[i].kind == TokKind::CommentEol) {
+        has_eol_comment = true;
+      }
+    }
+
+    // Scan from idx (and also scan subsequent clauses for chained payloads).
+    for (uint16_t i = idx; i < ts.count; ++i) {
+      const Token& tok = ts.tokens[i];
+      // For quote-broken context, require the FIRST structural token right at idx (no arbitrary
+      // leading English words like `O'Brien and 1=1` unless after `;` or closing `)`).
+      if (quote_broken && i == idx) {
+        if (tok.kind == TokKind::Ident) {
+          // Immediately after `'` is an arbitrary identifier (e.g. "O'Brien", "it's", "don't")
+          // NOT a SQL clause/operator -> abort this quote-breakout hypothesis!
+          return;
+        }
+      }
+
+      // 1. UNION [ALL|DISTINCT] SELECT
+      if (tok.kind == TokKind::KwUnion) {
+        uint16_t next = static_cast<uint16_t>(i + 1);
+        if (next < ts.count &&
+            (ts.tokens[next].kind == TokKind::KwAll ||
+             ts.tokens[next].kind == TokKind::KwDistinct)) {
+          ++next;
+        }
+        if (next < ts.count && ts.tokens[next].kind == TokKind::KwSelect) {
+          verdict.addFlag(kSqlAstUnionSelect, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, quote_broken ? 95 : 90);
+          confirmed_ast = true;
+        }
+      }
+
+      // 2. Boolean tautology / predicate after OR / AND / XOR / || / &&
+      if (tok.kind == TokKind::KwOr || tok.kind == TokKind::KwAnd ||
+          tok.kind == TokKind::KwXor || tok.kind == TokKind::OpConcat ||
+          tok.kind == TokKind::OpLogicalAnd) {
+        uint16_t pos = static_cast<uint16_t>(i + 1);
+        if (parseBooleanTautology(input, ts, pos, 0, cfg.max_recursion_depth)) {
+          verdict.addFlag(kSqlAstTautology, tok.offset, tok.length);
+          uint8_t s = quote_broken ? 90 : 80;
+          if (has_eol_comment || ts.evasion_depth > 0) s = std::min<uint8_t>(100, s + 8);
+          score = std::max(score, s);
+          confirmed_ast = true;
+        }
+      }
+
+      // 3. Stacked query: `; <SELECT|DDL|DML|EXEC>`
+      if (tok.kind == TokKind::Semicolon && i + 1 < ts.count) {
+        const TokKind nk = ts.tokens[i + 1].kind;
+        if (nk == TokKind::KwSelect || nk == TokKind::KwDdl || nk == TokKind::KwDmlWrite ||
+            nk == TokKind::KwExec) {
+          verdict.addFlag(kSqlAstStackedQuery, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, quote_broken ? 95 : 88);
+          confirmed_ast = true;
+        }
+      }
+
+      // 4. Time-blind / Error-based functions (SLEEP, PG_SLEEP, BENCHMARK, EXTRACTVALUE, UPDATEXML)
+      if ((tok.kind == TokKind::KwFuncTime || tok.kind == TokKind::KwFuncErr) &&
+          i + 1 < ts.count && ts.tokens[i + 1].kind == TokKind::LParen) {
+        verdict.addFlag(tok.kind == TokKind::KwFuncTime ? kSqlAstTimeBlind : kSqlAstErrorBased,
+                        tok.offset, tok.length);
+        score = std::max<uint8_t>(score, quote_broken ? 94 : 86);
+        confirmed_ast = true;
+      }
+
+      // 5. WAITFOR DELAY '...' (MSSQL time-blind)
+      if (tok.kind == TokKind::KwExec && detail::iequals(tokenText(input, tok), "waitfor") &&
+          i + 1 < ts.count && detail::iequals(tokenText(input, ts.tokens[i + 1]), "delay")) {
+        verdict.dialect_mask |= kDialectMsSql;
+        verdict.addFlag(kSqlAstTimeBlind, tok.offset, tok.length);
+        score = std::max<uint8_t>(score, 95);
+        confirmed_ast = true;
+      }
+
+      // 6. Subquery `(SELECT ... FROM ...)` or `(SELECT ...)`
+      if (tok.kind == TokKind::LParen && i + 1 < ts.count &&
+          ts.tokens[i + 1].kind == TokKind::KwSelect) {
+        verdict.addFlag(kSqlAstSubquery, tok.offset, tok.length);
+        score = std::max<uint8_t>(score, quote_broken ? 90 : 82);
+        confirmed_ast = true;
+      }
+
+      // 7. ORDER BY <number> / GROUP BY <number> / HAVING <tautology>
+      if ((tok.kind == TokKind::KwOrder || tok.kind == TokKind::KwGroup) && i + 2 < ts.count &&
+          ts.tokens[i + 1].kind == TokKind::KwBy && ts.tokens[i + 2].kind == TokKind::Number) {
+        if (quote_broken || has_eol_comment || ts.evasion_depth > 0) {
+          verdict.addFlag(kSqlAstOrderGroupHaving, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, quote_broken ? 86 : 75);
+          confirmed_ast = true;
+        }
+      }
+      if (tok.kind == TokKind::KwHaving) {
+        uint16_t pos = static_cast<uint16_t>(i + 1);
+        if (parseBooleanTautology(input, ts, pos, 0, cfg.max_recursion_depth)) {
+          verdict.addFlag(kSqlAstOrderGroupHaving, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, 88);
+          confirmed_ast = true;
+        }
+      }
+
+      // 8. Schema metadata & File I/O
+      if (tok.kind == TokKind::KwSchema) {
+        verdict.addFlag(kSqlAstSchemaProbe, tok.offset, tok.length);
+        score = std::max<uint8_t>(score, (quote_broken || confirmed_ast) ? 92 : 76);
+        if (quote_broken || has_eol_comment) confirmed_ast = true;
+      }
+      if (tok.kind == TokKind::KwOutfile || tok.kind == TokKind::KwDumpfile ||
+          (tok.kind == TokKind::KwFuncStr && detail::iequals(tokenText(input, tok), "load_file"))) {
+        verdict.addFlag(kSqlAstFileIo, tok.offset, tok.length);
+        score = std::max<uint8_t>(score, 94);
+        confirmed_ast = true;
+      }
+    }
+
+    // Special case: quote breakout immediately followed ONLY by SQL EOL comment (`admin'--`,
+    // `admin'#`) when input starts with a plausible identifier/value before the quote.
+    if (quote_broken && !confirmed_ast && idx < ts.count &&
+        ts.tokens[idx].kind == TokKind::CommentEol) {
+      verdict.addFlag(kSqlAstQuoteBreakout, static_cast<uint32_t>(start_pos), 1);
+      score = std::max<uint8_t>(score, 78);
+      confirmed_ast = true;
+    }
+
+    if (quote_broken && confirmed_ast) {
+      verdict.addFlag(kSqlAstQuoteBreakout, static_cast<uint32_t>(start_pos > 0 ? start_pos - 1 : 0),
+                      1);
+    }
+    if (dollar_quoted && confirmed_ast) {
+      verdict.addFlag(kSqlAstDollarQuote, static_cast<uint32_t>(start_pos), 2);
+    }
+    if (confirmed_ast && ts.evasion_depth > 0) {
+      score = std::min<uint8_t>(100, static_cast<uint8_t>(score + std::min<uint8_t>(10, ts.evasion_depth * 3)));
+    }
+
+    verdict.confidence = score;
+    if (confirmed_ast && score >= 70) {
+      verdict.context = ExecutionContext::ConfirmedBreakout;
+    } else if (score >= 40) {
+      verdict.context = ExecutionContext::SuspiciousExpr;
+    }
+  }
+};
+
+} // namespace Syntax
+} // namespace Common
+} // namespace Wge
