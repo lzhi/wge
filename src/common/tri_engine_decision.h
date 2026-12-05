@@ -156,13 +156,12 @@ public:
 
     out.syntax = Syntax::SyntaxEngine::analyze(in.payload, lang, cfg.syntax_cfg);
 
-    // Run L1 SemanticScorer only when not a pure CodeOrPrompt domain (where traditional SQL/CMDi
-    // lexical scores create FP on benign coding questions).
-    uint8_t l1_score = 0;
-    if (!is_code_or_prompt) {
-      out.semantic = SemanticScorer::score(in.payload);
-      l1_score = is_free_text ? out.semantic.xss.score : out.semantic.max_score;
-    }
+    // Run FieldType-aware L1 SemanticScorer so FreeText and CodeOrPrompt domains suppress
+    // traditional SQL/CMDi lexical noise while keeping XSS/SSRF/PromptInjection/MCP sharp.
+    out.semantic = SemanticScorer::scoreWithContext(in.payload, in.field_type);
+    const uint8_t l1_score =
+        is_free_text ? std::max(out.semantic.xss.score, out.semantic.ssrf.score)
+                     : out.semantic.max_score;
 
     // 4. Confirmed Syntax AST Breakout Short-Circuit (highest precision detector)
     if (out.syntax.isBreakout() && out.syntax.confidence >= cfg.syntax_breakout_shortcircuit) {

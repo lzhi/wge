@@ -38,6 +38,14 @@ struct EngineMetricsSnapshot {
   uint64_t anti_dos_triggered{0};
   uint64_t rules_evaluated{0};
   uint64_t rules_gated_skipped{0};
+  // Tri-Engine observability counters (zero-initialized defaults keep full compatibility)
+  uint64_t contract_fast_allow_total{0};
+  uint64_t contract_violation_total{0};
+  uint64_t syntax_ast_breakout_total{0};
+  uint64_t gray_zone_escalated_total{0};
+  uint64_t l2_timeout_fallback_total{0};
+  uint64_t l2_block_total{0};
+  uint64_t l2_allow_total{0};
 };
 
 /**
@@ -89,6 +97,34 @@ public:
     transactions_interrupted_.fetch_add(count, std::memory_order_relaxed);
   }
 
+  void recordContractFastAllow(uint64_t count = 1) noexcept {
+    contract_fast_allow_total_.fetch_add(count, std::memory_order_relaxed);
+  }
+
+  void recordContractViolation(uint64_t count = 1) noexcept {
+    contract_violation_total_.fetch_add(count, std::memory_order_relaxed);
+  }
+
+  void recordSyntaxAstBreakout(uint64_t count = 1) noexcept {
+    syntax_ast_breakout_total_.fetch_add(count, std::memory_order_relaxed);
+  }
+
+  void recordGrayZoneEscalated(uint64_t count = 1) noexcept {
+    gray_zone_escalated_total_.fetch_add(count, std::memory_order_relaxed);
+  }
+
+  void recordL2TimeoutFallback(uint64_t count = 1) noexcept {
+    l2_timeout_fallback_total_.fetch_add(count, std::memory_order_relaxed);
+  }
+
+  void recordL2Block(uint64_t count = 1) noexcept {
+    l2_block_total_.fetch_add(count, std::memory_order_relaxed);
+  }
+
+  void recordL2Allow(uint64_t count = 1) noexcept {
+    l2_allow_total_.fetch_add(count, std::memory_order_relaxed);
+  }
+
   [[nodiscard]] EngineMetricsSnapshot snapshot() const noexcept {
     return EngineMetricsSnapshot{
         transactions_total_.load(std::memory_order_relaxed),
@@ -97,6 +133,13 @@ public:
         anti_dos_triggered_.load(std::memory_order_relaxed),
         rules_evaluated_.load(std::memory_order_relaxed),
         rules_gated_skipped_.load(std::memory_order_relaxed),
+        contract_fast_allow_total_.load(std::memory_order_relaxed),
+        contract_violation_total_.load(std::memory_order_relaxed),
+        syntax_ast_breakout_total_.load(std::memory_order_relaxed),
+        gray_zone_escalated_total_.load(std::memory_order_relaxed),
+        l2_timeout_fallback_total_.load(std::memory_order_relaxed),
+        l2_block_total_.load(std::memory_order_relaxed),
+        l2_allow_total_.load(std::memory_order_relaxed),
     };
   }
 
@@ -107,6 +150,13 @@ public:
     anti_dos_triggered_.store(0, std::memory_order_relaxed);
     rules_evaluated_.store(0, std::memory_order_relaxed);
     rules_gated_skipped_.store(0, std::memory_order_relaxed);
+    contract_fast_allow_total_.store(0, std::memory_order_relaxed);
+    contract_violation_total_.store(0, std::memory_order_relaxed);
+    syntax_ast_breakout_total_.store(0, std::memory_order_relaxed);
+    gray_zone_escalated_total_.store(0, std::memory_order_relaxed);
+    l2_timeout_fallback_total_.store(0, std::memory_order_relaxed);
+    l2_block_total_.store(0, std::memory_order_relaxed);
+    l2_allow_total_.store(0, std::memory_order_relaxed);
   }
 
 private:
@@ -116,6 +166,13 @@ private:
   std::atomic<uint64_t> anti_dos_triggered_{0};
   std::atomic<uint64_t> rules_evaluated_{0};
   std::atomic<uint64_t> rules_gated_skipped_{0};
+  std::atomic<uint64_t> contract_fast_allow_total_{0};
+  std::atomic<uint64_t> contract_violation_total_{0};
+  std::atomic<uint64_t> syntax_ast_breakout_total_{0};
+  std::atomic<uint64_t> gray_zone_escalated_total_{0};
+  std::atomic<uint64_t> l2_timeout_fallback_total_{0};
+  std::atomic<uint64_t> l2_block_total_{0};
+  std::atomic<uint64_t> l2_allow_total_{0};
 };
 
 } // namespace Common

@@ -1,0 +1,60 @@
+// Copyright (c) 2024-2026 Stone Rhino and contributors.
+// MIT License (http://opensource.org/licenses/MIT)
+syntax = "proto3";
+
+package stonerhino.wge.l2.v1;
+
+option go_package = "github.com/stone-rhino/wge/proto/l2/v1;l2v1";
+
+// Envoy ext_proc -> L2 ONNX Gray-Zone Semantic Sidecar contract.
+// Only receives the 1-5% gray-zone traffic (fused score 20..69) pre-canonicalized by WGE.
+service TriEngineL2Service {
+  rpc InspectGrayZone(GrayZoneInspectRequest) returns (GrayZoneInspectResponse);
+}
+
+enum ModelTarget {
+  MODEL_TARGET_UNSPECIFIED = 0;
+  MODEL_TARGET_WEB_OBFUSCATION_DEBERTA = 1;
+  MODEL_TARGET_PROMPT_GUARD_MCP = 2;
+}
+
+enum L2Action {
+  L2_ACTION_ALLOW = 0;
+  L2_ACTION_BLOCK = 1;
+  L2_ACTION_CHALLENGE = 2;
+  L2_ACTION_REDACT = 3;
+}
+
+message SessionRiskContext {
+  uint32 probing_events_60s = 1;
+  uint32 error_oracle_count = 2;
+  uint32 id_enum_velocity = 3;
+}
+
+message ExtractedCandidate {
+  string field_name = 1;
+  string canonical_value = 2;          // Truncated <= 1024 bytes by WGE
+  uint32 field_type = 3;               // Wge::Common::FieldType
+  uint32 evasion_layers = 4;
+  uint32 syntax_context = 5;           // Wge::Common::Syntax::ExecutionContext
+  uint32 syntax_flags = 6;
+  uint32 semantic_signals_mask = 7;
+}
+
+message GrayZoneInspectRequest {
+  string request_id = 1;
+  string route_id = 2;
+  string protocol = 3;                 // "http" | "graphql" | "sql" | "mcp"
+  uint32 l1_fused_score = 4;           // 20..69
+  ModelTarget target_model = 5;
+  repeated ExtractedCandidate candidates = 6;
+  SessionRiskContext session_ctx = 7;
+}
+
+message GrayZoneInspectResponse {
+  L2Action action = 1;
+  float malicious_prob = 2;            // 0.0 .. 1.0
+  string threat_label = 3;             // e.g., "sqli_obfuscated", "mcp_indirect_injection"
+  string explanation = 4;
+  uint32 inference_latency_us = 5;
+}
