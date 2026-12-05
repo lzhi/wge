@@ -141,6 +141,17 @@ public:
       spec.lang_ = SyntaxLang::McpJsonRpc;
     } else if (iequals(lang_part, "ssrf") || iequals(lang_part, "url")) {
       spec.lang_ = SyntaxLang::SsrfUrl;
+    } else if (iequals(lang_part, "nosql") || iequals(lang_part, "mongo")) {
+      spec.lang_ = SyntaxLang::NoSql;
+    } else if (iequals(lang_part, "xxe") || iequals(lang_part, "xml") ||
+               iequals(lang_part, "xpath")) {
+      spec.lang_ = SyntaxLang::Xxe;
+    } else if (iequals(lang_part, "deser") || iequals(lang_part, "proto_pollution") ||
+               iequals(lang_part, "deserialize")) {
+      spec.lang_ = SyntaxLang::DeserProto;
+    } else if (iequals(lang_part, "proto") || iequals(lang_part, "crlf") ||
+               iequals(lang_part, "graphql") || iequals(lang_part, "jwt")) {
+      spec.lang_ = SyntaxLang::ProtocolAbuse;
     } else {
       spec.valid_ = false;
       return spec;

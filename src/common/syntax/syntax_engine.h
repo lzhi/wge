@@ -25,7 +25,9 @@
 
 #include "../auto_canonicalize.h"
 #include "cmd_ssti_syntax_analyzer.h"
+#include "deser_proto_syntax_analyzer.h"
 #include "mcp_syntax_analyzer.h"
+#include "nosql_xxe_syntax_analyzer.h"
 #include "sql_syntax_analyzer.h"
 #include "ssrf_syntax_analyzer.h"
 #include "syntax_types.h"
@@ -106,6 +108,14 @@ public:
       return attachEvasion(CmdSstiSyntaxAnalyzer::analyzeTemplate(target, cfg));
     case SyntaxLang::SsrfUrl:
       return attachEvasion(SsrfSyntaxAnalyzer::analyze(target, cfg));
+    case SyntaxLang::NoSql:
+      return attachEvasion(NoSqlSyntaxAnalyzer::analyze(target, cfg));
+    case SyntaxLang::Xxe:
+      return attachEvasion(XxeSyntaxAnalyzer::analyze(target, cfg));
+    case SyntaxLang::DeserProto:
+      return attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, cfg));
+    case SyntaxLang::ProtocolAbuse:
+      return attachEvasion(ProtocolAbuseSyntaxAnalyzer::analyze(target, cfg));
     case SyntaxLang::Any:
     default: {
       SyntaxVerdict best = attachEvasion(SqlSyntaxAnalyzer::analyzeInjection(target, cfg));
@@ -119,6 +129,10 @@ public:
       pick(attachEvasion(CmdSstiSyntaxAnalyzer::analyzeShell(target, cfg)));
       pick(attachEvasion(CmdSstiSyntaxAnalyzer::analyzeTemplate(target, cfg)));
       pick(attachEvasion(SsrfSyntaxAnalyzer::analyze(target, cfg)));
+      pick(attachEvasion(NoSqlSyntaxAnalyzer::analyze(target, cfg)));
+      pick(attachEvasion(XxeSyntaxAnalyzer::analyze(target, cfg)));
+      pick(attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, cfg)));
+      pick(attachEvasion(ProtocolAbuseSyntaxAnalyzer::analyze(target, cfg)));
       pick(McpSyntaxAnalyzer::analyze(bounded, cfg));
       return best;
     }

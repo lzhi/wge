@@ -37,8 +37,12 @@ enum class SyntaxLang : uint8_t {
   HtmlJs = 3,     // XSS (HTML5 tokenizer state machine + lightweight JS lexer)
   ShellCmd = 4,   // POSIX Shell / PowerShell command injection AST
   Template = 5,   // SSTI (Jinja2 / Twig / SpEL / OGNL / EL / Freemarker / ERB)
-  McpJsonRpc = 6, // AI-MCP JSON-RPC 2.0 + Prompt/Tool poisoning structural analyzer
-  SsrfUrl = 7,    // RFC 3986 URL + obfuscated IPv4/IPv6 + cloud IMDS SSRF analyzer
+  McpJsonRpc = 6,    // AI-MCP JSON-RPC 2.0 + Prompt/Tool poisoning structural analyzer
+  SsrfUrl = 7,       // RFC 3986 URL + obfuscated IPv4/IPv6 + cloud IMDS SSRF analyzer
+  NoSql = 8,         // MongoDB / Elasticsearch NoSQL operator & script injection
+  Xxe = 9,           // XML External Entity (DTD/Entity/XInclude) & XPath injection
+  DeserProto = 10,   // JS Prototype Pollution + Java/PHP/Python Deserialization
+  ProtocolAbuse = 11 // CRLF Response Splitting + GraphQL DoS + JWT Abuse
 };
 
 enum class ExecutionContext : uint8_t {
@@ -62,6 +66,12 @@ enum DialectFlag : uint16_t {
   kDialectSpelOgnl = 1u << 9,
   kDialectMcpJsonRpc = 1u << 10,
   kDialectRfc3986Url = 1u << 11,
+  kDialectMongoNoSql = 1u << 12,
+  kDialectXmlDtd = 1u << 13,
+  kDialectDeser = 1u << 14,
+  kDialectHttpProto = 1u << 15,
+  kDialectGraphQl = 1u << 15,
+  kDialectJwt = 1u << 15,
 };
 
 // SQL AST structural flags
@@ -140,6 +150,46 @@ enum SsrfAstFlag : uint32_t {
   kSsrfAstInternalHost = 1u << 6,
 };
 
+// NoSQL AST structural flags
+enum NoSqlAstFlag : uint32_t {
+  kNoSqlAstNone = 0,
+  kNoSqlAstJsonOperator = 1u << 0,
+  kNoSqlAstBracketOperator = 1u << 1,
+  kNoSqlAstJsExec = 1u << 2,
+  kNoSqlAstElasticScript = 1u << 3,
+};
+
+// XXE / XPath AST structural flags
+enum XxeAstFlag : uint32_t {
+  kXxeAstNone = 0,
+  kXxeAstExternalEntity = 1u << 0,
+  kXxeAstParamEntity = 1u << 1,
+  kXxeAstExternalDtd = 1u << 2,
+  kXxeAstEntityExpansion = 1u << 3,
+  kXxeAstXinclude = 1u << 4,
+  kXxeAstXpathBreakout = 1u << 5,
+};
+
+// Prototype Pollution & Deserialization AST structural flags
+enum DeserProtoAstFlag : uint32_t {
+  kDeserAstNone = 0,
+  kDeserAstProtoPollution = 1u << 0,
+  kDeserAstJavaGadget = 1u << 1,
+  kDeserAstPhpObject = 1u << 2,
+  kDeserAstYamlPickle = 1u << 3,
+};
+
+// Protocol Abuse (CRLF / GraphQL / JWT) AST structural flags
+enum ProtocolAbuseAstFlag : uint32_t {
+  kProtoAstNone = 0,
+  kProtoAstCrlfSplitting = 1u << 0,
+  kProtoAstGraphqlIntrospection = 1u << 1,
+  kProtoAstGraphqlDeepNest = 1u << 2,
+  kProtoAstGraphqlAliasBatch = 1u << 3,
+  kProtoAstJwtAlgNone = 1u << 4,
+  kProtoAstJwtHeaderAbuse = 1u << 5,
+};
+
 struct SyntaxEvidence {
   uint32_t offset{0};
   uint32_t length{0};
@@ -201,6 +251,14 @@ constexpr std::string_view langName(SyntaxLang lang) noexcept {
     return "mcp";
   case SyntaxLang::SsrfUrl:
     return "ssrf";
+  case SyntaxLang::NoSql:
+    return "nosql";
+  case SyntaxLang::Xxe:
+    return "xxe";
+  case SyntaxLang::DeserProto:
+    return "deser";
+  case SyntaxLang::ProtocolAbuse:
+    return "proto";
   case SyntaxLang::Any:
   default:
     return "any";
