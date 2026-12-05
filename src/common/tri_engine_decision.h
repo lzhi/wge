@@ -224,9 +224,11 @@ public:
     }
 
     // Also allow pure single-engine suspicious signal (e.g. SSTI {{7*7}} score 58 or MCP stealth
-    // phrase score 62) to reach gray zone directly rather than being diluted below 20.
+    // phrase score 62) to reach gray zone directly — and promote into BlockHighConfidence when
+    // corroborated by an active probing/error-oracle session window!
     if (out.syntax.context == Syntax::ExecutionContext::SuspiciousExpr) {
-      combined = std::max<uint32_t>(combined, out.syntax.confidence);
+      combined = std::max<uint32_t>(combined,
+                                    static_cast<uint32_t>(out.syntax.confidence) + session_boost);
     }
 
     out.fused_score = static_cast<uint8_t>(std::min<uint32_t>(100u, combined));
