@@ -47,6 +47,7 @@
 #include "semantic_score.h"
 #include "streq.h"
 #include "strmatch.h"
+#include "syntax_ast.h"
 #include "unconditional_match.h"
 #include "validate_byte_range.h"
 #include "validate_dtd.h"

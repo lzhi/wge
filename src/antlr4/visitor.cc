@@ -1318,6 +1318,10 @@ std::any Visitor::visitOp_semantic_score(
   return appendOperator<Operator::SemanticScore>(ctx);
 }
 
+std::any Visitor::visitOp_syntax_ast(Antlr4Gen::SecLangParser::Op_syntax_astContext* ctx) {
+  return appendOperator<Operator::SyntaxAst>(ctx);
+}
+
 std::any
 Visitor::visitAction_meta_data_id(Antlr4Gen::SecLangParser::Action_meta_data_idContext* ctx) {
   // The SecRuleUpdateAction cannot be used to change the id of a rule

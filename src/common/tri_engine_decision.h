@@ -1,0 +1,250 @@
+/**
+ * Copyright (c) 2024-2026 Stone Rhino and contributors.
+ *
+ * MIT License (http://opensource.org/licenses/MIT)
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+ * associated documentation files (the "Software"), to deal in the Software without restriction,
+ * including without limitation the rights to use, copy, modify, merge, publish, distribute,
+ * sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all copies or
+ * substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+ * NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+ * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+ * DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <string_view>
+
+#include "field_contract.h"
+#include "semantic_scorer.h"
+#include "syntax/syntax_engine.h"
+
+namespace Wge {
+namespace Common {
+
+/**
+ * 4-band inline routing verdict produced by TriEngineDecisionMatrix for Envoy inline proxies.
+ */
+enum class TriEngineRoute : uint8_t {
+  PassFast = 0,            // Score < 20 or strict FieldContract::FastAllow (~95% traffic)
+  GrayZoneEscalateL2 = 1,  // Score 20..69: route to Envoy ext_proc L2 ONNX sidecar (~1-5% traffic)
+  BlockHighConfidence = 2, // Score >= 70 or Tier-1 CVE / FieldViolation / Confirmed AST breakout
+  ShadowAudit = 3,         // Canary / audit-only mode (observe without blocking)
+};
+
+enum class L2ModelTarget : uint8_t {
+  None = 0,
+  WebObfuscationDeberta = 1, // Obfuscated SQLi/XSS/CMDi/SSTI gray-zone classifier
+  PromptGuardMcp = 2,        // Indirect Prompt Injection / MCP Tool Poisoning classifier
+};
+
+enum DecisionReasonFlag : uint32_t {
+  kReasonNone = 0,
+  kReasonContractFastAllow = 1u << 0,
+  kReasonContractViolation = 1u << 1,
+  kReasonTier1CveHit = 1u << 2,
+  kReasonRuleAnomaly = 1u << 3,
+  kReasonSyntaxBreakout = 1u << 4,
+  kReasonSyntaxSuspicious = 1u << 5,
+  kReasonL1Semantic = 1u << 6,
+  kReasonSessionBehavior = 1u << 7,
+  kReasonAntiFpCappedToGray = 1u << 8,
+  kReasonPromptMcpDomain = 1u << 9,
+};
+
+struct SessionRiskContext {
+  uint16_t probing_events_60s{0};  // Distinct anomaly hits from same Session/IP in 60s window
+  uint16_t error_oracle_count{0};  // Consecutive 4xx/5xx error-probing cycles
+  uint16_t id_enum_velocity{0};    // Distinct sequential object IDs accessed in window (BOLA)
+};
+
+struct TriEngineInput {
+  std::string_view payload;
+  FieldType field_type{FieldType::Any};
+  ContractVerdict contract_verdict{ContractVerdict::InspectNormal};
+  uint8_t rule_anomaly_score{0}; // Normalized 0..100 from SecRule Tier 2 CRS
+  bool tier1_cve_hit{false};     // High-confidence path-gated CVE virtual patch hit
+  bool shadow_mode{false};       // Audit-only override
+  Syntax::SyntaxLang preferred_lang{Syntax::SyntaxLang::Any};
+  SessionRiskContext session{};
+};
+
+struct TriEngineConfig {
+  uint8_t gray_zone_low{20};
+  uint8_t block_threshold{70};
+  uint8_t anti_fp_gray_cap{55};
+  uint8_t syntax_breakout_shortcircuit{85};
+  // Fusion weights in 1/100 units (sum to 100 when all three fire)
+  uint8_t weight_rule{35};
+  uint8_t weight_syntax{45};
+  uint8_t weight_l1_semantic{20};
+  Syntax::SyntaxConfig syntax_cfg{};
+};
+
+struct TriEngineDecision {
+  TriEngineRoute route{TriEngineRoute::PassFast};
+  L2ModelTarget l2_model{L2ModelTarget::None};
+  uint8_t fused_score{0}; // 0..100
+  uint32_t reason_flags{kReasonNone};
+  Syntax::SyntaxVerdict syntax{};
+  SemanticResult semantic{};
+};
+
+/**
+ * Tri-Engine Collaborative Decision Matrix:
+ *   Tier 0: Positive Security (FieldContract / FieldType)
+ *   Tier 1: Rule Engine (Tier 1 CVE + Tier 2 Curated CRS Anomaly Score)
+ *   Tier 2: Lightweight AST Syntax Engine (SQL / DB-SQL / HTML5-JS / Shell / SSTI / MCP)
+ *   Tier 3: L1 Inline Micro-Semantics + Session Behavioral Window -> L2 Gray-Zone Routing
+ *
+ * Key Anti-FP invariant:
+ *   Instead of a naive union (which multiplies false positives), Tier 2 rule-only hits on
+ *   FreeText / CodeOrPrompt fields WITHOUT confirmed syntax breakout and WITHOUT evasion layers
+ *   are capped at `anti_fp_gray_cap` (55) so they escalate to L2 ONNX rather than false-blocking!
+ */
+class TriEngineDecisionMatrix final {
+public:
+  [[nodiscard]] static TriEngineDecision evaluate(const TriEngineInput& in,
+                                                  const TriEngineConfig& cfg = {}) {
+    TriEngineDecision out;
+
+    // 1. Tier 0 Positive-Security Short-Circuits
+    if (in.contract_verdict == ContractVerdict::FastAllow) {
+      out.route = TriEngineRoute::PassFast;
+      out.fused_score = 0;
+      out.reason_flags = kReasonContractFastAllow;
+      return out;
+    }
+    if (in.contract_verdict == ContractVerdict::BlockViolation) {
+      out.route = in.shadow_mode ? TriEngineRoute::ShadowAudit : TriEngineRoute::BlockHighConfidence;
+      out.fused_score = 100;
+      out.reason_flags = kReasonContractViolation;
+      return out;
+    }
+
+    // 2. Tier 1 High-Confidence Virtual Patch Short-Circuit
+    if (in.tier1_cve_hit) {
+      out.route = in.shadow_mode ? TriEngineRoute::ShadowAudit : TriEngineRoute::BlockHighConfidence;
+      out.fused_score = 100;
+      out.reason_flags = kReasonTier1CveHit;
+      return out;
+    }
+
+    // 3. Domain-Aware Syntax AST & L1 Micro-Semantic Evaluation
+    const bool is_code_or_prompt = (in.field_type == FieldType::CodeOrPrompt);
+    const bool is_free_text = (in.field_type == FieldType::FreeText);
+
+    Syntax::SyntaxLang lang = in.preferred_lang;
+    if (lang == Syntax::SyntaxLang::Any) {
+      if (is_code_or_prompt) {
+        lang = Syntax::SyntaxLang::McpJsonRpc;
+        out.reason_flags |= kReasonPromptMcpDomain;
+      } else if (is_free_text) {
+        // FreeText (comments/Markdown): prioritize XSS AST over noisy SQL keyword hits.
+        lang = Syntax::SyntaxLang::HtmlJs;
+      }
+    }
+
+    out.syntax = Syntax::SyntaxEngine::analyze(in.payload, lang, cfg.syntax_cfg);
+
+    // Run L1 SemanticScorer only when not a pure CodeOrPrompt domain (where traditional SQL/CMDi
+    // lexical scores create FP on benign coding questions).
+    uint8_t l1_score = 0;
+    if (!is_code_or_prompt) {
+      out.semantic = SemanticScorer::score(in.payload);
+      l1_score = is_free_text ? out.semantic.xss.score : out.semantic.max_score;
+    }
+
+    // 4. Confirmed Syntax AST Breakout Short-Circuit (highest precision detector)
+    if (out.syntax.isBreakout() && out.syntax.confidence >= cfg.syntax_breakout_shortcircuit) {
+      out.reason_flags |= kReasonSyntaxBreakout;
+      out.fused_score = std::max(out.syntax.confidence, in.rule_anomaly_score);
+      out.route = in.shadow_mode ? TriEngineRoute::ShadowAudit : TriEngineRoute::BlockHighConfidence;
+      return out;
+    }
+
+    // 5. Weighted Collaborative Score Fusion + Session Behavioral Boost
+    uint32_t rule_part = in.rule_anomaly_score;
+    if (is_code_or_prompt && in.contract_verdict == ContractVerdict::SkipInjectionRules) {
+      // Suppress traditional CRS SQLi/RCE noise on LLM prompt / source code fields.
+      rule_part = 0;
+    }
+
+    if (rule_part > 0) out.reason_flags |= kReasonRuleAnomaly;
+    if (out.syntax.isBreakout()) out.reason_flags |= kReasonSyntaxBreakout;
+    else if (out.syntax.context == Syntax::ExecutionContext::SuspiciousExpr) {
+      out.reason_flags |= kReasonSyntaxSuspicious;
+    }
+    if (l1_score > 0) out.reason_flags |= kReasonL1Semantic;
+
+    // Session behavioral boost (capped at +25)
+    uint32_t session_boost = 0;
+    if (in.session.probing_events_60s >= 3) session_boost += 12;
+    if (in.session.error_oracle_count >= 2) session_boost += 10;
+    if (in.session.id_enum_velocity >= 20) session_boost += 15;
+    session_boost = std::min<uint32_t>(25u, session_boost);
+    if (session_boost > 0) out.reason_flags |= kReasonSessionBehavior;
+
+    // Weighted fusion + peak preservation for confirmed AST breakout (70..84)
+    uint32_t weighted = (rule_part * cfg.weight_rule +
+                         static_cast<uint32_t>(out.syntax.confidence) * cfg.weight_syntax +
+                         static_cast<uint32_t>(l1_score) * cfg.weight_l1_semantic) /
+                        100u;
+
+    // If multiple engines agree (e.g. rule >= 50 AND syntax >= 50), lift score cleanly.
+    uint32_t combined = weighted + session_boost;
+    if (out.syntax.isBreakout()) {
+      combined = std::max<uint32_t>(combined, out.syntax.confidence);
+    }
+    if (rule_part >= 60 && l1_score >= 60) {
+      combined = std::max<uint32_t>(combined, (rule_part + l1_score) / 2u + session_boost);
+    }
+
+    // 6. Anti-FP Suppression Invariant:
+    // If syntax engine proves PureData AND zero evasion depth AND domain is FreeText/CodeOrPrompt
+    // (or rule-only without any syntax/L1 corroboration), cap inline score inside Gray Zone so
+    // L2 ONNX verifies instead of false-blocking legitimate users!
+    const bool pure_data_no_evasion =
+        (out.syntax.context == Syntax::ExecutionContext::PureData && out.syntax.evasion_depth == 0);
+    if (pure_data_no_evasion &&
+        ((is_free_text || is_code_or_prompt) || (l1_score < 50 && rule_part > 0))) {
+      if (combined >= cfg.block_threshold) {
+        combined = cfg.anti_fp_gray_cap;
+        out.reason_flags |= kReasonAntiFpCappedToGray;
+      }
+    }
+
+    // Also allow pure single-engine suspicious signal (e.g. SSTI {{7*7}} score 58 or MCP stealth
+    // phrase score 62) to reach gray zone directly rather than being diluted below 20.
+    if (out.syntax.context == Syntax::ExecutionContext::SuspiciousExpr) {
+      combined = std::max<uint32_t>(combined, out.syntax.confidence);
+    }
+
+    out.fused_score = static_cast<uint8_t>(std::min<uint32_t>(100u, combined));
+
+    // 7. Route Assignment
+    if (out.fused_score >= cfg.block_threshold) {
+      out.route = in.shadow_mode ? TriEngineRoute::ShadowAudit : TriEngineRoute::BlockHighConfidence;
+    } else if (out.fused_score >= cfg.gray_zone_low) {
+      out.route = TriEngineRoute::GrayZoneEscalateL2;
+      out.l2_model = (is_code_or_prompt || out.syntax.lang == Syntax::SyntaxLang::McpJsonRpc)
+                         ? L2ModelTarget::PromptGuardMcp
+                         : L2ModelTarget::WebObfuscationDeberta;
+    } else {
+      out.route = TriEngineRoute::PassFast;
+    }
+    return out;
+  }
+};
+
+} // namespace Common
+} // namespace Wge

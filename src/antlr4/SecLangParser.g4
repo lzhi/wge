@@ -1186,9 +1186,10 @@ op_verify_cpf: NOT? AT OP_VERIFY_CPF string_with_macro;
 op_verify_ssn: NOT? AT OP_VERIFY_SSN string_with_macro;
 op_within: NOT? AT OP_WITHIN string_with_macro;
 op_rx_default: string_with_macro;
-op_extensions: op_xor | op_semantic_score;
+op_extensions: op_xor | op_semantic_score | op_syntax_ast;
 op_xor: NOT? AT OP_XOR string_with_macro;
 op_semantic_score: NOT? AT OP_SEMANTIC_SCORE string_with_macro;
+op_syntax_ast: NOT? AT OP_SYNTAX_AST string_with_macro;
 
 action:
 	action_meta_data

@@ -665,6 +665,8 @@ OP_SEMANTIC_SCORE:
 	[sS][eE][mM][aA][nN][tT][iI][cC][sS][cC][oO][rR][eE];
 OP_STREQ: [sS][tT][rR][eE][qQ];
 OP_STRMATCH: [sS][tT][rR][mM][aA][tT][cC][hH];
+OP_SYNTAX_AST:
+	[sS][yY][nN][tT][aA][xX][aA][sS][tT];
 OP_UNCONDITIONAL_MATCH:
 	[uU][nN][cC][oO][nN][dD][iI][tT][iI][oO][nN][aA][lL][mM][aA][tT][cC][hH] -> pushMode(
 		ModeSecRuleOperatorValue);
