@@ -672,6 +672,122 @@ TEST(Wave5ExplainOptTest, TightBudgetAndHostileNonUtf8ValidJsonGuarantee) {
   EXPECT_NE(full_js.find("\\u00c0\\u00af"), std::string::npos);
 }
 
+// ============================================================================
+// 7. Exact Score Ledger Accounting, Counterfactual Replay, >2KB Offsets, >64 Decoy DLP
+// ============================================================================
+TEST(Wave5ExplainOptTest, ExactLedgerSumCounterfactualsLargeOffsetsAndDecoyDlpSafety) {
+  ExplainConfig ecfg;
+  ecfg.level = ExplainLevel::FullTrace;
+  ecfg.redact_sensitive_spans = true;
+
+  auto checkLedgerInvariant = [&](const TriEngineInput& in, const FinalInlineVerdict& fv,
+                                  const TriEngineConfig& tcfg = {}, uint64_t rule_id = 0) {
+    auto rec = ExplainBuilder::build(in, fv, ecfg, "req-inv", "/api/v1/test", "q", "http", rule_id,
+                                     10, tcfg);
+    EXPECT_TRUE(rec.fusion.replay_consistent);
+    int sum = 0;
+    for (const auto& sc : rec.score_ledger) {
+      sum += sc.weighted_delta;
+      if (sc.source == LedgerSource::Tier4L2Model) {
+        EXPECT_EQ(sc.weighted_delta, 0);
+      }
+    }
+    EXPECT_EQ(sum, static_cast<int>(rec.l1_fused_score));
+    const std::string js = ExplainSerializer::toJson(rec, 4096);
+    EXPECT_TRUE(StrictJsonValidator::validate(js));
+    EXPECT_NE(js.find("\"replay_ok\":true"), std::string::npos);
+    return rec;
+  };
+
+  // A) AST breakout short-circuit (score 100) + higher rule score override
+  {
+    TriEngineInput in;
+    in.payload = "' UNION SELECT password FROM users--";
+    in.preferred_lang = SyntaxLang::Sql;
+    in.rule_anomaly_score = 100;
+    FinalInlineVerdict fv;
+    fv.l1_decision = TriEngineDecisionMatrix::evaluate(in);
+    fv.action = L2Action::Block;
+    auto rec = checkLedgerInvariant(in, fv, {}, 942100);
+    for (const auto& ev : rec.evidence) {
+      if (ev.source == LedgerSource::Tier2SyntaxAst) {
+        EXPECT_EQ(ev.rule_id, 0u);
+      }
+    }
+  }
+
+  // B) SuspiciousExpr + Session boost counterfactual flip
+  {
+    TriEngineInput in;
+    in.payload = "{{7*7}}";
+    in.session.probing_events_60s = 5;
+    in.session.error_oracle_count = 3;
+    FinalInlineVerdict fv;
+    fv.l1_decision = TriEngineDecisionMatrix::evaluate(in);
+    fv.action = L2Action::Block;
+    auto rec = checkLedgerInvariant(in, fv);
+    EXPECT_TRUE(rec.counterfactuals.would_have_passed_without_session_boost);
+  }
+
+  // C) L2 called (both Allow and Block) MUST keep Tier4L2Model delta == 0 and sum == l1_fused_score
+  {
+    TriEngineInput in;
+    in.payload = "{{7*7}}";
+    MockL2Client l2;
+    l2.resp = L2InspectResponse{L2CallStatus::Ok, L2Action::Block, 0.912f, 4100, "mock_sim_block"};
+    L2GrayZoneDispatcher disp(&l2);
+    auto fv = disp.adjudicate(in, "req-l2", "/render", "t");
+    auto rec = checkLedgerInvariant(in, fv);
+    EXPECT_EQ(rec.cross_matrix.l2_threat_label, "mock_sim_block");
+    EXPECT_EQ(rec.final_action, L2Action::Block);
+  }
+
+  // D) >2048B payload (3036B) with SQLi at offset 3000 -> snippet_start aligns window to offset!
+  {
+    const std::string big_payload = std::string(3000, 'a') + "' UNION SELECT password FROM users--";
+    TriEngineInput in;
+    in.payload = big_payload;
+    in.preferred_lang = SyntaxLang::Sql;
+    FinalInlineVerdict fv;
+    fv.l1_decision = TriEngineDecisionMatrix::evaluate(in);
+    fv.action = L2Action::Block;
+    auto rec = checkLedgerInvariant(in, fv);
+    ASSERT_FALSE(rec.evidence.empty());
+    bool found_union_in_window = false;
+    for (const auto& ev : rec.evidence) {
+      EXPECT_LE(ev.snippet_start, ev.canonical_offset);
+      if (ev.canonical_offset >= 3000u) {
+        const size_t rel = ev.canonical_offset - ev.snippet_start;
+        EXPECT_LT(rel, ev.snippet_redacted.size());
+        if (ev.snippet_redacted.find("UNION") != std::string::npos) {
+          found_union_in_window = true;
+        }
+      }
+    }
+    EXPECT_TRUE(found_union_in_window);
+  }
+
+  // E) Anti-decoy DLP redaction safety: >64 decoy AWS keys before a real secret MUST NOT saturate!
+  {
+    std::string decoy_payload;
+    for (int i = 0; i < 70; ++i) {
+      decoy_payload += "k=AKIAIOSFODNN7EXAMPLE&";
+    }
+    decoy_payload += "real=LTAI5tAbCdEfGhIjKlMn&password=SuperSecret99&q=' UNION SELECT 1--";
+    TriEngineInput in;
+    in.payload = decoy_payload;
+    in.preferred_lang = SyntaxLang::Sql;
+    FinalInlineVerdict fv;
+    fv.l1_decision = TriEngineDecisionMatrix::evaluate(in);
+    fv.action = L2Action::Block;
+    auto rec = checkLedgerInvariant(in, fv);
+    const std::string js = ExplainSerializer::toJson(rec, 4096);
+    EXPECT_EQ(js.find("AKIAIOSFODNN7EXAMPLE"), std::string::npos);
+    EXPECT_EQ(js.find("LTAI5tAbCdEfGhIjKlMn"), std::string::npos);
+    EXPECT_EQ(js.find("SuperSecret99"), std::string::npos);
+  }
+}
+
 } // namespace
 } // namespace Common
 } // namespace Wge

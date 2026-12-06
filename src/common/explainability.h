@@ -88,14 +88,60 @@ enum class LedgerSource : uint8_t {
   Tier3SessionBehavior = 5,
   AntiFpSuppression = 6,
   Tier4L2Model = 7,
+  FusionAdjustment = 8, // consensus lift, clamp-to-100, or (never expected) replay residual
 };
 
+/**
+ * One step of the score waterfall. LEDGER INVARIANT (enforced by ExplainBuilder and by
+ * tools/explain_kit/validate_explain_samples.py): the weighted_delta values of all entries sum
+ * EXACTLY to ExplainRecord::l1_fused_score. Entries are produced by replaying the
+ * TriEngineDecisionMatrix fusion arithmetic step by step (explain_detail::replayFusion):
+ *   - additive terms (rule / syntax / L1 weighted parts, session boost)
+ *   - max()-lifts (raw_score = candidate value, delta = lift actually applied, may be 0)
+ *   - Anti-FP cap (delta = cap - running score, <= 0)
+ *   - clamp to 100
+ * Tier4L2Model entries are informational (delta 0): L2 adjudicates the final action but never
+ * modifies l1_fused_score.
+ */
 struct ScoreContribution {
   LedgerSource source{LedgerSource::Tier2Rule};
   int16_t raw_score{0};
   int16_t weighted_delta{0};
   uint16_t weight_pct{0};
   std::string_view detail_code;
+};
+
+/**
+ * Exact inputs + config of the inline fusion so a control plane can re-run the same integer
+ * arithmetic for what-if analysis (threshold / Anti-FP / session toggles) instead of guessing.
+ */
+struct FusionTrace {
+  // Config snapshot (TriEngineConfig actually used)
+  uint8_t gray_zone_low{20};
+  uint8_t block_threshold{70};
+  uint8_t anti_fp_gray_cap{55};
+  uint8_t syntax_breakout_shortcircuit{85};
+  uint8_t weight_rule{35};
+  uint8_t weight_syntax{45};
+  uint8_t weight_l1_semantic{20};
+  // Short-circuit kind: 0 none, 1 contract fast-allow, 2 contract violation, 3 tier1 CVE
+  uint8_t short_circuit{0};
+  // Inputs
+  uint8_t rule_score{0};     // raw TriEngineInput::rule_anomaly_score
+  uint8_t rule_part{0};      // after CodeOrPrompt+SkipInjectionRules suppression
+  uint8_t syntax_conf{0};
+  bool syntax_breakout{false};
+  bool syntax_suspicious{false};
+  bool syntax_pure_data{false};
+  uint8_t syntax_evasion_depth{0};
+  uint8_t l1_effective{0};   // FreeText: max(xss,ssrf,ssti,prompt,mcp); else max_score
+  uint8_t l1_lfi_score{0};   // L1 path_traversal.score (for >= 80 non-FreeText/CodeOrPrompt lift)
+  bool field_free_or_code{false};
+  uint8_t session_boost{0};
+  bool depth_limit_hit{false};
+  // Replay result
+  uint8_t replayed_score{0};
+  bool replay_consistent{true}; // replayed_score == l1_fused_score
 };
 
 struct EvidenceAtom {
@@ -105,10 +151,21 @@ struct EvidenceAtom {
   uint32_t signal_flag_bit{0};
   uint32_t canonical_offset{0};
   uint32_t canonical_length{0};
+  uint32_t snippet_start{0}; // Byte offset of snippet_redacted[0] in redacted_canonical
   std::string snippet_redacted;
   ThreatTaxonomy taxonomy{};
 };
 
+/**
+ * Counterfactuals are computed by re-running explain_detail::replayFusion with one mechanism
+ * disabled (exact integer replay, not a heuristic):
+ *   would_have_blocked_without_anti_fp: fused < block_threshold AND replay without the Anti-FP
+ *     cap reaches >= block_threshold. NOTE: kReasonAntiFpCappedToGray is also raised when only
+ *     the standalone rule score was >= threshold while the fused score was already below it; in
+ *     that case the cap changed nothing and this flag is FALSE.
+ *   would_have_passed_without_session_boost: fused >= block_threshold AND replay without the
+ *     session boost falls below block_threshold.
+ */
 struct CounterfactualInfo {
   bool would_have_blocked_without_anti_fp{false};
   bool would_have_passed_without_session_boost{false};
@@ -152,6 +209,7 @@ struct EngineCrossMatrix {
   L2ModelTarget l2_model{L2ModelTarget::None};
   float l2_malicious_prob{0.0f};
   L2Action l2_action{L2Action::Allow};
+  std::string l2_threat_label;
 };
 
 /**
@@ -187,6 +245,7 @@ struct ExplainRecord {
   EngineCrossMatrix cross_matrix{};
   PayloadFingerprint fingerprint{};
   SessionRiskContext session_snapshot{};
+  FusionTrace fusion{};
 
   std::vector<DecodeLineageStep> decode_lineage;
   std::vector<ScoreContribution> score_ledger;
@@ -257,6 +316,7 @@ namespace explain_detail {
   case LedgerSource::Tier3SessionBehavior: return "Tier3SessionBehavior";
   case LedgerSource::AntiFpSuppression: return "AntiFpSuppression";
   case LedgerSource::Tier4L2Model: return "Tier4L2Model";
+  case LedgerSource::FusionAdjustment: return "FusionAdjustment";
   default: return "Unknown";
   }
 }
@@ -787,8 +847,8 @@ namespace explain_detail {
 [[nodiscard]] inline std::string redactForExplain(
     std::string_view text, bool enable_redact, size_t max_len, bool& out_redacted,
     std::vector<std::string_view>& out_cats,
-    std::vector<RedactionSpan>* out_merged_spans = nullptr) {
-  const std::string_view bounded = truncateUtf8Safe(text, 2048);
+    std::vector<RedactionSpan>* out_merged_spans = nullptr, size_t scan_cap = 2048) {
+  const std::string_view bounded = truncateUtf8Safe(text, scan_cap);
   if (!enable_redact || bounded.empty()) {
     return std::string(truncateUtf8Safe(bounded, max_len));
   }
@@ -796,7 +856,11 @@ namespace explain_detail {
   DlpScanConfig dlp_cfg;
   // Exclude noisy generic email/mobile unless high-confidence secrets + checksum PII (CC/CN_ID)
   dlp_cfg.enabled_categories = kDlpSecretsMask | kDlpCreditCard | kDlpCnIdCard;
-  dlp_cfg.max_scan_bytes = 2048;
+  dlp_cfg.max_scan_bytes = scan_cap;
+  // SECURITY: the default 64-finding cap lets an attacker prepend 64 decoy secrets so a real one
+  // after them is never redacted. Every finding consumes >= 1 byte, so cap >= bytes can never
+  // saturate.
+  dlp_cfg.max_findings = std::max<size_t>(64, bounded.size());
   const DlpScanResult sr = DlpScanner::scan(bounded, dlp_cfg);
   if (!sr.hasFindings()) {
     return std::string(truncateUtf8Safe(bounded, max_len));
@@ -1321,6 +1385,176 @@ private:
  * Cold-path forensic ExplainRecord builder.
  * NEVER called on PassFast traffic when ExplainLevel <= OnGrayOrBlock.
  */
+namespace explain_detail {
+
+/**
+ * Snapshot of the exact fusion inputs that TriEngineDecisionMatrix::evaluate() consumed.
+ * Mirrors tri_engine_decision.h steps 1-7; any drift is surfaced (never hidden) as
+ * FusionTrace::replay_consistent=false plus a `fusion.unexplained_residual` ledger entry.
+ */
+[[nodiscard]] inline FusionTrace makeFusionTrace(const TriEngineInput& in, const TriEngineDecision& d,
+                                                 const TriEngineConfig& cfg) noexcept {
+  FusionTrace t;
+  t.gray_zone_low = cfg.gray_zone_low;
+  t.block_threshold = cfg.block_threshold;
+  t.anti_fp_gray_cap = cfg.anti_fp_gray_cap;
+  t.syntax_breakout_shortcircuit = cfg.syntax_breakout_shortcircuit;
+  t.weight_rule = cfg.weight_rule;
+  t.weight_syntax = cfg.weight_syntax;
+  t.weight_l1_semantic = cfg.weight_l1_semantic;
+  if (in.contract_verdict == ContractVerdict::FastAllow) {
+    t.short_circuit = 1;
+  } else if (in.contract_verdict == ContractVerdict::BlockViolation) {
+    t.short_circuit = 2;
+  } else if (in.tier1_cve_hit) {
+    t.short_circuit = 3;
+  }
+  const bool is_code = (in.field_type == FieldType::CodeOrPrompt);
+  const bool is_free = (in.field_type == FieldType::FreeText);
+  t.rule_score = in.rule_anomaly_score;
+  t.rule_part = (is_code && in.contract_verdict == ContractVerdict::SkipInjectionRules)
+                    ? 0
+                    : in.rule_anomaly_score;
+  t.syntax_conf = d.syntax.confidence;
+  t.syntax_breakout = d.syntax.isBreakout();
+  t.syntax_suspicious = (d.syntax.context == Syntax::ExecutionContext::SuspiciousExpr);
+  t.syntax_pure_data = (d.syntax.context == Syntax::ExecutionContext::PureData);
+  t.syntax_evasion_depth = d.syntax.evasion_depth;
+  t.l1_effective = is_free ? std::max({d.semantic.xss.score, d.semantic.ssrf.score,
+                                       d.semantic.ssti.score, d.semantic.prompt_injection.score,
+                                       d.semantic.mcp_tool_abuse.score})
+                           : d.semantic.max_score;
+  t.l1_lfi_score = d.semantic.path_traversal.score;
+  t.field_free_or_code = is_free || is_code;
+  uint32_t boost = 0;
+  if (in.session.probing_events_60s >= 3) boost += 12;
+  if (in.session.error_oracle_count >= 2) boost += 10;
+  if (in.session.id_enum_velocity >= 20) boost += 15;
+  t.session_boost = static_cast<uint8_t>(std::min<uint32_t>(25u, boost));
+  t.depth_limit_hit = !in.payload.empty() && cfg.syntax_cfg.enable_auto_canonicalize &&
+                      in.preferred_lang != Syntax::SyntaxLang::DbSql &&
+                      (d.semantic.canonicalize_flags & kCanonicalizeFlagDepthLimitHit) != 0;
+  return t;
+}
+
+struct FusionReplayOptions {
+  bool disable_anti_fp{false};
+  bool disable_session_boost{false};
+};
+
+/**
+ * Exact integer replay of the fusion arithmetic. When `ledger` is non-null, appends one
+ * ScoreContribution per step whose weighted_delta values sum exactly to the returned score.
+ */
+[[nodiscard]] inline uint8_t replayFusion(const FusionTrace& t, const FusionReplayOptions& opt,
+                                          std::vector<ScoreContribution>* ledger) {
+  auto push = [&](LedgerSource s, int64_t raw, int64_t delta, uint32_t w, std::string_view code) {
+    if (ledger != nullptr) {
+      ledger->push_back({s, static_cast<int16_t>(raw), static_cast<int16_t>(delta),
+                         static_cast<uint16_t>(w), code});
+    }
+  };
+  switch (t.short_circuit) {
+  case 1:
+    push(LedgerSource::Tier0Contract, 0, 0, 0, "contract.fast_allow");
+    return 0;
+  case 2:
+    push(LedgerSource::Tier0Contract, 100, 100, 100, "contract.violation");
+    return 100;
+  case 3:
+    push(LedgerSource::Tier1Cve, 100, 100, 100, "tier1.cve_hit");
+    return 100;
+  default:
+    break;
+  }
+
+  const uint32_t conf = t.syntax_conf;
+  // Step 4: confirmed AST breakout short-circuit -> max(conf, raw rule score)
+  if (t.syntax_breakout && conf >= t.syntax_breakout_shortcircuit) {
+    push(LedgerSource::Tier2SyntaxAst, conf, conf, 100, "syntax.breakout_short_circuit");
+    if (t.rule_score > conf) {
+      push(LedgerSource::Tier2Rule, t.rule_score, t.rule_score - conf, 100,
+           "rule.peak_over_syntax");
+    }
+    return static_cast<uint8_t>(std::max<uint32_t>(conf, t.rule_score));
+  }
+
+  // Step 5: weighted fusion. Cumulative floors make the three deltas sum to the engine's
+  // single floor((r*wr + c*ws + l*wl) / 100) exactly.
+  const uint32_t rule_part = t.rule_part;
+  const uint32_t l1 = t.l1_effective;
+  const uint32_t s1 = rule_part * t.weight_rule;
+  const uint32_t s2 = s1 + conf * t.weight_syntax;
+  const uint32_t s3 = s2 + l1 * t.weight_l1_semantic;
+  if (t.rule_score > 0 && rule_part == 0) {
+    push(LedgerSource::Tier2Rule, t.rule_score, 0, 0, "rule.suppressed_code_or_prompt");
+  }
+  if (rule_part > 0) {
+    push(LedgerSource::Tier2Rule, rule_part, s1 / 100u, t.weight_rule, "rule.crs_anomaly");
+  }
+  if (conf > 0 || t.syntax_pure_data) {
+    push(LedgerSource::Tier2SyntaxAst, conf, s2 / 100u - s1 / 100u, t.weight_syntax,
+         t.syntax_breakout ? "syntax.confirmed_breakout" : "syntax.pure_data_or_suspicious");
+  }
+  if (l1 > 0) {
+    push(LedgerSource::Tier3L1Semantic, l1, s3 / 100u - s2 / 100u, t.weight_l1_semantic,
+         "l1.micro_semantic");
+  }
+  uint32_t combined = s3 / 100u;
+  const uint32_t boost = opt.disable_session_boost ? 0u : t.session_boost;
+  if (boost > 0) {
+    push(LedgerSource::Tier3SessionBehavior, boost, boost, 100, "session.window_boost");
+    combined += boost;
+  }
+  auto lift = [&](uint32_t cand, LedgerSource s, std::string_view code) {
+    if (cand > combined) {
+      push(s, cand, cand - combined, 100, code);
+      combined = cand;
+    }
+  };
+  if (t.syntax_breakout) {
+    lift(conf, LedgerSource::Tier2SyntaxAst, "fusion.breakout_peak_lift");
+  }
+  if (rule_part >= 60 && l1 >= 60) {
+    lift((rule_part + l1) / 2u + boost, LedgerSource::FusionAdjustment,
+         "fusion.rule_l1_consensus_lift");
+  }
+  if (!t.field_free_or_code && t.l1_lfi_score >= 80u) {
+    lift(static_cast<uint32_t>(t.l1_lfi_score) + boost, LedgerSource::Tier3L1Semantic,
+         "l1.path_traversal_high_conf_lift");
+  }
+  // Step 6: Anti-FP invariant
+  const bool pure_data_no_evasion = t.syntax_pure_data && t.syntax_evasion_depth == 0;
+  if (!opt.disable_anti_fp && pure_data_no_evasion &&
+      (t.field_free_or_code || (l1 < 50 && rule_part > 0))) {
+    if (combined >= t.block_threshold) {
+      push(LedgerSource::AntiFpSuppression, combined,
+           static_cast<int64_t>(t.anti_fp_gray_cap) - static_cast<int64_t>(combined), 0,
+           "anti_fp.cap_pure_data_to_gray");
+      combined = t.anti_fp_gray_cap;
+    } else if (rule_part >= t.block_threshold) {
+      // Flag-only branch: the standalone rule score would have blocked, but the fused score is
+      // already below threshold; the cap changes nothing (delta 0).
+      push(LedgerSource::AntiFpSuppression, rule_part, 0, 0, "anti_fp.rule_only_held_in_gray");
+    }
+  }
+  if (t.syntax_suspicious) {
+    lift(conf + boost, LedgerSource::Tier2SyntaxAst, "syntax.suspicious_expr_floor");
+  }
+  if (t.depth_limit_hit) {
+    lift(static_cast<uint32_t>(t.gray_zone_low) + 15u + boost, LedgerSource::Tier2SyntaxAst,
+         "canonicalize.depth_limit_escalation");
+  }
+  if (combined > 100u) {
+    push(LedgerSource::FusionAdjustment, combined, 100 - static_cast<int64_t>(combined), 0,
+         "fusion.clamp_100");
+    combined = 100u;
+  }
+  return static_cast<uint8_t>(combined);
+}
+
+} // namespace explain_detail
+
 class ExplainBuilder final {
 public:
   [[nodiscard]] static constexpr bool shouldEmit(ExplainLevel level,
@@ -1415,9 +1649,12 @@ public:
     }
 
     // 2. Step-by-step cold-path Decode Lineage replay (L0 -> L1 -> L2 -> ...)
-    // Zero-copy on layer 0 when unencoded; mirrors TriEngineDecisionMatrix max_depth=5 so
-    // offsets stay aligned and DepthLimitHit / MultiLayer / NullStripped flags are never missed.
-    std::string_view current_view = explain_detail::truncateUtf8Safe(in.payload, 2048);
+    // Zero-copy on layer 0 when unencoded; mirrors TriEngineDecisionMatrix max_input_bytes (8192B)
+    // and max_depth=5 so evidence byte offsets stay aligned even on >2KB payloads.
+    const Syntax::SyntaxConfig eff_syntax_cfg =
+        Syntax::SyntaxEngine::normalizeConfig(tri_cfg.syntax_cfg);
+    std::string_view current_view =
+        explain_detail::truncateUtf8Safe(in.payload, eff_syntax_cfg.max_input_bytes);
     std::string current_owned;
     uint32_t all_canon_flags = d.semantic.canonicalize_flags;
     uint32_t replay_layers = 0;
@@ -1426,7 +1663,7 @@ public:
         (d.semantic.canonicalize_layers == 0 && d.semantic.canonicalize_flags == kCanonicalizeFlagNone &&
          d.syntax.evasion_depth == 0 && (d.semantic.max_score > 0 || d.syntax.tokens_consumed > 0));
 
-    if (!tri_already_proved_unencoded && tri_cfg.syntax_cfg.enable_auto_canonicalize &&
+    if (!tri_already_proved_unencoded && eff_syntax_cfg.enable_auto_canonicalize &&
         in.preferred_lang != Syntax::SyntaxLang::DbSql && !current_view.empty()) {
       const size_t replay_limit = std::max<size_t>(cfg.max_lineage_steps, 5u);
       CanonicalizeConfig step_cfg;
@@ -1459,7 +1696,8 @@ public:
           dls.flags = step_flags;
           dls.preview_redacted = explain_detail::redactForExplain(
               step.view(), cfg.redact_sensitive_spans, cfg.max_snippet_bytes, rec.redacted,
-              rec.redacted_categories);
+              rec.redacted_categories, nullptr,
+              std::max<size_t>(2048u, step.view().size()));
           rec.decode_lineage.push_back(std::move(dls));
         }
 
@@ -1553,84 +1791,54 @@ public:
     rec.cross_matrix.l2_model = d.l2_model;
     rec.cross_matrix.l2_malicious_prob = verdict.l2_response.malicious_prob;
     rec.cross_matrix.l2_action = verdict.l2_response.action;
+    if (rec.cross_matrix.l2_called && !verdict.l2_response.threat_label.empty()) {
+      rec.cross_matrix.l2_threat_label = verdict.l2_response.threat_label;
+    }
 
-    // 5. Score Ledger & Counterfactuals (mirrors TriEngineDecisionMatrix effective terms)
-    rec.score_ledger.reserve(6);
-    if ((d.reason_flags & kReasonContractViolation) != 0) {
+    // 5. Score Ledger & Counterfactuals via exact replayFusion() so
+    //    sum(score_ledger[].weighted_delta) == l1_fused_score ALWAYS holds.
+    rec.fusion = explain_detail::makeFusionTrace(in, d, tri_cfg);
+    rec.fusion.depth_limit_hit =
+        !in.payload.empty() && eff_syntax_cfg.enable_auto_canonicalize &&
+        in.preferred_lang != Syntax::SyntaxLang::DbSql &&
+        ((d.semantic.canonicalize_flags | all_canon_flags) & kCanonicalizeFlagDepthLimitHit) != 0;
+    rec.score_ledger.reserve(8);
+    const uint8_t replayed_score = explain_detail::replayFusion(rec.fusion, {}, &rec.score_ledger);
+    rec.fusion.replayed_score = replayed_score;
+    rec.fusion.replay_consistent = (replayed_score == d.fused_score);
+    if (!rec.fusion.replay_consistent) {
       rec.score_ledger.push_back(
-          {LedgerSource::Tier0Contract, 100, 100, 100, "contract.violation"});
-    }
-    if (in.tier1_cve_hit) {
-      rec.score_ledger.push_back({LedgerSource::Tier1Cve, 100, 100, 100, "tier1.cve_hit"});
-    }
-    const uint8_t effective_rule_score =
-        (in.field_type == FieldType::CodeOrPrompt &&
-         in.contract_verdict == ContractVerdict::SkipInjectionRules)
-            ? 0
-            : in.rule_anomaly_score;
-    if (effective_rule_score > 0) {
-      const int16_t delta =
-          static_cast<int16_t>((effective_rule_score * tri_cfg.weight_rule) / 100u);
-      rec.score_ledger.push_back({LedgerSource::Tier2Rule, effective_rule_score, delta,
-                                  tri_cfg.weight_rule, "rule.crs_anomaly"});
-    }
-    if (d.syntax.confidence > 0 || d.syntax.context == Syntax::ExecutionContext::PureData) {
-      const int16_t delta =
-          static_cast<int16_t>((d.syntax.confidence * tri_cfg.weight_syntax) / 100u);
-      rec.score_ledger.push_back({LedgerSource::Tier2SyntaxAst, d.syntax.confidence, delta,
-                                  tri_cfg.weight_syntax,
-                                  d.syntax.isBreakout() ? "syntax.confirmed_breakout"
-                                                        : "syntax.pure_data_or_suspicious"});
-    }
-    if ((all_canon_flags & kCanonicalizeFlagDepthLimitHit) != 0 && d.syntax.confidence == 0) {
-      const int16_t floor_score = static_cast<int16_t>(tri_cfg.gray_zone_low + 15u);
-      rec.score_ledger.push_back({LedgerSource::Tier2SyntaxAst, floor_score, floor_score, 100,
-                                  "canonicalize.depth_limit_escalation"});
-    }
-    const uint8_t effective_l1_score =
-        (in.field_type == FieldType::FreeText)
-            ? std::max({d.semantic.xss.score, d.semantic.ssrf.score, d.semantic.ssti.score,
-                        d.semantic.prompt_injection.score, d.semantic.mcp_tool_abuse.score})
-            : d.semantic.max_score;
-    if (effective_l1_score > 0) {
-      const int16_t delta =
-          static_cast<int16_t>((effective_l1_score * tri_cfg.weight_l1_semantic) / 100u);
-      rec.score_ledger.push_back({LedgerSource::Tier3L1Semantic, effective_l1_score, delta,
-                                  tri_cfg.weight_l1_semantic, "l1.micro_semantic"});
-    }
-    int16_t session_boost = 0;
-    if (in.session.probing_events_60s >= 3) session_boost += 12;
-    if (in.session.error_oracle_count >= 2) session_boost += 10;
-    if (in.session.id_enum_velocity >= 20) session_boost += 15;
-    session_boost = std::min<int16_t>(25, session_boost);
-    if (session_boost > 0) {
-      rec.score_ledger.push_back({LedgerSource::Tier3SessionBehavior, session_boost, session_boost,
-                                  100, "session.window_boost"});
-    }
-    if (rec.anti_fp_capped) {
-      // Anti-FP suppression delta is strictly <= 0 (clamped so low rule_anomaly_score never looks positive)
-      const int16_t suppressed = static_cast<int16_t>(std::min<int>(
-          0, static_cast<int>(tri_cfg.anti_fp_gray_cap) - static_cast<int>(effective_rule_score)));
-      rec.score_ledger.push_back({LedgerSource::AntiFpSuppression, effective_rule_score, suppressed,
-                                  0, "anti_fp.cap_pure_data_to_gray"});
+          {LedgerSource::FusionAdjustment, static_cast<int16_t>(d.fused_score),
+           static_cast<int16_t>(static_cast<int>(d.fused_score) - static_cast<int>(replayed_score)),
+           0, "fusion.unexplained_residual"});
     }
     if (rec.cross_matrix.l2_called) {
       const float safe_prob = std::isfinite(verdict.l2_response.malicious_prob)
                                   ? std::clamp(verdict.l2_response.malicious_prob, 0.0f, 1.0f)
                                   : 0.0f;
       const int16_t l2_pct = static_cast<int16_t>(safe_prob * 100.0f);
-      rec.score_ledger.push_back({LedgerSource::Tier4L2Model, l2_pct,
-                                  static_cast<int16_t>(l2_pct - static_cast<int16_t>(d.fused_score)),
-                                  100,
-                                  verdict.l2_response.action == L2Action::Block ? "l2.block"
-                                                                                : "l2.allow"});
+      std::string_view l2_code = "l2.allow";
+      switch (verdict.l2_response.action) {
+      case L2Action::Block: l2_code = "l2.block"; break;
+      case L2Action::Challenge: l2_code = "l2.challenge"; break;
+      case L2Action::Redact: l2_code = "l2.redact"; break;
+      case L2Action::Allow:
+      default: l2_code = "l2.allow"; break;
+      }
+      // Informational entry: delta=0 because L2 adjudicates final_action without altering l1_fused_score.
+      rec.score_ledger.push_back({LedgerSource::Tier4L2Model, l2_pct, 0, 0, l2_code});
     }
 
-    rec.counterfactuals.would_have_blocked_without_anti_fp = rec.anti_fp_capped;
+    const uint8_t score_without_anti_fp =
+        explain_detail::replayFusion(rec.fusion, {true, false}, nullptr);
+    const uint8_t score_without_session =
+        explain_detail::replayFusion(rec.fusion, {false, true}, nullptr);
+    rec.counterfactuals.would_have_blocked_without_anti_fp =
+        (d.fused_score < tri_cfg.block_threshold &&
+         score_without_anti_fp >= tri_cfg.block_threshold);
     rec.counterfactuals.would_have_passed_without_session_boost =
-        (session_boost > 0 && d.fused_score >= tri_cfg.block_threshold &&
-         (static_cast<int>(d.fused_score) - session_boost) <
-             static_cast<int>(tri_cfg.block_threshold));
+        (rec.fusion.session_boost > 0 && d.fused_score >= tri_cfg.block_threshold &&
+         score_without_session < tri_cfg.block_threshold);
     rec.counterfactuals.distance_to_block_threshold = static_cast<int16_t>(
         static_cast<int>(d.fused_score) - static_cast<int>(tri_cfg.block_threshold));
 
@@ -1641,24 +1849,33 @@ public:
     std::vector<RedactionSpan> merged_spans;
     const std::string redacted_canonical = explain_detail::redactForExplain(
         current_view, cfg.redact_sensitive_spans, std::string_view::npos, rec.redacted,
-        rec.redacted_categories, &merged_spans);
+        rec.redacted_categories, &merged_spans, std::max<size_t>(2048u, current_view.size()));
     const std::string_view redacted_sv(redacted_canonical);
 
-    auto sliceSnippet = [&](size_t mapped_start, size_t mapped_len) -> std::string {
+    struct SlicedSnippet {
+      uint32_t start{0};
+      std::string text;
+    };
+    auto sliceSnippet = [&](size_t mapped_start, size_t mapped_len) -> SlicedSnippet {
       if (redacted_sv.empty()) {
         return {};
       }
       const size_t raw_ctx_start = (mapped_start > 24) ? (mapped_start - 24) : 0;
-      const size_t ctx_start = explain_detail::alignUtf8StartForward(redacted_sv, raw_ctx_start);
+      size_t ctx_start = explain_detail::alignUtf8StartForward(redacted_sv, raw_ctx_start);
+      if (ctx_start > mapped_start) {
+        ctx_start = mapped_start;
+      }
       const size_t raw_ctx_end =
           std::min<size_t>(redacted_sv.size(), mapped_start + mapped_len + 24);
       const std::string_view window =
           (ctx_start < redacted_sv.size() && raw_ctx_end > ctx_start)
               ? redacted_sv.substr(ctx_start, raw_ctx_end - ctx_start)
               : redacted_sv;
+      const size_t eff_start =
+          (ctx_start < redacted_sv.size() && raw_ctx_end > ctx_start) ? ctx_start : 0;
       const std::string_view bounded =
           explain_detail::truncateUtf8Safe(window, cfg.max_snippet_bytes);
-      return std::string(bounded.data(), bounded.size());
+      return {static_cast<uint32_t>(eff_start), std::string(bounded.data(), bounded.size())};
     };
 
     const std::string_view default_snippet_sv =
@@ -1686,7 +1903,7 @@ public:
                                                     true)
               : mapped_start;
       const size_t mapped_len = (mapped_end > mapped_start) ? (mapped_end - mapped_start) : 0;
-      const std::string snip_str = sliceSnippet(mapped_start, mapped_len);
+      const SlicedSnippet snip = sliceSnippet(mapped_start, mapped_len);
 
       // Decompose multi-bit evidence flags so every AST signal is exported individually
       uint32_t rem_bits = ev.flag;
@@ -1708,13 +1925,14 @@ public:
         if (!duplicate) {
           EvidenceAtom atom;
           atom.source = LedgerSource::Tier2SyntaxAst;
-          atom.rule_id = matched_rule_id;
+          atom.rule_id = 0;
           atom.signal_code = sig_code;
           atom.signal_flag_bit = single_bit;
           atom.canonical_offset = static_cast<uint32_t>(mapped_start);
           atom.canonical_length = static_cast<uint32_t>(mapped_len);
+          atom.snippet_start = snip.start;
           atom.taxonomy = explain_detail::taxonomyForAstFlag(d.syntax.lang, single_bit);
-          atom.snippet_redacted = snip_str;
+          atom.snippet_redacted = snip.text;
           rec.evidence.push_back(std::move(atom));
         }
         rem_bits &= ~single_bit;
@@ -1730,11 +1948,12 @@ public:
         const uint32_t single_bit = unemitted_ast & (~unemitted_ast + 1u);
         EvidenceAtom atom;
         atom.source = LedgerSource::Tier2SyntaxAst;
-        atom.rule_id = matched_rule_id;
+        atom.rule_id = 0;
         atom.signal_code = explain_detail::signalCodeForAstFlag(d.syntax.lang, single_bit);
         atom.signal_flag_bit = single_bit;
         atom.canonical_offset = 0;
         atom.canonical_length = static_cast<uint32_t>(redacted_sv.size());
+        atom.snippet_start = 0;
         atom.taxonomy = explain_detail::taxonomyForAstFlag(d.syntax.lang, single_bit);
         atom.snippet_redacted = makeDefaultSnippet();
         rec.evidence.push_back(std::move(atom));
@@ -1765,7 +1984,7 @@ public:
                                                       true)
                 : mapped_start;
         const size_t mapped_len = (mapped_end > mapped_start) ? (mapped_end - mapped_start) : 0;
-        const std::string snip_str = sliceSnippet(mapped_start, mapped_len);
+        const SlicedSnippet snip = sliceSnippet(mapped_start, mapped_len);
 
         uint32_t rem_bits = sp.signal_bit;
         do {
@@ -1773,13 +1992,14 @@ public:
           emitted_sem_bits |= single_bit;
           EvidenceAtom atom;
           atom.source = LedgerSource::Tier3L1Semantic;
-          atom.rule_id = matched_rule_id;
+          atom.rule_id = 0;
           atom.signal_code = explain_detail::signalCodeForSemanticFlag(cs.category, single_bit);
           atom.signal_flag_bit = single_bit;
           atom.canonical_offset = static_cast<uint32_t>(mapped_start);
           atom.canonical_length = static_cast<uint32_t>(mapped_len);
+          atom.snippet_start = snip.start;
           atom.taxonomy = explain_detail::taxonomyForSemanticFlag(cs.category, single_bit);
-          atom.snippet_redacted = snip_str;
+          atom.snippet_redacted = snip.text;
           rec.evidence.push_back(std::move(atom));
           rem_bits &= ~single_bit;
         } while (rem_bits != 0 && rec.evidence.size() < cfg.max_evidence_atoms);
@@ -1790,11 +2010,12 @@ public:
         const uint32_t single_bit = unemitted_sem & (~unemitted_sem + 1u);
         EvidenceAtom atom;
         atom.source = LedgerSource::Tier3L1Semantic;
-        atom.rule_id = matched_rule_id;
+        atom.rule_id = 0;
         atom.signal_code = explain_detail::signalCodeForSemanticFlag(cs.category, single_bit);
         atom.signal_flag_bit = single_bit;
         atom.canonical_offset = 0;
         atom.canonical_length = static_cast<uint32_t>(redacted_sv.size());
+        atom.snippet_start = 0;
         atom.taxonomy = explain_detail::taxonomyForSemanticFlag(cs.category, single_bit);
         atom.snippet_redacted = makeDefaultSnippet();
         rec.evidence.push_back(std::move(atom));
@@ -1832,11 +2053,12 @@ public:
         rec.evidence.size() < cfg.max_evidence_atoms) {
       EvidenceAtom atom;
       atom.source = LedgerSource::Tier2SyntaxAst;
-      atom.rule_id = matched_rule_id;
+      atom.rule_id = 0;
       atom.signal_code = "canonicalize.depth_limit_hit";
       atom.signal_flag_bit = kCanonicalizeFlagDepthLimitHit;
       atom.canonical_offset = 0;
       atom.canonical_length = static_cast<uint32_t>(redacted_sv.size());
+      atom.snippet_start = 0;
       atom.taxonomy = {838, "A03:2021", "T1027", "evasion"};
       atom.snippet_redacted = makeDefaultSnippet();
       rec.evidence.push_back(std::move(atom));
@@ -1847,6 +2069,7 @@ public:
       atom.rule_id = matched_rule_id;
       atom.signal_code = "contract.field_violation";
       atom.signal_flag_bit = kReasonContractViolation;
+      atom.snippet_start = 0;
       atom.taxonomy = {20, "API3:2023", "T1190", "contract"};
       atom.snippet_redacted = makeDefaultSnippet();
       rec.evidence.push_back(std::move(atom));
@@ -1857,6 +2080,7 @@ public:
       atom.rule_id = matched_rule_id;
       atom.signal_code = "tier1.cve.virtual_patch";
       atom.signal_flag_bit = kReasonTier1CveHit;
+      atom.snippet_start = 0;
       atom.taxonomy = {0, "A06:2021", "T1190", "cve"};
       atom.snippet_redacted = makeDefaultSnippet();
       rec.evidence.push_back(std::move(atom));
@@ -1866,15 +2090,17 @@ public:
       atom.source = LedgerSource::Tier2Rule;
       atom.rule_id = matched_rule_id;
       atom.signal_code = "rule.anomaly.hit";
+      atom.snippet_start = 0;
       atom.snippet_redacted = makeDefaultSnippet();
       rec.evidence.push_back(std::move(atom));
     }
     if (rec.evidence.empty() && (d.reason_flags & kReasonSessionBehavior) != 0) {
       EvidenceAtom atom;
       atom.source = LedgerSource::Tier3SessionBehavior;
-      atom.rule_id = matched_rule_id;
+      atom.rule_id = 0;
       atom.signal_code = "session.behavior.risk_boost";
       atom.signal_flag_bit = kReasonSessionBehavior;
+      atom.snippet_start = 0;
       atom.taxonomy = {799, "API4:2023", "T1595", "session"};
       atom.snippet_redacted = makeDefaultSnippet();
       rec.evidence.push_back(std::move(atom));
@@ -2060,6 +2286,12 @@ public:
     w.writeBool(r.cross_matrix.l2_called);
     w.writeLit(",\"l2_prob\":");
     w.writeFixed4Clamped01(r.cross_matrix.l2_malicious_prob);
+    w.writeLit(",\"l2_action\":");
+    w.writeJsonKnownSafe(actionName(r.cross_matrix.l2_action));
+    if (!r.cross_matrix.l2_threat_label.empty()) {
+      w.writeLit(",\"l2_label\":");
+      w.writeJsonEscaped(r.cross_matrix.l2_threat_label, 48, w.size() + 64, true);
+    }
     w.put('}');
 
     // Session snapshot
@@ -2071,8 +2303,53 @@ public:
     w.writeInt(r.session_snapshot.id_enum_velocity);
     w.put('}');
 
+    // Exact inline fusion snapshot (allows lossless counterfactual replay in UI/control plane)
+    w.writeLit(",\"fusion\":{\"gray_low\":");
+    w.writeInt(r.fusion.gray_zone_low);
+    w.writeLit(",\"block_thresh\":");
+    w.writeInt(r.fusion.block_threshold);
+    w.writeLit(",\"anti_fp_cap\":");
+    w.writeInt(r.fusion.anti_fp_gray_cap);
+    w.writeLit(",\"breakout_sc\":");
+    w.writeInt(r.fusion.syntax_breakout_shortcircuit);
+    w.writeLit(",\"w_rule\":");
+    w.writeInt(r.fusion.weight_rule);
+    w.writeLit(",\"w_syntax\":");
+    w.writeInt(r.fusion.weight_syntax);
+    w.writeLit(",\"w_l1\":");
+    w.writeInt(r.fusion.weight_l1_semantic);
+    w.writeLit(",\"short_circuit\":");
+    w.writeInt(r.fusion.short_circuit);
+    w.writeLit(",\"rule_score\":");
+    w.writeInt(r.fusion.rule_score);
+    w.writeLit(",\"rule_part\":");
+    w.writeInt(r.fusion.rule_part);
+    w.writeLit(",\"syntax_conf\":");
+    w.writeInt(r.fusion.syntax_conf);
+    w.writeLit(",\"breakout\":");
+    w.writeBool(r.fusion.syntax_breakout);
+    w.writeLit(",\"suspicious\":");
+    w.writeBool(r.fusion.syntax_suspicious);
+    w.writeLit(",\"pure_data\":");
+    w.writeBool(r.fusion.syntax_pure_data);
+    w.writeLit(",\"evasion_depth\":");
+    w.writeInt(r.fusion.syntax_evasion_depth);
+    w.writeLit(",\"l1_eff\":");
+    w.writeInt(r.fusion.l1_effective);
+    w.writeLit(",\"l1_lfi\":");
+    w.writeInt(r.fusion.l1_lfi_score);
+    w.writeLit(",\"free_or_code\":");
+    w.writeBool(r.fusion.field_free_or_code);
+    w.writeLit(",\"session_boost\":");
+    w.writeInt(r.fusion.session_boost);
+    w.writeLit(",\"depth_limit\":");
+    w.writeBool(r.fusion.depth_limit_hit);
+    w.writeLit(",\"replay_ok\":");
+    w.writeBool(r.fusion.replay_consistent);
+    w.put('}');
+
     // Exact per-section tail skeleton reserves (each strictly >= worst-case closing bytes).
-    // Worst-case empty tail after session_snapshot is 129 bytes; reserve 144 for safety margin.
+    // Worst-case empty tail after fusion is 129 bytes; reserve 144 for safety margin.
     constexpr size_t kReserveAfterHeader = 144;
     constexpr size_t kReserveAfterLineage = 120;
     constexpr size_t kReserveAfterLedger = 100;
@@ -2152,6 +2429,8 @@ public:
       w.writeInt(e.canonical_offset);
       w.writeLit(",\"length\":");
       w.writeInt(e.canonical_length);
+      w.writeLit(",\"snippet_start\":");
+      w.writeInt(e.snippet_start);
       w.writeLit(",\"snippet\":");
       w.writeJsonEscaped(e.snippet_redacted, std::string_view::npos, evidence_lim, false);
       w.writeLit(",\"cwe\":");

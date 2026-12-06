@@ -25,6 +25,15 @@ _FORBIDDEN_RAW_SECRETS = (
     "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
     "11010519491231002X",
     "4532015112830366",
+    "sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+)
+
+_FORBIDDEN_SECRET_PATTERNS = (
+    ("aws_key", re.compile(r"AKIA[0-9A-Z]{16}")),
+    ("openai_key", re.compile(r"sk-(?:proj-)?[A-Za-z0-9]{20,}")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    # Signed 3-part JWT (non-empty signature; alg:none empty-sig attack tokens are allowed)
+    ("signed_jwt", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
 )
 
 _REQUIRED_TOP_LEVEL_KEYS = (
@@ -138,6 +147,11 @@ def validate(dict_path: Path, samples_path: Path, header_path: Path | None = Non
         print(f"FAIL line {idx}: leaked unredacted secret '{secret}'!", file=sys.stderr)
         return 1
 
+    for pname, pat in _FORBIDDEN_SECRET_PATTERNS:
+      if pat.search(raw_line):
+        print(f"FAIL line {idx}: leaked unredacted {pname} matching pattern!", file=sys.stderr)
+        return 1
+
     rec = json.loads(raw_line)
     if not isinstance(rec, dict):
       print(f"FAIL line {idx}: record is not a JSON object", file=sys.stderr)
@@ -152,30 +166,90 @@ def validate(dict_path: Path, samples_path: Path, header_path: Path | None = Non
       print(f"FAIL line {idx}: invalid schema_version {rec.get('schema_version')}", file=sys.stderr)
       return 1
 
-    reason = rec["decision"]["primary_reason_code"]
+    rid = rec.get("request_id", f"line-{idx}")
+    dec = rec["decision"]
+    cm = rec["cross_matrix"]
+
+    reason = dec["primary_reason_code"]
     if reason not in valid_reasons:
-      print(f"FAIL line {idx}: unknown primary_reason_code '{reason}'", file=sys.stderr)
+      print(f"FAIL line {idx} ({rid}): unknown primary_reason_code '{reason}'", file=sys.stderr)
       return 1
 
-    for ev in rec.get("evidence", []):
+    # Invariant 1: Exact score_ledger accounting (sum(delta) == l1_fused_score, tolerance 0)
+    ledger = rec.get("score_ledger", [])
+    fused = dec["l1_fused_score"]
+    ledger_sum = sum(int(entry.get("delta", 0)) for entry in ledger)
+    if ledger_sum != fused:
+      print(
+          f"FAIL line {idx} ({rid}): score_ledger delta sum ({ledger_sum}) != l1_fused_score ({fused})",
+          file=sys.stderr,
+      )
+      return 1
+    for entry in ledger:
+      if entry.get("source") == "Tier4L2Model" and int(entry.get("delta", 0)) != 0:
+        print(
+            f"FAIL line {idx} ({rid}): Tier4L2Model ledger entry has non-zero delta ({entry.get('delta')})",
+            file=sys.stderr,
+        )
+        return 1
+    if "fusion" in rec and not rec["fusion"].get("replay_ok", False):
+      print(f"FAIL line {idx} ({rid}): fusion.replay_ok is False", file=sys.stderr)
+      return 1
+
+    # Invariant 2: matched_rule_id must correspond to an active rule/CVE/contract signal
+    matched_rule_id = int(rec.get("matched_rule_id", 0))
+    reason_flags = int(str(dec.get("reason_flags", "0x0")), 16)
+    has_rule_or_t01 = (int(cm.get("rule", 0)) > 0) or ((reason_flags & 0x6) != 0)
+    if matched_rule_id != 0 and not has_rule_or_t01:
+      print(
+          f"FAIL line {idx} ({rid}): matched_rule_id={matched_rule_id} set while cross_matrix.rule=0 and no Tier0/Tier1 short-circuit",
+          file=sys.stderr,
+      )
+      return 1
+
+    # Invariant 3: Evidence signals in dictionary & byte offsets consistent with snippet window
+    for ev_idx, ev in enumerate(rec.get("evidence", [])):
       sc = ev.get("signal_code")
       if sc not in valid_signals:
-        print(f"FAIL line {idx}: unknown signal_code '{sc}'", file=sys.stderr)
+        print(f"FAIL line {idx} ({rid}): unknown signal_code '{sc}'", file=sys.stderr)
+        return 1
+      if ev.get("source") in ("Tier2SyntaxAst", "Tier3L1Semantic", "Tier3SessionBehavior"):
+        if int(ev.get("rule_id", 0)) != 0:
+          print(
+              f"FAIL line {idx} ({rid}): non-rule evidence[{ev_idx}] ({ev.get('source')}) has non-zero rule_id={ev.get('rule_id')}",
+              file=sys.stderr,
+          )
+          return 1
+      off = int(ev.get("offset", 0))
+      ln = int(ev.get("length", 0))
+      sn_start = int(ev.get("snippet_start", 0))
+      sn_bytes = len(str(ev.get("snippet", "")).encode("utf-8"))
+      if off < 0 or ln < 0 or sn_start < 0 or sn_start > off:
+        print(
+            f"FAIL line {idx} ({rid}): evidence[{ev_idx}] invalid offset/snippet_start (offset={off}, len={ln}, snippet_start={sn_start})",
+            file=sys.stderr,
+        )
+        return 1
+      if sn_bytes > 0 and (off - sn_start) > sn_bytes:
+        print(
+            f"FAIL line {idx} ({rid}): evidence[{ev_idx}] offset {off} out of snippet bounds (snippet_start={sn_start}, snippet_bytes={sn_bytes})",
+            file=sys.stderr,
+        )
         return 1
 
     for ec in rec.get("evasion_codes", []):
       if ec not in valid_evasions:
-        print(f"FAIL line {idx}: unknown evasion_code '{ec}'", file=sys.stderr)
+        print(f"FAIL line {idx} ({rid}): unknown evasion_code '{ec}'", file=sys.stderr)
         return 1
 
     for rc in rec.get("redacted_categories", []):
       if rc not in valid_dlp:
-        print(f"FAIL line {idx}: unknown redacted_category '{rc}'", file=sys.stderr)
+        print(f"FAIL line {idx} ({rid}): unknown redacted_category '{rc}'", file=sys.stderr)
         return 1
 
     for h in rec.get("hints", []):
       if h not in valid_hints:
-        print(f"FAIL line {idx}: unknown remediation hint '{h}'", file=sys.stderr)
+        print(f"FAIL line {idx} ({rid}): unknown remediation hint '{h}'", file=sys.stderr)
         return 1
 
   print(f"EXPLAIN_KIT_VALIDATION_OK records={len(lines)} dict_signals={len(valid_signals)}")

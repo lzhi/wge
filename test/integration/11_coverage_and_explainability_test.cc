@@ -402,7 +402,7 @@ TEST(CoverageAndExplainabilityTest, ExplainabilityZeroHotPathAndRichForensics) {
   EXPECT_EQ(json1.find("AKIAIOSFODNN7EXAMPLE"), std::string::npos);
   EXPECT_EQ(json1.find("SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"), std::string::npos);
 
-  // C) Anti-FP rescued FreeText comment -> Counterfactuals + Negative Ledger + FP Tuning Hint!
+  // C) Anti-FP rescued FreeText comment -> Counterfactuals + Exact Ledger Sum + FP Tuning Hint!
   TriEngineInput fp_case;
   fp_case.payload = "Please select the best option or update your configuration where needed.";
   fp_case.field_type = FieldType::FreeText;
@@ -416,20 +416,56 @@ TEST(CoverageAndExplainabilityTest, ExplainabilityZeroHotPathAndRichForensics) {
   ASSERT_EQ(sink.records.size(), 2u);
   const ExplainRecord& r2 = sink.records[1];
   EXPECT_TRUE(r2.anti_fp_capped);
-  EXPECT_TRUE(r2.counterfactuals.would_have_blocked_without_anti_fp);
+  EXPECT_TRUE(r2.fusion.replay_consistent);
+  // In flag-only branch (weighted 85*35/100 = 29 < 70), Tri-Engine fusion already held the score
+  // below block_threshold so disabling the cap leaves score at 29 (delta 0, sum == 29).
+  EXPECT_FALSE(r2.counterfactuals.would_have_blocked_without_anti_fp);
   EXPECT_EQ(r2.primary_reason_code, "allow.l2_verified_after_anti_fp_cap");
   bool saw_fp_hint = false;
   for (auto h : r2.remediation_hint_codes) {
     if (h == "hint.candidate_fp_exemption") saw_fp_hint = true;
   }
   EXPECT_TRUE(saw_fp_hint);
-  bool saw_negative_delta = false;
+  int ledger_sum_r2 = 0;
+  bool saw_antifp_entry = false;
   for (const auto& sc : r2.score_ledger) {
-    if (sc.source == LedgerSource::AntiFpSuppression && sc.weighted_delta < 0) {
-      saw_negative_delta = true;
+    ledger_sum_r2 += sc.weighted_delta;
+    if (sc.source == LedgerSource::AntiFpSuppression) {
+      saw_antifp_entry = true;
+      EXPECT_EQ(sc.weighted_delta, 0);
     }
   }
-  EXPECT_TRUE(saw_negative_delta);
+  EXPECT_TRUE(saw_antifp_entry);
+  EXPECT_EQ(ledger_sum_r2, static_cast<int>(r2.l1_fused_score));
+
+  // C2) Genuine Anti-FP cap triggered (pre-cap combined >= block_threshold) -> negative delta
+  //     AND would_have_blocked_without_anti_fp == true AND exact ledger sum!
+  {
+    TriEngineInput cap_in = fp_case;
+    cap_in.session.probing_events_60s = 4;
+    cap_in.session.error_oracle_count = 2;
+    cap_in.session.id_enum_velocity = 25; // +25 session boost -> 29 + 25 = 54
+    TriEngineConfig cap_cfg;
+    cap_cfg.block_threshold = 50;
+    cap_cfg.anti_fp_gray_cap = 40; // 54 >= 50 -> genuinely capped to 40 (delta = -14)
+    auto v_cap = dispatcher.adjudicate(cap_in, "req-fp-cap", "POST /api/v1/comments", "body", cap_cfg);
+    EXPECT_EQ(v_cap.action, L2Action::Allow);
+    auto r_cap = ExplainBuilder::build(cap_in, v_cap, ecfg, "req-fp-cap", "POST /api/v1/comments",
+                                       "body", "http", 942100, 10, cap_cfg);
+    EXPECT_TRUE(r_cap.anti_fp_capped);
+    EXPECT_TRUE(r_cap.fusion.replay_consistent);
+    EXPECT_TRUE(r_cap.counterfactuals.would_have_blocked_without_anti_fp);
+    int cap_sum = 0;
+    bool saw_negative_delta = false;
+    for (const auto& sc : r_cap.score_ledger) {
+      cap_sum += sc.weighted_delta;
+      if (sc.source == LedgerSource::AntiFpSuppression && sc.weighted_delta < 0) {
+        saw_negative_delta = true;
+      }
+    }
+    EXPECT_TRUE(saw_negative_delta);
+    EXPECT_EQ(cap_sum, static_cast<int>(r_cap.l1_fused_score));
+  }
 
   // D) 64 KB adversarial payload -> serializer strictly obeys 4 KB anti-Log-Amplification cap!
   std::string giant(65536, 'A');
