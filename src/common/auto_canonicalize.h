@@ -21,6 +21,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -175,18 +176,17 @@ public:
   }
 
 private:
+  static constexpr std::array<int8_t, 256> kHexTable = []() constexpr {
+    std::array<int8_t, 256> t{};
+    for (int i = 0; i < 256; ++i) t[i] = -1;
+    for (int c = '0'; c <= '9'; ++c) t[c] = static_cast<int8_t>(c - '0');
+    for (int c = 'a'; c <= 'f'; ++c) t[c] = static_cast<int8_t>(10 + (c - 'a'));
+    for (int c = 'A'; c <= 'F'; ++c) t[c] = static_cast<int8_t>(10 + (c - 'A'));
+    return t;
+  }();
+
   static inline int hexVal(char c) noexcept {
-    const unsigned char u = static_cast<unsigned char>(c);
-    if (u >= '0' && u <= '9') {
-      return u - '0';
-    }
-    if (u >= 'a' && u <= 'f') {
-      return 10 + (u - 'a');
-    }
-    if (u >= 'A' && u <= 'F') {
-      return 10 + (u - 'A');
-    }
-    return -1;
+    return kHexTable[static_cast<unsigned char>(c)];
   }
 
   static inline bool isAsciiDigit(char c) noexcept {
@@ -205,10 +205,20 @@ private:
   }
 
   static bool hasTriggerByte(std::string_view input, const CanonicalizeConfig& config) noexcept {
-    for (char c : input) {
-      if ((config.decode_url && c == '%') || (config.decode_html_entities && c == '&') ||
-          (config.decode_backslash_escapes && c == '\\') ||
-          (config.decode_plus_as_space && c == '+') || (config.strip_null_bytes && c == '\0')) {
+    uint64_t w0 = 0;
+    if (config.strip_null_bytes) w0 |= (1ULL << 0);
+    if (config.decode_url) w0 |= (1ULL << static_cast<unsigned>('%'));
+    if (config.decode_html_entities) w0 |= (1ULL << static_cast<unsigned>('&'));
+    if (config.decode_plus_as_space) w0 |= (1ULL << static_cast<unsigned>('+'));
+    const bool check_bs = config.decode_backslash_escapes;
+    if (w0 == 0 && !check_bs) {
+      return false;
+    }
+    const auto* p = reinterpret_cast<const uint8_t*>(input.data());
+    const size_t n = input.size();
+    for (size_t i = 0; i < n; ++i) {
+      const uint8_t u = p[i];
+      if ((u < 64 && ((w0 >> u) & 1ULL) != 0) || (check_bs && u == '\\')) {
         return true;
       }
     }
@@ -286,147 +296,68 @@ private:
   }
 
   static bool lookupNamedHtmlEntity(std::string_view name, bool has_semicolon, char& out_char) {
-    // Normalize lowercase into a tiny stack buffer (max entity name we care about is 12 chars).
-    if (name.empty() || name.size() > 12) {
+    // Normalize lowercase into a tiny stack buffer (all supported entity names are 2..7 chars).
+    const size_t len = name.size();
+    if (len < 2 || len > 7) {
       return false;
     }
-    char lower_buf[16];
-    for (size_t i = 0; i < name.size(); ++i) {
+    char lower_buf[8];
+    for (size_t i = 0; i < len; ++i) {
       lower_buf[i] = toLowerAscii(name[i]);
     }
-    const std::string_view lower(lower_buf, name.size());
+    const std::string_view lower(lower_buf, len);
 
-    // Core HTML entities accepted by browsers even without trailing semicolon.
-    if (lower == "lt") {
-      out_char = '<';
-      return true;
-    }
-    if (lower == "gt") {
-      out_char = '>';
-      return true;
-    }
-    if (lower == "quot") {
-      out_char = '"';
-      return true;
-    }
-    if (lower == "apos") {
-      out_char = '\'';
-      return true;
-    }
-    if (lower == "amp") {
-      out_char = '&';
-      return true;
-    }
-    if (!has_semicolon) {
+    switch (len) {
+    case 2:
+      if (lower == "lt") { out_char = '<'; return true; }
+      if (lower == "gt") { out_char = '>'; return true; }
+      return false;
+    case 3:
+      if (lower == "amp") { out_char = '&'; return true; }
+      if (!has_semicolon) return false;
+      if (lower == "tab") { out_char = '\t'; return true; }
+      if (lower == "sol") { out_char = '/'; return true; }
+      if (lower == "num") { out_char = '#'; return true; }
+      if (lower == "ast") { out_char = '*'; return true; }
+      return false;
+    case 4:
+      if (lower == "quot") { out_char = '"'; return true; }
+      if (lower == "apos") { out_char = '\''; return true; }
+      if (!has_semicolon) return false;
+      if (lower == "nbsp") { out_char = ' '; return true; }
+      if (lower == "semi") { out_char = ';'; return true; }
+      if (lower == "bsol") { out_char = '\\'; return true; }
+      if (lower == "lpar") { out_char = '('; return true; }
+      if (lower == "rpar") { out_char = ')'; return true; }
+      if (lower == "lsqb") { out_char = '['; return true; }
+      if (lower == "rsqb") { out_char = ']'; return true; }
+      if (lower == "lcub") { out_char = '{'; return true; }
+      if (lower == "rcub") { out_char = '}'; return true; }
+      if (lower == "plus") { out_char = '+'; return true; }
+      if (lower == "excl") { out_char = '!'; return true; }
+      return false;
+    case 5:
+      if (!has_semicolon) return false;
+      if (lower == "colon") { out_char = ':'; return true; }
+      if (lower == "comma") { out_char = ','; return true; }
+      if (lower == "quest") { out_char = '?'; return true; }
+      if (lower == "grave") { out_char = '`'; return true; }
+      return false;
+    case 6:
+      if (!has_semicolon) return false;
+      if (lower == "equals") { out_char = '='; return true; }
+      if (lower == "period") { out_char = '.'; return true; }
+      if (lower == "percnt") { out_char = '%'; return true; }
+      if (lower == "dollar") { out_char = '$'; return true; }
+      if (lower == "verbar") { out_char = '|'; return true; }
+      if (lower == "lowbar") { out_char = '_'; return true; }
+      return false;
+    case 7:
+      if (has_semicolon && lower == "newline") { out_char = '\n'; return true; }
+      return false;
+    default:
       return false;
     }
-
-    // HTML5 named entities commonly used for XSS/SQLi/CMDi obfuscation.
-    if (lower == "nbsp") {
-      out_char = ' ';
-      return true;
-    }
-    if (lower == "tab") {
-      out_char = '\t';
-      return true;
-    }
-    if (lower == "newline") {
-      out_char = '\n';
-      return true;
-    }
-    if (lower == "colon") {
-      out_char = ':';
-      return true;
-    }
-    if (lower == "semi") {
-      out_char = ';';
-      return true;
-    }
-    if (lower == "sol") {
-      out_char = '/';
-      return true;
-    }
-    if (lower == "bsol") {
-      out_char = '\\';
-      return true;
-    }
-    if (lower == "lpar") {
-      out_char = '(';
-      return true;
-    }
-    if (lower == "rpar") {
-      out_char = ')';
-      return true;
-    }
-    if (lower == "lsqb") {
-      out_char = '[';
-      return true;
-    }
-    if (lower == "rsqb") {
-      out_char = ']';
-      return true;
-    }
-    if (lower == "lcub") {
-      out_char = '{';
-      return true;
-    }
-    if (lower == "rcub") {
-      out_char = '}';
-      return true;
-    }
-    if (lower == "equals") {
-      out_char = '=';
-      return true;
-    }
-    if (lower == "plus") {
-      out_char = '+';
-      return true;
-    }
-    if (lower == "comma") {
-      out_char = ',';
-      return true;
-    }
-    if (lower == "period") {
-      out_char = '.';
-      return true;
-    }
-    if (lower == "excl") {
-      out_char = '!';
-      return true;
-    }
-    if (lower == "quest") {
-      out_char = '?';
-      return true;
-    }
-    if (lower == "num") {
-      out_char = '#';
-      return true;
-    }
-    if (lower == "percnt") {
-      out_char = '%';
-      return true;
-    }
-    if (lower == "dollar") {
-      out_char = '$';
-      return true;
-    }
-    if (lower == "ast") {
-      out_char = '*';
-      return true;
-    }
-    if (lower == "grave") {
-      out_char = '`';
-      return true;
-    }
-    if (lower == "verbar") {
-      out_char = '|';
-      return true;
-    }
-    if (lower == "lowbar") {
-      out_char = '_';
-      return true;
-    }
-    return false;
   }
 
   static bool decodePass(std::string_view in, std::string& out, const CanonicalizeConfig& config,

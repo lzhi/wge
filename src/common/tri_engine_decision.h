@@ -139,29 +139,108 @@ public:
       return out;
     }
 
-    // 3. Domain-Aware Syntax AST & L1 Micro-Semantic Evaluation
+    // 3. Domain-Aware Syntax AST & L1 Micro-Semantic Evaluation (single-pass canonicalization
+    //    and shared extended AST cache so AutoCanonicalize + SSTI/SSRF/MCP never run twice).
     const bool is_code_or_prompt = (in.field_type == FieldType::CodeOrPrompt);
     const bool is_free_text = (in.field_type == FieldType::FreeText);
 
-    Syntax::SyntaxLang lang = in.preferred_lang;
-    if (lang == Syntax::SyntaxLang::Any) {
-      if (is_code_or_prompt) {
-        lang = Syntax::SyntaxLang::McpJsonRpc;
+    const Syntax::SyntaxConfig eff_syntax_cfg = Syntax::SyntaxEngine::normalizeConfig(cfg.syntax_cfg);
+    Syntax::SyntaxExtCache ext_cache;
+
+    if (!in.payload.empty()) {
+      const std::string_view raw_bounded =
+          in.payload.size() > eff_syntax_cfg.max_input_bytes
+              ? in.payload.substr(0, eff_syntax_cfg.max_input_bytes)
+              : in.payload;
+
+      CanonicalizeResult canon_holder;
+      std::string_view target = raw_bounded;
+      uint32_t canon_layers = 0;
+      uint32_t canon_flags = kCanonicalizeFlagNone;
+      if (eff_syntax_cfg.enable_auto_canonicalize &&
+          in.preferred_lang != Syntax::SyntaxLang::DbSql) {
+        canon_holder = AutoCanonicalize::canonicalize(raw_bounded);
+        target = canon_holder.view();
+        canon_layers = canon_holder.layers_decoded_;
+        canon_flags = canon_holder.flags_;
+      }
+
+      const uint8_t clamped_layers = static_cast<uint8_t>(std::min<uint32_t>(16u, canon_layers));
+      const Syntax::detail::FastByteMask raw_mask =
+          Syntax::detail::FastByteMask::compute(raw_bounded);
+      const Syntax::detail::FastByteMask target_mask =
+          canon_holder.modified() ? Syntax::detail::FastByteMask::compute(target) : raw_mask;
+
+      auto pickSyntax = [&](const Syntax::SyntaxVerdict& cand) {
+        if (cand.confidence > out.syntax.confidence ||
+            (cand.confidence == out.syntax.confidence && cand.isBreakout() &&
+             !out.syntax.isBreakout())) {
+          out.syntax = cand;
+        }
+      };
+
+      if (in.preferred_lang != Syntax::SyntaxLang::Any) {
+        if (is_code_or_prompt) {
+          out.reason_flags |= kReasonPromptMcpDomain;
+        }
+        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask, in.preferred_lang,
+            eff_syntax_cfg, &ext_cache);
+      } else if (is_code_or_prompt) {
+        // CodeOrPrompt: evaluate Prompt/MCP AND SSRF AST so IMDS/internal URLs cannot bypass.
         out.reason_flags |= kReasonPromptMcpDomain;
+        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask,
+            Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, &ext_cache);
+        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::SsrfUrl,
+            eff_syntax_cfg, &ext_cache));
       } else if (is_free_text) {
-        // FreeText (comments/Markdown): prioritize XSS AST over noisy SQL keyword hits.
-        lang = Syntax::SyntaxLang::HtmlJs;
+        // FreeText (comments/Markdown): evaluate XSS, SSTI, SSRF, and Prompt/MCP while keeping
+        // noisy SQL/Shell prose suppressed.
+        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::HtmlJs,
+            eff_syntax_cfg, &ext_cache);
+        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask,
+            Syntax::SyntaxLang::Template, eff_syntax_cfg, &ext_cache));
+        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::SsrfUrl,
+            eff_syntax_cfg, &ext_cache));
+        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask,
+            Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, &ext_cache));
+      } else {
+        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
+            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::Any,
+            eff_syntax_cfg, &ext_cache);
+      }
+
+      // Reuse pre-canonicalized text + ext_cache in SemanticScorer when payload fits syntax cap.
+      if (in.payload.size() <= eff_syntax_cfg.max_input_bytes &&
+          eff_syntax_cfg.enable_auto_canonicalize &&
+          in.preferred_lang != Syntax::SyntaxLang::DbSql) {
+        PrecomputedExtendedDomains precomp;
+        if (ext_cache.has_ssti) precomp.ssti = &ext_cache.ssti;
+        if (ext_cache.has_ssrf) precomp.ssrf = &ext_cache.ssrf;
+        if (ext_cache.has_mcp) precomp.mcp = &ext_cache.mcp;
+        out.semantic = SemanticScorer::scoreWithContextPreCanonicalized(
+            raw_bounded, target, canon_layers, canon_flags, target_mask, in.field_type, &precomp);
+      } else {
+        out.semantic = SemanticScorer::scoreWithContext(in.payload, in.field_type);
+      }
+    } else {
+      out.syntax.lang = in.preferred_lang;
+      if (is_code_or_prompt) {
+        out.reason_flags |= kReasonPromptMcpDomain;
       }
     }
 
-    out.syntax = Syntax::SyntaxEngine::analyze(in.payload, lang, cfg.syntax_cfg);
-
-    // Run FieldType-aware L1 SemanticScorer so FreeText and CodeOrPrompt domains suppress
-    // traditional SQL/CMDi lexical noise while keeping XSS/SSRF/PromptInjection/MCP sharp.
-    out.semantic = SemanticScorer::scoreWithContext(in.payload, in.field_type);
     const uint8_t l1_score =
-        is_free_text ? std::max(out.semantic.xss.score, out.semantic.ssrf.score)
-                     : out.semantic.max_score;
+        is_free_text
+            ? std::max({out.semantic.xss.score, out.semantic.ssrf.score, out.semantic.ssti.score,
+                        out.semantic.prompt_injection.score, out.semantic.mcp_tool_abuse.score})
+            : out.semantic.max_score;
 
     // 4. Confirmed Syntax AST Breakout Short-Circuit (highest precision detector)
     if (out.syntax.isBreakout() && out.syntax.confidence >= cfg.syntax_breakout_shortcircuit) {

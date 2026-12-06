@@ -130,6 +130,24 @@ struct SemanticResult {
   CategoryScore mcp_tool_abuse{ThreatCategory::McpToolAbuse, 0, 0, {}};
 };
 
+enum SemanticDomainMask : uint32_t {
+  kSemanticDomainNone = 0,
+  kSemanticDomainSqli = 1u << 0,
+  kSemanticDomainXss = 1u << 1,
+  kSemanticDomainCmd = 1u << 2,
+  kSemanticDomainPath = 1u << 3,
+  kSemanticDomainSsti = 1u << 4,
+  kSemanticDomainSsrf = 1u << 5,
+  kSemanticDomainPromptMcp = 1u << 6,
+  kSemanticDomainAll = 0x7Fu,
+};
+
+struct PrecomputedExtendedDomains {
+  const Syntax::SyntaxVerdict* ssti{nullptr};
+  const Syntax::SyntaxVerdict* ssrf{nullptr};
+  const Syntax::SyntaxVerdict* mcp{nullptr};
+};
+
 struct SemanticScorerConfig {
   bool enable_canonicalize{true};
   CanonicalizeConfig canonicalize_config{};
@@ -143,9 +161,76 @@ struct SemanticScorerConfig {
  */
 class SemanticScorer {
 public:
-  static SemanticResult score(std::string_view raw_input, const SemanticScorerConfig& config = {}) {
+  static SemanticResult scorePreCanonicalized(
+      std::string_view raw_slice, std::string_view text, uint32_t canonicalize_layers,
+      uint32_t canonicalize_flags, const Syntax::detail::FastByteMask& text_mask,
+      uint32_t domain_mask = kSemanticDomainAll,
+      const PrecomputedExtendedDomains* precomputed = nullptr) {
     SemanticResult out;
-    if (raw_input.empty()) {
+    out.canonicalize_layers = canonicalize_layers;
+    out.canonicalize_flags = canonicalize_flags;
+    if (raw_slice.empty() || domain_mask == kSemanticDomainNone) {
+      return out;
+    }
+
+    const bool need_lexical =
+        (domain_mask & (kSemanticDomainSqli | kSemanticDomainXss | kSemanticDomainCmd |
+                        kSemanticDomainPath)) != 0;
+
+    if (need_lexical) {
+      // Zero-copy when text is already lowercase ASCII; 512B stack buffer otherwise to avoid heap.
+      constexpr uint64_t kUpperAsciiMask = 0x0000000007FFFFFEULL; // 'A'..'Z' in bits[1]
+      char lower_stack[512];
+      std::string lower_heap;
+      std::string_view lower_sv;
+      if ((text_mask.bits[1] & kUpperAsciiMask) == 0) {
+        lower_sv = text;
+      } else if (text.size() <= sizeof(lower_stack)) {
+        for (size_t i = 0; i < text.size(); ++i) {
+          lower_stack[i] = toLowerAscii(text[i]);
+        }
+        lower_sv = std::string_view(lower_stack, text.size());
+      } else {
+        lower_heap.resize(text.size());
+        for (size_t i = 0; i < text.size(); ++i) {
+          lower_heap[i] = toLowerAscii(text[i]);
+        }
+        lower_sv = lower_heap;
+      }
+
+      const Syntax::detail::FastByteMask lower_mask = text_mask.foldAsciiUpperToLower();
+      const bool has_evasion =
+          (out.canonicalize_flags &
+           (kCanonicalizeFlagMultiLayer | kCanonicalizeFlagUnicodeUrlDecoded |
+            kCanonicalizeFlagNullStripped | kCanonicalizeFlagDepthLimitHit)) != 0;
+
+      if ((domain_mask & kSemanticDomainSqli) != 0) {
+        scoreSqli(text, lower_sv, lower_mask, has_evasion, out.sqli);
+      }
+      if ((domain_mask & kSemanticDomainXss) != 0) {
+        scoreXss(text, lower_sv, lower_mask, out.canonicalize_flags, out.xss);
+      }
+      if ((domain_mask & kSemanticDomainCmd) != 0) {
+        scoreCmd(text, lower_sv, lower_mask, has_evasion, out.cmd_injection);
+      }
+      if ((domain_mask & kSemanticDomainPath) != 0) {
+        scorePath(raw_slice, lower_sv, lower_mask, out.canonicalize_flags, out.path_traversal);
+      }
+    }
+
+    if ((domain_mask & (kSemanticDomainSsti | kSemanticDomainSsrf | kSemanticDomainPromptMcp)) !=
+        0) {
+      scoreExtendedDomains(raw_slice, text, text_mask, domain_mask, precomputed, out);
+    }
+
+    recomputeTop(out);
+    return out;
+  }
+
+  static SemanticResult score(std::string_view raw_input, const SemanticScorerConfig& config = {},
+                              uint32_t domain_mask = kSemanticDomainAll) {
+    SemanticResult out;
+    if (raw_input.empty() || domain_mask == kSemanticDomainNone) {
       return out;
     }
 
@@ -155,6 +240,8 @@ public:
 
     CanonicalizeResult canon;
     std::string_view text = raw_slice;
+    uint32_t canon_layers = 0;
+    uint32_t canon_flags = kCanonicalizeFlagNone;
     if (config.enable_canonicalize) {
       CanonicalizeConfig ccfg = config.canonicalize_config;
       if (ccfg.max_output_bytes == 0 || ccfg.max_output_bytes > scan_limit) {
@@ -162,29 +249,35 @@ public:
       }
       canon = AutoCanonicalize::canonicalize(raw_slice, ccfg);
       text = canon.view();
-      out.canonicalize_layers = canon.layers_decoded_;
-      out.canonicalize_flags = canon.flags_;
+      canon_layers = canon.layers_decoded_;
+      canon_flags = canon.flags_;
     }
 
-    // Build a single lowercase ASCII copy for O(1) case-insensitive structural scanning.
-    std::string lower;
-    lower.resize(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-      lower[i] = toLowerAscii(text[i]);
+    const Syntax::detail::FastByteMask text_mask = Syntax::detail::FastByteMask::compute(text);
+    return scorePreCanonicalized(raw_slice, text, canon_layers, canon_flags, text_mask,
+                                 domain_mask);
+  }
+
+  /**
+   * FieldType-aware micro-semantic scoring on pre-canonicalized input (zero redundant decode/AST).
+   */
+  static SemanticResult scoreWithContextPreCanonicalized(
+      std::string_view raw_slice, std::string_view text, uint32_t canonicalize_layers,
+      uint32_t canonicalize_flags, const Syntax::detail::FastByteMask& text_mask, FieldType field_type,
+      const PrecomputedExtendedDomains* precomputed = nullptr) {
+    const uint32_t domain_mask = (field_type == FieldType::CodeOrPrompt)
+                                     ? (kSemanticDomainSsrf | kSemanticDomainPromptMcp)
+                                     : kSemanticDomainAll;
+    SemanticResult out = scorePreCanonicalized(raw_slice, text, canonicalize_layers,
+                                               canonicalize_flags, text_mask, domain_mask,
+                                               precomputed);
+    if (field_type == FieldType::FreeText) {
+      if (out.canonicalize_layers == 0) {
+        out.sqli.score = static_cast<uint8_t>(out.sqli.score / 2u);
+        out.cmd_injection.score = static_cast<uint8_t>(out.cmd_injection.score / 2u);
+      }
+      recomputeTop(out);
     }
-
-    const bool has_evasion =
-        (out.canonicalize_flags &
-         (kCanonicalizeFlagMultiLayer | kCanonicalizeFlagUnicodeUrlDecoded |
-          kCanonicalizeFlagNullStripped | kCanonicalizeFlagDepthLimitHit)) != 0;
-
-    scoreSqli(text, lower, has_evasion, out.sqli);
-    scoreXss(text, lower, out.canonicalize_flags, out.xss);
-    scoreCmd(text, lower, has_evasion, out.cmd_injection);
-    scorePath(raw_slice, lower, out.canonicalize_flags, out.path_traversal);
-    scoreExtendedDomains(raw_slice, text, out);
-
-    recomputeTop(out);
     return out;
   }
 
@@ -197,19 +290,15 @@ public:
    */
   static SemanticResult scoreWithContext(std::string_view raw_input, FieldType field_type,
                                          const SemanticScorerConfig& config = {}) {
-    SemanticResult out = score(raw_input, config);
+    const uint32_t domain_mask = (field_type == FieldType::CodeOrPrompt)
+                                     ? (kSemanticDomainSsrf | kSemanticDomainPromptMcp)
+                                     : kSemanticDomainAll;
+    SemanticResult out = score(raw_input, config, domain_mask);
     if (field_type == FieldType::FreeText) {
       if (out.canonicalize_layers == 0) {
         out.sqli.score = static_cast<uint8_t>(out.sqli.score / 2u);
         out.cmd_injection.score = static_cast<uint8_t>(out.cmd_injection.score / 2u);
       }
-      recomputeTop(out);
-    } else if (field_type == FieldType::CodeOrPrompt) {
-      out.sqli.score = 0;
-      out.xss.score = 0;
-      out.cmd_injection.score = 0;
-      out.path_traversal.score = 0;
-      out.ssti.score = 0;
       recomputeTop(out);
     }
     return out;
@@ -230,49 +319,72 @@ private:
     }
   }
 
+  static void applySstiVerdict(const Syntax::SyntaxVerdict& v, SemanticResult& out) {
+    if (v.confidence > 0) {
+      out.ssti.score = v.confidence;
+      out.ssti.signals_mask = v.ast_flags;
+      for (uint8_t i = 0; i < v.evidence_count; ++i) {
+        out.ssti.addSignal(v.evidence[i].flag, v.evidence[i].offset, v.evidence[i].length);
+      }
+    }
+  }
+
+  static void applySsrfVerdict(const Syntax::SyntaxVerdict& v, SemanticResult& out) {
+    if (v.confidence > 0) {
+      out.ssrf.score = v.confidence;
+      out.ssrf.signals_mask = v.ast_flags;
+      for (uint8_t i = 0; i < v.evidence_count; ++i) {
+        out.ssrf.addSignal(v.evidence[i].flag, v.evidence[i].offset, v.evidence[i].length);
+      }
+    }
+  }
+
+  static void applyMcpVerdict(const Syntax::SyntaxVerdict& v, SemanticResult& out) {
+    if (v.confidence > 0) {
+      const uint32_t prompt_mask =
+          v.ast_flags & (Syntax::kMcpAstZeroWidthStego | Syntax::kMcpAstRoleDelimiterInject |
+                         Syntax::kMcpAstInstructionOverride);
+      const uint32_t mcp_mask =
+          v.ast_flags & (Syntax::kMcpAstToolPoisoning | Syntax::kMcpAstToolArgSsrf |
+                         Syntax::kMcpAstToolArgTraversal | Syntax::kMcpAstCredentialExfil |
+                         Syntax::kMcpAstJsonRpcMethodAbuse);
+      if (prompt_mask != 0) {
+        out.prompt_injection.score = v.confidence;
+        out.prompt_injection.signals_mask = prompt_mask;
+      }
+      if (mcp_mask != 0) {
+        out.mcp_tool_abuse.score = v.confidence;
+        out.mcp_tool_abuse.signals_mask = mcp_mask;
+      }
+    }
+  }
+
   static void scoreExtendedDomains(std::string_view raw_slice, std::string_view canonical_text,
+                                   const Syntax::detail::FastByteMask& text_mask, uint32_t domain_mask,
+                                   const PrecomputedExtendedDomains* precomputed,
                                    SemanticResult& out) {
     // 5. SSTI (Jinja2 / SpEL / OGNL / Freemarker / Log4j)
-    {
-      const auto v = Syntax::CmdSstiSyntaxAnalyzer::analyzeTemplate(canonical_text);
-      if (v.confidence > 0) {
-        out.ssti.score = v.confidence;
-        out.ssti.signals_mask = v.ast_flags;
-        for (uint8_t i = 0; i < v.evidence_count; ++i) {
-          out.ssti.addSignal(v.evidence[i].flag, v.evidence[i].offset, v.evidence[i].length);
-        }
+    if ((domain_mask & kSemanticDomainSsti) != 0) {
+      if (precomputed && precomputed->ssti) {
+        applySstiVerdict(*precomputed->ssti, out);
+      } else if (text_mask.test('{') || text_mask.test('<')) {
+        applySstiVerdict(Syntax::CmdSstiSyntaxAnalyzer::analyzeTemplate(canonical_text), out);
       }
     }
     // 6. SSRF (RFC 3986 URL + obfuscated IPv4/IPv6 + cloud IMDS)
-    {
-      const auto v = Syntax::SsrfSyntaxAnalyzer::analyze(canonical_text);
-      if (v.confidence > 0) {
-        out.ssrf.score = v.confidence;
-        out.ssrf.signals_mask = v.ast_flags;
-        for (uint8_t i = 0; i < v.evidence_count; ++i) {
-          out.ssrf.addSignal(v.evidence[i].flag, v.evidence[i].offset, v.evidence[i].length);
-        }
+    if ((domain_mask & kSemanticDomainSsrf) != 0) {
+      if (precomputed && precomputed->ssrf) {
+        applySsrfVerdict(*precomputed->ssrf, out);
+      } else if (text_mask.test(':') || text_mask.test('/') || text_mask.test('.')) {
+        applySsrfVerdict(Syntax::SsrfSyntaxAnalyzer::analyze(canonical_text), out);
       }
     }
     // 7 & 8. AI Prompt Injection & MCP Tool Abuse (inspect raw bytes so UTF-8 stego survives)
-    {
-      const auto v = Syntax::McpSyntaxAnalyzer::analyze(raw_slice);
-      if (v.confidence > 0) {
-        const uint32_t prompt_mask =
-            v.ast_flags & (Syntax::kMcpAstZeroWidthStego | Syntax::kMcpAstRoleDelimiterInject |
-                           Syntax::kMcpAstInstructionOverride);
-        const uint32_t mcp_mask =
-            v.ast_flags & (Syntax::kMcpAstToolPoisoning | Syntax::kMcpAstToolArgSsrf |
-                           Syntax::kMcpAstToolArgTraversal | Syntax::kMcpAstCredentialExfil |
-                           Syntax::kMcpAstJsonRpcMethodAbuse);
-        if (prompt_mask != 0) {
-          out.prompt_injection.score = v.confidence;
-          out.prompt_injection.signals_mask = prompt_mask;
-        }
-        if (mcp_mask != 0) {
-          out.mcp_tool_abuse.score = v.confidence;
-          out.mcp_tool_abuse.signals_mask = mcp_mask;
-        }
+    if ((domain_mask & kSemanticDomainPromptMcp) != 0) {
+      if (precomputed && precomputed->mcp) {
+        applyMcpVerdict(*precomputed->mcp, out);
+      } else {
+        applyMcpVerdict(Syntax::McpSyntaxAnalyzer::analyze(raw_slice), out);
       }
     }
   }
@@ -404,48 +516,50 @@ private:
   // ==========================================================================
   // 1. SQL Injection Scorer
   // ==========================================================================
-  static void scoreSqli(std::string_view /*text*/, std::string_view lower, bool has_evasion,
-                        CategoryScore& cs) {
+  static void scoreSqli(std::string_view /*text*/, std::string_view lower,
+                        const Syntax::detail::FastByteMask& lower_mask, bool has_evasion, CategoryScore& cs) {
     int pts = 0;
     const size_t n = lower.size();
     bool saw_quote_breakout = false;
     bool saw_strong_sql = false;
 
     // 1a. Detect quote breakout (' or ") NOT inside an English contraction (alpha'alpha).
-    for (size_t i = 0; i < n; ++i) {
-      if (lower[i] == '\'' || lower[i] == '"') {
-        const bool alpha_before = (i > 0 && isAsciiAlpha(lower[i - 1]));
-        const bool alpha_after = (i + 1 < n && isAsciiAlpha(lower[i + 1]));
-        if (lower[i] == '\'' && alpha_before && alpha_after) {
-          continue; // English contraction like don't / O'Brien
-        }
-        size_t next = i + 1;
-        while (next < n && (lower[next] == ')' || isSpace(lower[next]))) {
-          ++next;
-        }
-        if (next < n) {
-          bool follows_sql_op =
-              lower[next] == ';' || lower[next] == '#' ||
-              (next + 1 < n && lower[next] == '-' && lower[next + 1] == '-') ||
-              (next + 1 < n && lower[next] == '/' && lower[next + 1] == '*') ||
-              (next + 1 < n && lower[next] == '|' && lower[next + 1] == '|') ||
-              matchWordAt(lower, next, "or") || matchWordAt(lower, next, "and") ||
-              matchWordAt(lower, next, "union") || matchWordAt(lower, next, "select") ||
-              matchWordAt(lower, next, "having") || matchWordAt(lower, next, "order") ||
-              matchWordAt(lower, next, "group") || matchWordAt(lower, next, "waitfor") ||
-              matchWordAt(lower, next, "into");
-          if (follows_sql_op) {
-            saw_quote_breakout = true;
-            cs.addSignal(kSqliSignalQuoteBreakout, static_cast<uint32_t>(i),
-                         static_cast<uint32_t>(std::min<size_t>(n - i, 12)));
-            break;
+    if (lower_mask.test('\'') || lower_mask.test('"')) {
+      for (size_t i = 0; i < n; ++i) {
+        if (lower[i] == '\'' || lower[i] == '"') {
+          const bool alpha_before = (i > 0 && isAsciiAlpha(lower[i - 1]));
+          const bool alpha_after = (i + 1 < n && isAsciiAlpha(lower[i + 1]));
+          if (lower[i] == '\'' && alpha_before && alpha_after) {
+            continue; // English contraction like don't / O'Brien
+          }
+          size_t next = i + 1;
+          while (next < n && (lower[next] == ')' || isSpace(lower[next]))) {
+            ++next;
+          }
+          if (next < n) {
+            bool follows_sql_op =
+                lower[next] == ';' || lower[next] == '#' ||
+                (next + 1 < n && lower[next] == '-' && lower[next + 1] == '-') ||
+                (next + 1 < n && lower[next] == '/' && lower[next + 1] == '*') ||
+                (next + 1 < n && lower[next] == '|' && lower[next + 1] == '|') ||
+                matchWordAt(lower, next, "or") || matchWordAt(lower, next, "and") ||
+                matchWordAt(lower, next, "union") || matchWordAt(lower, next, "select") ||
+                matchWordAt(lower, next, "having") || matchWordAt(lower, next, "order") ||
+                matchWordAt(lower, next, "group") || matchWordAt(lower, next, "waitfor") ||
+                matchWordAt(lower, next, "into");
+            if (follows_sql_op) {
+              saw_quote_breakout = true;
+              cs.addSignal(kSqliSignalQuoteBreakout, static_cast<uint32_t>(i),
+                           static_cast<uint32_t>(std::min<size_t>(n - i, 12)));
+              break;
+            }
           }
         }
       }
     }
 
     // 1b. UNION [ALL|DISTINCT] [/*...*/] SELECT
-    {
+    if (lower_mask.test('u') && lower_mask.test('s')) {
       size_t pos = 0;
       while ((pos = findWord(lower, "union", pos)) != std::string_view::npos) {
         bool inline_comment = false;
@@ -472,7 +586,7 @@ private:
     }
 
     // 1c. Structured SELECT ... FROM ... (distinguishing real SQL from English prose)
-    {
+    if (lower_mask.test('s') && lower_mask.test('f')) {
       size_t pos = 0;
       while ((pos = findWord(lower, "select", pos)) != std::string_view::npos) {
         bool inline_comment = false;
@@ -555,7 +669,8 @@ private:
     }
 
     // 1d. Boolean tautologies: (OR | AND) <atom> (= | != | <> | LIKE | < | >) <atom>
-    {
+    if (lower_mask.test('=') || lower_mask.test('<') || lower_mask.test('>') ||
+        lower_mask.test('k') || saw_quote_breakout) {
       auto checkBoolOp = [&](std::string_view kw) {
         size_t pos = 0;
         while ((pos = findWord(lower, kw, pos)) != std::string_view::npos) {
@@ -644,44 +759,89 @@ private:
           pos += kw.size();
         }
       };
-      checkBoolOp("or");
-      checkBoolOp("and");
+      if (lower_mask.test('o') && lower_mask.test('r')) {
+        checkBoolOp("or");
+      }
+      if (lower_mask.test('a') && lower_mask.test('n') && lower_mask.test('d')) {
+        checkBoolOp("and");
+      }
     }
 
-    // 1e. SQL-specific / time-based / error-based functions & constructs
+    // 1e. SQL-specific / time-based / error-based functions & constructs (split by rare trigger byte)
     {
-      static constexpr std::array<std::pair<std::string_view, int>, 16> kSqlFuncs = {{
-          {"sleep(", 50},
-          {"pg_sleep(", 60},
-          {"benchmark(", 60},
-          {"waitfor delay", 65},
-          {"extractvalue(", 60},
-          {"updatexml(", 60},
-          {"load_file(", 60},
-          {"group_concat(", 55},
-          {"concat_ws(", 50},
-          {"dbms_pipe", 60},
-          {"into outfile", 65},
-          {"into dumpfile", 65},
-          {"@@version", 50},
-          {"@@datadir", 50},
-          {"version()", 35},
-          {"database()", 35},
-      }};
-      for (const auto& [pat, weight] : kSqlFuncs) {
-        size_t pos = lower.find(pat);
+      bool found_func = false;
+      if (lower_mask.test('(')) {
+        static constexpr std::array<std::pair<std::string_view, int>, 10> kParenFuncs = {{
+            {"sleep(", 50},
+            {"pg_sleep(", 60},
+            {"benchmark(", 60},
+            {"extractvalue(", 60},
+            {"updatexml(", 60},
+            {"load_file(", 60},
+            {"group_concat(", 55},
+            {"concat_ws(", 50},
+            {"version()", 35},
+            {"database()", 35},
+        }};
+        for (const auto& [pat, weight] : kParenFuncs) {
+          size_t pos = lower.find(pat);
+          if (pos != std::string_view::npos && (pos == 0 || !isIdentChar(lower[pos - 1]))) {
+            pts += weight;
+            saw_strong_sql = true;
+            cs.addSignal(kSqliSignalSqlFunction, static_cast<uint32_t>(pos),
+                         static_cast<uint32_t>(pat.size()));
+            found_func = true;
+            break;
+          }
+        }
+      }
+      if (!found_func && lower_mask.test(' ')) {
+        static constexpr std::array<std::pair<std::string_view, int>, 3> kSpaceFuncs = {{
+            {"waitfor delay", 65},
+            {"into outfile", 65},
+            {"into dumpfile", 65},
+        }};
+        for (const auto& [pat, weight] : kSpaceFuncs) {
+          size_t pos = lower.find(pat);
+          if (pos != std::string_view::npos && (pos == 0 || !isIdentChar(lower[pos - 1]))) {
+            pts += weight;
+            saw_strong_sql = true;
+            cs.addSignal(kSqliSignalSqlFunction, static_cast<uint32_t>(pos),
+                         static_cast<uint32_t>(pat.size()));
+            found_func = true;
+            break;
+          }
+        }
+      }
+      if (!found_func && lower_mask.test('_')) {
+        size_t pos = lower.find("dbms_pipe");
         if (pos != std::string_view::npos && (pos == 0 || !isIdentChar(lower[pos - 1]))) {
-          pts += weight;
+          pts += 60;
           saw_strong_sql = true;
-          cs.addSignal(kSqliSignalSqlFunction, static_cast<uint32_t>(pos),
-                       static_cast<uint32_t>(pat.size()));
-          break;
+          cs.addSignal(kSqliSignalSqlFunction, static_cast<uint32_t>(pos), 9);
+          found_func = true;
+        }
+      }
+      if (!found_func && lower_mask.test('@')) {
+        static constexpr std::array<std::pair<std::string_view, int>, 2> kAtFuncs = {{
+            {"@@version", 50},
+            {"@@datadir", 50},
+        }};
+        for (const auto& [pat, weight] : kAtFuncs) {
+          size_t pos = lower.find(pat);
+          if (pos != std::string_view::npos && (pos == 0 || !isIdentChar(lower[pos - 1]))) {
+            pts += weight;
+            saw_strong_sql = true;
+            cs.addSignal(kSqliSignalSqlFunction, static_cast<uint32_t>(pos),
+                         static_cast<uint32_t>(pat.size()));
+            break;
+          }
         }
       }
     }
 
     // 1f. System schema / metadata tables
-    {
+    if (lower_mask.test('_') || (lower_mask.test('s') && lower_mask.test('y'))) {
       static constexpr std::array<std::string_view, 6> kMeta = {
           "information_schema", "sysobjects", "syscolumns",
           "pg_catalog",         "pg_shadow",  "sqlite_master",
@@ -699,7 +859,7 @@ private:
     }
 
     // 1g. Stacked query: "; <DML/DDL keyword>"
-    {
+    if (lower_mask.test(';')) {
       static constexpr std::array<std::string_view, 12> kStacked = {
           "select", "drop",   "delete", "insert",  "update", "alter",
           "create", "exec",   "execute","declare", "truncate","waitfor",
@@ -728,12 +888,14 @@ private:
 
     // 1h. SQL comment syntax (-- at end or followed by ws, MySQL /*!..*/, or # with SQL context)
     {
-      size_t ver_pos = lower.find("/*!");
+      size_t ver_pos = (lower_mask.test('/') && lower_mask.test('*') && lower_mask.test('!'))
+                           ? lower.find("/*!")
+                           : std::string_view::npos;
       if (ver_pos != std::string_view::npos) {
         pts += 50;
         saw_strong_sql = true;
         cs.addSignal(kSqliSignalCommentSyntax, static_cast<uint32_t>(ver_pos), 3);
-      } else {
+      } else if (lower_mask.test('-')) {
         size_t dash_pos = lower.find("--");
         while (dash_pos != std::string_view::npos) {
           const bool trailing_or_ws =
@@ -767,113 +929,132 @@ private:
   // ==========================================================================
   // 2. XSS Scorer
   // ==========================================================================
-  static void scoreXss(std::string_view /*text*/, std::string_view lower, uint32_t canon_flags,
-                       CategoryScore& cs) {
+  static void scoreXss(std::string_view /*text*/, std::string_view lower,
+                       const Syntax::detail::FastByteMask& lower_mask, uint32_t canon_flags, CategoryScore& cs) {
     int pts = 0;
     const size_t n = lower.size();
     bool has_tag_or_attr = false;
     bool has_event_or_uri = false;
 
     // 2a. HTML tags (<tagname followed by ws, '/', or '>')
-    static constexpr std::array<std::string_view, 5> kExecTags = {
-        "script", "iframe", "object", "embed", "applet",
-    };
-    static constexpr std::array<std::string_view, 14> kHtmlTags = {
-        "img",   "svg",    "body",  "details", "marquee", "video", "audio",
-        "math",  "input",  "form",  "style",   "link",    "meta",  "base",
-    };
+    if (lower_mask.test('<')) {
+      static constexpr std::array<std::string_view, 5> kExecTags = {
+          "script", "iframe", "object", "embed", "applet",
+      };
+      static constexpr std::array<std::string_view, 14> kHtmlTags = {
+          "img",   "svg",    "body",  "details", "marquee", "video", "audio",
+          "math",  "input",  "form",  "style",   "link",    "meta",  "base",
+      };
 
-    for (size_t i = 0; i + 2 < n; ++i) {
-      if (lower[i] != '<') {
-        continue;
-      }
-      size_t j = i + 1;
-      if (j < n && lower[j] == '/') {
-        ++j;
-      }
-      if (j >= n || !isAsciiAlpha(lower[j])) {
-        continue;
-      }
-      size_t name_start = j;
-      while (j < n && (isAsciiAlpha(lower[j]) || isAsciiDigit(lower[j]))) {
-        ++j;
-      }
-      if (j < n && !isSpace(lower[j]) && lower[j] != '/' && lower[j] != '>') {
-        continue;
-      }
-      std::string_view tag = lower.substr(name_start, j - name_start);
-      bool matched_exec = false;
-      for (std::string_view t : kExecTags) {
-        if (tag == t) {
-          if ((cs.signals_mask & kXssSignalExecutableTag) == 0) {
-            pts += 60;
-            has_tag_or_attr = true;
-            cs.addSignal(kXssSignalExecutableTag, static_cast<uint32_t>(i),
-                         static_cast<uint32_t>(j - i));
-          }
-          matched_exec = true;
-          break;
+      for (size_t i = 0; i + 2 < n; ++i) {
+        if (lower[i] != '<') {
+          continue;
         }
-      }
-      if (!matched_exec) {
-        for (std::string_view t : kHtmlTags) {
+        size_t j = i + 1;
+        if (j < n && lower[j] == '/') {
+          ++j;
+        }
+        if (j >= n || !isAsciiAlpha(lower[j])) {
+          continue;
+        }
+        size_t name_start = j;
+        while (j < n && (isAsciiAlpha(lower[j]) || isAsciiDigit(lower[j]))) {
+          ++j;
+        }
+        if (j < n && !isSpace(lower[j]) && lower[j] != '/' && lower[j] != '>') {
+          continue;
+        }
+        std::string_view tag = lower.substr(name_start, j - name_start);
+        bool matched_exec = false;
+        for (std::string_view t : kExecTags) {
           if (tag == t) {
-            if ((cs.signals_mask & kXssSignalHtmlTag) == 0) {
-              pts += 35;
+            if ((cs.signals_mask & kXssSignalExecutableTag) == 0) {
+              pts += 60;
               has_tag_or_attr = true;
-              cs.addSignal(kXssSignalHtmlTag, static_cast<uint32_t>(i),
+              cs.addSignal(kXssSignalExecutableTag, static_cast<uint32_t>(i),
                            static_cast<uint32_t>(j - i));
             }
+            matched_exec = true;
             break;
+          }
+        }
+        if (!matched_exec) {
+          for (std::string_view t : kHtmlTags) {
+            if (tag == t) {
+              if ((cs.signals_mask & kXssSignalHtmlTag) == 0) {
+                pts += 35;
+                has_tag_or_attr = true;
+                cs.addSignal(kXssSignalHtmlTag, static_cast<uint32_t>(i),
+                             static_cast<uint32_t>(j - i));
+              }
+              break;
+            }
           }
         }
       }
     }
 
     // 2b. Inline HTML event handlers: on<event> =
-    static constexpr std::array<std::string_view, 22> kEvents = {
-        "onerror",      "onload",         "onclick",          "onmouseover",
-        "onfocus",      "onblur",         "ontoggle",         "onanimationstart",
-        "onpointerover","onmouseenter",   "onauxclick",       "onbeforetoggle",
-        "onsubmit",     "onchange",       "oninput",          "onkeydown",
-        "onkeyup",      "onpageshow",     "onhashchange",     "onstart",
-        "onfinish",     "onreadystatechange",
-    };
-    for (std::string_view ev : kEvents) {
-      size_t pos = 0;
-      while ((pos = lower.find(ev, pos)) != std::string_view::npos) {
-        const bool boundary_before = (pos == 0 || !isIdentChar(lower[pos - 1]));
-        size_t after = skipSpaces(lower, pos + ev.size());
-        if (boundary_before && after < n && lower[after] == '=') {
-          pts += 45;
-          has_event_or_uri = true;
-          cs.addSignal(kXssSignalEventHandler, static_cast<uint32_t>(pos),
-                       static_cast<uint32_t>((after + 1) - pos));
+    if (lower_mask.test('=') && lower_mask.test('o') && lower_mask.test('n')) {
+      static constexpr std::array<std::string_view, 22> kEvents = {
+          "onerror",      "onload",         "onclick",          "onmouseover",
+          "onfocus",      "onblur",         "ontoggle",         "onanimationstart",
+          "onpointerover","onmouseenter",   "onauxclick",       "onbeforetoggle",
+          "onsubmit",     "onchange",       "oninput",          "onkeydown",
+          "onkeyup",      "onpageshow",     "onhashchange",     "onstart",
+          "onfinish",     "onreadystatechange",
+      };
+      for (std::string_view ev : kEvents) {
+        size_t pos = 0;
+        while ((pos = lower.find(ev, pos)) != std::string_view::npos) {
+          const bool boundary_before = (pos == 0 || !isIdentChar(lower[pos - 1]));
+          size_t after = skipSpaces(lower, pos + ev.size());
+          if (boundary_before && after < n && lower[after] == '=') {
+            pts += 45;
+            has_event_or_uri = true;
+            cs.addSignal(kXssSignalEventHandler, static_cast<uint32_t>(pos),
+                         static_cast<uint32_t>((after + 1) - pos));
+            break;
+          }
+          pos += ev.size();
+        }
+        if ((cs.signals_mask & kXssSignalEventHandler) != 0) {
           break;
         }
-        pos += ev.size();
-      }
-      if ((cs.signals_mask & kXssSignalEventHandler) != 0) {
-        break;
       }
     }
 
     // 2c. Dangerous URI schemes (stripping control/tab/newline obfuscation inside scheme)
-    {
-      std::string compact;
-      compact.reserve(std::min<size_t>(n, 512));
-      for (size_t i = 0; i < n; ++i) {
-        const unsigned char u = static_cast<unsigned char>(lower[i]);
-        if (u > 0x20) {
-          compact.push_back(lower[i]);
+    if (lower_mask.test(':')) {
+      constexpr uint64_t kCtrlOrSpaceMask = 0x00000001FFFFFFFFULL; // bytes 0x00..0x20
+      char compact_stack[512];
+      std::string compact_heap;
+      std::string_view compact_sv;
+      if ((lower_mask.bits[0] & kCtrlOrSpaceMask) == 0) {
+        compact_sv = lower;
+      } else if (n <= sizeof(compact_stack)) {
+        size_t out_len = 0;
+        for (size_t i = 0; i < n; ++i) {
+          if (static_cast<unsigned char>(lower[i]) > 0x20) {
+            compact_stack[out_len++] = lower[i];
+          }
         }
+        compact_sv = std::string_view(compact_stack, out_len);
+      } else {
+        compact_heap.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+          if (static_cast<unsigned char>(lower[i]) > 0x20) {
+            compact_heap.push_back(lower[i]);
+          }
+        }
+        compact_sv = compact_heap;
       }
       static constexpr std::array<std::string_view, 6> kSchemes = {
           "javascript:", "vbscript:",        "livescript:",
           "data:text/html", "data:application/xhtml", "data:image/svg+xml",
       };
       for (std::string_view sch : kSchemes) {
-        size_t pos = compact.find(sch);
+        size_t pos = compact_sv.find(sch);
         if (pos != std::string_view::npos) {
           pts += 55;
           has_event_or_uri = true;
@@ -884,25 +1065,47 @@ private:
       }
     }
 
-    // 2d. JS execution sinks & DOM exfiltration targets
+    // 2d. JS execution sinks & DOM exfiltration targets (split by rare trigger byte)
     {
-      static constexpr std::array<std::string_view, 18> kSinks = {
-          "alert(",         "alert`",         "confirm(",       "prompt(",
-          "eval(",          "eval`",          "settimeout(",    "setinterval(",
-          "document.cookie","document.domain","document.write", "document.location",
-          "window.location","innerhtml",      "fromcharcode(",  "atob(",
-          "function(",      "constructor(",
-      };
       int sink_hits = 0;
-      for (std::string_view sk : kSinks) {
-        size_t pos = lower.find(sk);
+      auto checkSinks = [&](const auto& arr) {
+        for (std::string_view sk : arr) {
+          size_t pos = lower.find(sk);
+          if (pos != std::string_view::npos && (pos == 0 || !isIdentChar(lower[pos - 1]))) {
+            ++sink_hits;
+            cs.addSignal(kXssSignalJsSink, static_cast<uint32_t>(pos),
+                         static_cast<uint32_t>(sk.size()));
+            if (sink_hits >= 2) {
+              return;
+            }
+          }
+        }
+      };
+      if (lower_mask.test('(')) {
+        static constexpr std::array<std::string_view, 10> kParenSinks = {
+            "alert(",       "confirm(",      "prompt(",      "eval(",
+            "settimeout(",  "setinterval(",  "fromcharcode(","atob(",
+            "function(",    "constructor(",
+        };
+        checkSinks(kParenSinks);
+      }
+      if (sink_hits < 2 && lower_mask.test('`')) {
+        static constexpr std::array<std::string_view, 2> kTickSinks = {"alert`", "eval`"};
+        checkSinks(kTickSinks);
+      }
+      if (sink_hits < 2 && lower_mask.test('.')) {
+        static constexpr std::array<std::string_view, 5> kDotSinks = {
+            "document.cookie", "document.domain", "document.write", "document.location",
+            "window.location",
+        };
+        checkSinks(kDotSinks);
+      }
+      if (sink_hits < 2 && lower_mask.test('i') && lower_mask.test('h') && lower_mask.test('m') &&
+          lower_mask.test('l')) {
+        size_t pos = lower.find("innerhtml");
         if (pos != std::string_view::npos && (pos == 0 || !isIdentChar(lower[pos - 1]))) {
           ++sink_hits;
-          cs.addSignal(kXssSignalJsSink, static_cast<uint32_t>(pos),
-                       static_cast<uint32_t>(sk.size()));
-          if (sink_hits >= 2) {
-            break;
-          }
+          cs.addSignal(kXssSignalJsSink, static_cast<uint32_t>(pos), 9);
         }
       }
       if (sink_hits > 0) {
@@ -917,7 +1120,8 @@ private:
     }
 
     // 2e. Attribute breakout sequences: "><", "'><", "\" on...=", "' on...="
-    {
+    if (lower_mask.test('<') && lower_mask.test('>') &&
+        (lower_mask.test('"') || lower_mask.test('\''))) {
       size_t pos = lower.find("\"><");
       if (pos == std::string_view::npos) {
         pos = lower.find("'><");
@@ -929,7 +1133,7 @@ private:
     }
 
     // 2f. Legacy CSS expression / binding
-    {
+    if (lower_mask.test('(') && lower_mask.test('x')) {
       size_t pos = lower.find("expression(");
       if (pos != std::string_view::npos && (pos == 0 || !isIdentChar(lower[pos - 1]))) {
         pts += 40;
@@ -971,62 +1175,65 @@ private:
     return false;
   }
 
-  static void scoreCmd(std::string_view /*text*/, std::string_view lower, bool has_evasion,
-                       CategoryScore& cs) {
+  static void scoreCmd(std::string_view /*text*/, std::string_view lower,
+                       const Syntax::detail::FastByteMask& lower_mask, bool has_evasion, CategoryScore& cs) {
     int pts = 0;
     const size_t n = lower.size();
 
     // 3a. Shell chaining operator (; | && || \n) followed by a known command token
-    int chain_hits = 0;
-    for (size_t i = 0; i < n; ++i) {
-      char c = lower[i];
-      size_t sep_len = 0;
-      if (c == ';' || c == '\n' || c == '\r') {
-        sep_len = 1;
-      } else if (c == '|') {
-        sep_len = (i + 1 < n && lower[i + 1] == '|') ? 2 : 1;
-      } else if (c == '&' && i + 1 < n && lower[i + 1] == '&') {
-        sep_len = 2;
-      } else {
-        continue;
-      }
-
-      size_t cur = i + sep_len;
-      while (cur < n && (lower[cur] == ' ' || lower[cur] == '\t')) {
-        ++cur;
-      }
-      // Support absolute binary path like "; /bin/sh" or "| /usr/bin/nc"
-      size_t tok_start = cur;
-      while (cur < n &&
-             (isIdentChar(lower[cur]) || lower[cur] == '.' || lower[cur] == '/' ||
-              lower[cur] == '-')) {
-        ++cur;
-      }
-      if (cur > tok_start) {
-        std::string_view full_tok = lower.substr(tok_start, cur - tok_start);
-        std::string_view base = full_tok;
-        auto slash = base.rfind('/');
-        if (slash != std::string_view::npos) {
-          base = base.substr(slash + 1);
+    if (lower_mask.test(';') || lower_mask.test('|') || lower_mask.test('&') ||
+        lower_mask.test('\n') || lower_mask.test('\r')) {
+      int chain_hits = 0;
+      for (size_t i = 0; i < n; ++i) {
+        char c = lower[i];
+        size_t sep_len = 0;
+        if (c == ';' || c == '\n' || c == '\r') {
+          sep_len = 1;
+        } else if (c == '|') {
+          sep_len = (i + 1 < n && lower[i + 1] == '|') ? 2 : 1;
+        } else if (c == '&' && i + 1 < n && lower[i + 1] == '&') {
+          sep_len = 2;
+        } else {
+          continue;
         }
-        if (isShellCommandWord(base)) {
-          ++chain_hits;
-          if (chain_hits == 1) {
-            pts += 55;
-            cs.addSignal(kCmdSignalChainedCommand, static_cast<uint32_t>(i),
-                         static_cast<uint32_t>(cur - i));
-          } else if (chain_hits == 2) {
-            pts += 20;
-            cs.addSignal(kCmdSignalMultiChain, static_cast<uint32_t>(i),
-                         static_cast<uint32_t>(cur - i));
+
+        size_t cur = i + sep_len;
+        while (cur < n && (lower[cur] == ' ' || lower[cur] == '\t')) {
+          ++cur;
+        }
+        // Support absolute binary path like "; /bin/sh" or "| /usr/bin/nc"
+        size_t tok_start = cur;
+        while (cur < n &&
+               (isIdentChar(lower[cur]) || lower[cur] == '.' || lower[cur] == '/' ||
+                lower[cur] == '-')) {
+          ++cur;
+        }
+        if (cur > tok_start) {
+          std::string_view full_tok = lower.substr(tok_start, cur - tok_start);
+          std::string_view base = full_tok;
+          auto slash = base.rfind('/');
+          if (slash != std::string_view::npos) {
+            base = base.substr(slash + 1);
+          }
+          if (isShellCommandWord(base)) {
+            ++chain_hits;
+            if (chain_hits == 1) {
+              pts += 55;
+              cs.addSignal(kCmdSignalChainedCommand, static_cast<uint32_t>(i),
+                           static_cast<uint32_t>(cur - i));
+            } else if (chain_hits == 2) {
+              pts += 20;
+              cs.addSignal(kCmdSignalMultiChain, static_cast<uint32_t>(i),
+                           static_cast<uint32_t>(cur - i));
+            }
           }
         }
+        i += (sep_len > 0 ? sep_len - 1 : 0);
       }
-      i += (sep_len > 0 ? sep_len - 1 : 0);
     }
 
     // 3b. Subshell substitution: $(cmd...) or `cmd...`
-    {
+    if (lower_mask.test('$') && lower_mask.test('(')) {
       size_t pos = 0;
       while ((pos = lower.find("$(", pos)) != std::string_view::npos) {
         size_t close = lower.find(')', pos + 2);
@@ -1052,36 +1259,35 @@ private:
         }
         pos += 2;
       }
-
-      if ((cs.signals_mask & kCmdSignalSubshell) == 0) {
-        size_t b1 = lower.find('`');
-        if (b1 != std::string_view::npos) {
-          size_t b2 = lower.find('`', b1 + 1);
-          if (b2 != std::string_view::npos && b2 > b1 + 1) {
-            size_t cur = skipSpaces(lower, b1 + 1);
-            size_t end_tok = cur;
-            while (end_tok < b2 &&
-                   (isIdentChar(lower[end_tok]) || lower[end_tok] == '.' ||
-                    lower[end_tok] == '/')) {
-              ++end_tok;
-            }
-            std::string_view tok = lower.substr(cur, end_tok - cur);
-            auto slash = tok.rfind('/');
-            if (slash != std::string_view::npos) {
-              tok = tok.substr(slash + 1);
-            }
-            if (isShellCommandWord(tok)) {
-              pts += 75;
-              cs.addSignal(kCmdSignalSubshell, static_cast<uint32_t>(b1),
-                           static_cast<uint32_t>((b2 + 1) - b1));
-            }
+    }
+    if ((cs.signals_mask & kCmdSignalSubshell) == 0 && lower_mask.test('`')) {
+      size_t b1 = lower.find('`');
+      if (b1 != std::string_view::npos) {
+        size_t b2 = lower.find('`', b1 + 1);
+        if (b2 != std::string_view::npos && b2 > b1 + 1) {
+          size_t cur = skipSpaces(lower, b1 + 1);
+          size_t end_tok = cur;
+          while (end_tok < b2 &&
+                 (isIdentChar(lower[end_tok]) || lower[end_tok] == '.' ||
+                  lower[end_tok] == '/')) {
+            ++end_tok;
+          }
+          std::string_view tok = lower.substr(cur, end_tok - cur);
+          auto slash = tok.rfind('/');
+          if (slash != std::string_view::npos) {
+            tok = tok.substr(slash + 1);
+          }
+          if (isShellCommandWord(tok)) {
+            pts += 75;
+            cs.addSignal(kCmdSignalSubshell, static_cast<uint32_t>(b1),
+                         static_cast<uint32_t>((b2 + 1) - b1));
           }
         }
       }
     }
 
     // 3c. Sensitive system paths / binaries
-    {
+    if (lower_mask.test('/') || lower_mask.test('\\') || lower_mask.test('.')) {
       static constexpr std::array<std::string_view, 11> kSysPaths = {
           "/etc/passwd", "/etc/shadow",  "/etc/hosts",    "/proc/self/",
           "/bin/sh",     "/bin/bash",    "/dev/tcp/",     "/dev/udp/",
@@ -1099,7 +1305,7 @@ private:
     }
 
     // 3d. Shell redirections & $IFS obfuscation
-    {
+    if (lower_mask.test('$') || lower_mask.test('>') || lower_mask.test('<')) {
       static constexpr std::array<std::string_view, 6> kRedir = {
           "${ifs}", "$ifs", "2>&1", ">/dev/null", ">&", "<<<",
       };
@@ -1115,7 +1321,7 @@ private:
     }
 
     // 3e. Reverse shell / download-and-execute signatures
-    {
+    if (lower_mask.test('-') || (lower_mask.test('k') && lower_mask.test('f'))) {
       static constexpr std::array<std::string_view, 8> kRev = {
           "bash -i",      "sh -i",        "nc -e",       "ncat -e",
           "mkfifo",       "powershell -e","invoke-expression", "base64 -d",
@@ -1142,30 +1348,34 @@ private:
   // ==========================================================================
   // 4. Path Traversal / LFI Scorer
   // ==========================================================================
-  static void scorePath(std::string_view raw_slice, std::string_view lower, uint32_t canon_flags,
-                        CategoryScore& cs) {
+  static void scorePath(std::string_view raw_slice, std::string_view lower,
+                        const Syntax::detail::FastByteMask& lower_mask, uint32_t canon_flags, CategoryScore& cs) {
     int pts = 0;
     const size_t n = lower.size();
+    const bool has_slash_or_bs = lower_mask.test('/') || lower_mask.test('\\');
 
     // 4a. Count "../" and "..\" traversal segments in canonicalized text.
     int trav_count = 0;
     size_t first_trav_pos = std::string_view::npos;
-    for (size_t i = 0; i + 2 < n; ++i) {
-      if (lower[i] == '.' && lower[i + 1] == '.' && (lower[i + 2] == '/' || lower[i + 2] == '\\')) {
+    if (lower_mask.test('.') && has_slash_or_bs) {
+      for (size_t i = 0; i + 2 < n; ++i) {
+        if (lower[i] == '.' && lower[i + 1] == '.' &&
+            (lower[i + 2] == '/' || lower[i + 2] == '\\')) {
+          if (first_trav_pos == std::string_view::npos) {
+            first_trav_pos = i;
+          }
+          ++trav_count;
+          i += 2;
+        }
+      }
+      // Also catch trailing "/.." or "\.." at end of path.
+      if (n >= 3 && lower[n - 2] == '.' && lower[n - 1] == '.' &&
+          (lower[n - 3] == '/' || lower[n - 3] == '\\')) {
         if (first_trav_pos == std::string_view::npos) {
-          first_trav_pos = i;
+          first_trav_pos = n - 3;
         }
         ++trav_count;
-        i += 2;
       }
-    }
-    // Also catch trailing "/.." or "\.." at end of path.
-    if (n >= 3 && lower[n - 2] == '.' && lower[n - 1] == '.' &&
-        (lower[n - 3] == '/' || lower[n - 3] == '\\')) {
-      if (first_trav_pos == std::string_view::npos) {
-        first_trav_pos = n - 3;
-      }
-      ++trav_count;
     }
 
     if (trav_count == 1) {
@@ -1180,33 +1390,37 @@ private:
     // 4b. Obfuscated traversal (doubled strip "....//" or overlong UTF-8 "%c0%af" / encoded "../")
     {
       bool obf = false;
-      size_t obf_pos = lower.find("....//");
-      if (obf_pos == std::string_view::npos) {
-        obf_pos = lower.find("....\\\\");
+      size_t obf_pos = std::string_view::npos;
+      if (lower_mask.test('.') && has_slash_or_bs) {
+        obf_pos = lower.find("....//");
+        if (obf_pos == std::string_view::npos) {
+          obf_pos = lower.find("....\\\\");
+        }
       }
       if (obf_pos != std::string_view::npos) {
         pts += 50;
         obf = true;
         cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(obf_pos), 6);
-      } else {
-        // Check overlong UTF-8 slash/dot in raw input (case-insensitive via small scan).
-        std::string raw_lower;
-        raw_lower.resize(raw_slice.size());
-        for (size_t i = 0; i < raw_slice.size(); ++i) {
-          raw_lower[i] = toLowerAscii(raw_slice[i]);
-        }
+      } else if (raw_slice.find('%') != std::string_view::npos) {
+        // Check overlong UTF-8 slash/dot in raw input without heap allocation.
         static constexpr std::array<std::string_view, 3> kOverlong = {
             "%c0%af", "%c1%9c", "%c0%ae",
         };
-        for (std::string_view ov : kOverlong) {
-          size_t p = raw_lower.find(ov);
-          if (p != std::string_view::npos) {
-            pts += 55;
-            obf = true;
-            cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(p),
-                         static_cast<uint32_t>(ov.size()));
-            break;
+        size_t pos = 0;
+        while ((pos = raw_slice.find('%', pos)) != std::string_view::npos) {
+          if (pos + 6 <= raw_slice.size()) {
+            const std::string_view seg = raw_slice.substr(pos, 6);
+            for (std::string_view ov : kOverlong) {
+              if (Syntax::detail::iequals(seg, ov)) {
+                pts += 55;
+                obf = true;
+                cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(pos), 6);
+                break;
+              }
+            }
+            if (obf) break;
           }
+          ++pos;
         }
       }
 
@@ -1219,32 +1433,61 @@ private:
       }
     }
 
-    // 4c. Sensitive LFI target files (normalize '\' -> '/' so Windows paths match uniformly)
-    {
-      std::string norm_path(lower);
-      std::replace(norm_path.begin(), norm_path.end(), '\\', '/');
-      static constexpr std::array<std::string_view, 18> kTargets = {
-          "etc/passwd",       "etc/shadow",        "etc/hosts",
-          "proc/self/environ","proc/self/cmdline", "proc/version",
-          "windows/win.ini",  "winnt/win.ini",     "boot.ini",
-          "system32/drivers/etc/hosts",            "web.config",
-          ".htaccess",        ".htpasswd",         ".git/config",
-          ".ssh/id_rsa",      "authorized_keys",   "aws/credentials",
-          "/.env",
-      };
-      for (std::string_view t : kTargets) {
-        size_t pos = norm_path.find(t);
+    // 4c. Sensitive LFI target files (normalize '\' -> '/' only when '\' is present; split by char)
+    if (has_slash_or_bs || lower_mask.test('.') || lower_mask.test('_')) {
+      std::string norm_heap;
+      std::string_view norm_sv = lower;
+      if (lower_mask.test('\\')) {
+        norm_heap.assign(lower);
+        std::replace(norm_heap.begin(), norm_heap.end(), '\\', '/');
+        norm_sv = norm_heap;
+      }
+      bool matched_target = false;
+      if (has_slash_or_bs) {
+        static constexpr std::array<std::string_view, 13> kSlashTargets = {
+            "etc/passwd",       "etc/shadow",        "etc/hosts",
+            "proc/self/environ","proc/self/cmdline", "proc/version",
+            "windows/win.ini",  "winnt/win.ini",     "system32/drivers/etc/hosts",
+            ".git/config",      ".ssh/id_rsa",       "aws/credentials",
+            "/.env",
+        };
+        for (std::string_view t : kSlashTargets) {
+          size_t pos = norm_sv.find(t);
+          if (pos != std::string_view::npos) {
+            pts += 45;
+            cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(pos),
+                         static_cast<uint32_t>(t.size()));
+            matched_target = true;
+            break;
+          }
+        }
+      }
+      if (!matched_target && lower_mask.test('.')) {
+        static constexpr std::array<std::string_view, 4> kDotTargets = {
+            "boot.ini", "web.config", ".htaccess", ".htpasswd",
+        };
+        for (std::string_view t : kDotTargets) {
+          size_t pos = norm_sv.find(t);
+          if (pos != std::string_view::npos) {
+            pts += 45;
+            cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(pos),
+                         static_cast<uint32_t>(t.size()));
+            matched_target = true;
+            break;
+          }
+        }
+      }
+      if (!matched_target && lower_mask.test('_')) {
+        size_t pos = norm_sv.find("authorized_keys");
         if (pos != std::string_view::npos) {
           pts += 45;
-          cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(pos),
-                       static_cast<uint32_t>(t.size()));
-          break;
+          cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(pos), 15);
         }
       }
     }
 
     // 4d. LFI / SSRF stream & wrapper schemes
-    {
+    if (lower_mask.test(':') && lower_mask.test('/')) {
       static constexpr std::array<std::string_view, 8> kWrappers = {
           "php://filter", "php://input", "php://stdin", "expect://",
           "file:///",     "phar://",     "zip://",      "gopher://",

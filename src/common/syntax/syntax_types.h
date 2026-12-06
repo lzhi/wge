@@ -24,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 namespace Wge {
@@ -52,7 +53,7 @@ enum class ExecutionContext : uint8_t {
   BulkDataExfil = 3,     // Valid SQL/MCP syntax with high-risk bulk exfil/destructive semantics
 };
 
-enum DialectFlag : uint16_t {
+enum DialectFlag : uint32_t {
   kDialectNone = 0,
   kDialectAnsiSql = 1u << 0,
   kDialectMySql = 1u << 1,
@@ -70,8 +71,8 @@ enum DialectFlag : uint16_t {
   kDialectXmlDtd = 1u << 13,
   kDialectDeser = 1u << 14,
   kDialectHttpProto = 1u << 15,
-  kDialectGraphQl = 1u << 15,
-  kDialectJwt = 1u << 15,
+  kDialectGraphQl = 1u << 16,
+  kDialectJwt = 1u << 17,
 };
 
 // SQL AST structural flags
@@ -210,7 +211,7 @@ struct SyntaxVerdict {
   SyntaxLang lang{SyntaxLang::Sql};
   ExecutionContext context{ExecutionContext::PureData};
   uint8_t confidence{0}; // 0..100
-  uint16_t dialect_mask{kDialectNone};
+  uint32_t dialect_mask{kDialectNone};
   uint32_t ast_flags{0};
   uint8_t evasion_depth{0};
   uint16_t tokens_consumed{0};
@@ -329,27 +330,119 @@ namespace detail {
 }
 
 [[nodiscard]] inline bool icontains(std::string_view haystack, std::string_view needle) noexcept {
-  if (needle.empty() || haystack.size() < needle.size()) {
+  const size_t nlen = needle.size();
+  const size_t hlen = haystack.size();
+  if (nlen == 0 || hlen < nlen) {
     return false;
   }
-  const char first = toLowerAscii(needle[0]);
-  const size_t limit = haystack.size() - needle.size();
-  for (size_t i = 0; i <= limit; ++i) {
-    if (toLowerAscii(haystack[i]) == first) {
-      bool match = true;
-      for (size_t j = 1; j < needle.size(); ++j) {
-        if (toLowerAscii(haystack[i + j]) != toLowerAscii(needle[j])) {
-          match = false;
+  const unsigned char first = static_cast<unsigned char>(toLowerAscii(needle[0]));
+  const char* const h = haystack.data();
+  const char* const p = needle.data();
+  const size_t limit = hlen - nlen;
+
+  if (first < 'a' || first > 'z') {
+    size_t pos = 0;
+    while (pos <= limit) {
+      const void* hit = ::memchr(h + pos, first, limit - pos + 1);
+      if (!hit) {
+        return false;
+      }
+      pos = static_cast<size_t>(static_cast<const char*>(hit) - h);
+      size_t j = 1;
+      for (; j < nlen; ++j) {
+        if (toLowerAscii(h[pos + j]) != toLowerAscii(p[j])) {
           break;
         }
       }
-      if (match) {
+      if (j == nlen) {
+        return true;
+      }
+      ++pos;
+    }
+    return false;
+  }
+
+  for (size_t i = 0; i <= limit; ++i) {
+    if ((static_cast<unsigned char>(h[i]) | 0x20U) == first) {
+      size_t j = 1;
+      for (; j < nlen; ++j) {
+        if (toLowerAscii(h[i + j]) != toLowerAscii(p[j])) {
+          break;
+        }
+      }
+      if (j == nlen) {
         return true;
       }
     }
   }
   return false;
 }
+
+/**
+ * Lightweight, zero-dependency 256-bit byte presence mask for O(1) sound pre-gating across
+ * SyntaxEngine, SemanticScorer, and TriEngineDecisionMatrix.
+ */
+struct FastByteMask {
+  uint64_t bits[4]{0, 0, 0, 0};
+
+  constexpr void set(uint8_t b) noexcept { bits[b >> 6] |= (1ULL << (b & 63)); }
+  [[nodiscard]] constexpr bool test(uint8_t b) const noexcept {
+    return (bits[b >> 6] & (1ULL << (b & 63))) != 0;
+  }
+  [[nodiscard]] constexpr bool intersects(const FastByteMask& o) const noexcept {
+    return ((bits[0] & o.bits[0]) | (bits[1] & o.bits[1]) | (bits[2] & o.bits[2]) |
+            (bits[3] & o.bits[3])) != 0;
+  }
+  [[nodiscard]] constexpr bool isPureAscii() const noexcept { return (bits[2] | bits[3]) == 0; }
+
+  // Exact bitset image under ASCII uppercase -> lowercase ('A'..'Z' -> 'a'..'z').
+  [[nodiscard]] constexpr FastByteMask foldAsciiUpperToLower() const noexcept {
+    constexpr uint64_t kUpperMask = 0x0000000007FFFFFEULL; // ASCII 65..90 -> bits 1..26 of bits[1]
+    FastByteMask out = *this;
+    out.bits[1] = (bits[1] & ~kUpperMask) | ((bits[1] & kUpperMask) << 32);
+    return out;
+  }
+
+  [[nodiscard]] static inline FastByteMask compute(std::string_view s) noexcept {
+    uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+    const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+    const size_t n = s.size();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t chunk = 0;
+      ::memcpy(&chunk, p + i, sizeof(chunk));
+      if ((chunk & 0x8080808080808080ULL) == 0) [[likely]] {
+        for (int k = 0; k < 8; ++k) {
+          const uint8_t b = static_cast<uint8_t>(chunk >> (k * 8));
+          const uint64_t bit = 1ULL << (b & 63);
+          const uint64_t hi = -static_cast<uint64_t>(b >> 6);
+          w1 |= bit & hi;
+          w0 |= bit & ~hi;
+        }
+        continue;
+      }
+      for (int k = 0; k < 8; ++k) {
+        const uint8_t b = p[i + k];
+        const uint64_t bit = 1ULL << (b & 63);
+        const uint8_t q = b >> 6;
+        if (q == 0) w0 |= bit;
+        else if (q == 1) w1 |= bit;
+        else if (q == 2) w2 |= bit;
+        else w3 |= bit;
+      }
+    }
+    for (; i < n; ++i) {
+      const uint8_t b = p[i];
+      const uint64_t bit = 1ULL << (b & 63);
+      const uint8_t q = b >> 6;
+      if (q == 0) w0 |= bit;
+      else if (q == 1) w1 |= bit;
+      else if (q == 2) w2 |= bit;
+      else w3 |= bit;
+    }
+    return FastByteMask{{w0, w1, w2, w3}};
+  }
+};
 
 } // namespace detail
 } // namespace Syntax
