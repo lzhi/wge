@@ -667,6 +667,8 @@ OP_STREQ: [sS][tT][rR][eE][qQ];
 OP_STRMATCH: [sS][tT][rR][mM][aA][tT][cC][hH];
 OP_SYNTAX_AST:
 	[sS][yY][nN][tT][aA][xX][aA][sS][tT];
+OP_DETECT_DLP:
+	[dD][eE][tT][eE][cC][tT][dD][lL][pP];
 OP_UNCONDITIONAL_MATCH:
 	[uU][nN][cC][oO][nN][dD][iI][tT][iI][oO][nN][aA][lL][mM][aA][tT][cC][hH] -> pushMode(
 		ModeSecRuleOperatorValue);

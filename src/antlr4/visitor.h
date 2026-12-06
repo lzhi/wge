@@ -556,6 +556,7 @@ public:
   std::any
   visitOp_semantic_score(Antlr4Gen::SecLangParser::Op_semantic_scoreContext* ctx) override;
   std::any visitOp_syntax_ast(Antlr4Gen::SecLangParser::Op_syntax_astContext* ctx) override;
+  std::any visitOp_detect_dlp(Antlr4Gen::SecLangParser::Op_detect_dlpContext* ctx) override;
 
   // Action Group: Meta-data
 public:

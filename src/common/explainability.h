@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "auto_canonicalize.h"
+#include "dlp_scanner.h"
 #include "l2_semantic_bridge.h"
 #include "redaction.h"
 
@@ -416,8 +417,9 @@ namespace explain_detail {
 }
 
 /**
- * Cold-path DLP auto-scanner using WGE's RedactionPlan so forensic snippets NEVER leak
- * customer JWTs, AWS keys, API keys, PEM private keys, or password/token query values.
+ * Cold-path DLP auto-scanner powered by Common::DlpScanner + RedactionPlan so forensic snippets
+ * NEVER leak customer JWTs, AWS/Alibaba/API keys, PEM private keys, Luhn credit cards, Chinese
+ * Resident IDs (GB 11643-1999), or password/secret assignments.
  */
 [[nodiscard]] inline std::string redactForExplain(std::string_view text, bool enable_redact,
                                                   size_t max_len, bool& out_redacted,
@@ -427,116 +429,23 @@ namespace explain_detail {
     return std::string(bounded.substr(0, std::min(bounded.size(), max_len)));
   }
 
-  RedactionPlan plan;
-  auto addCat = [&](std::string_view cat) {
-    if (std::find(out_cats.begin(), out_cats.end(), cat) == out_cats.end()) {
-      out_cats.push_back(cat);
-    }
-  };
-
-  // 1. JWTs: `eyJ... . eyJ... . ...` (unless it's explicitly an alg:none attack signature we still
-  //    redact the payload/signature tail after the first dot to protect user claims!)
-  for (size_t pos = 0; (pos = bounded.find("eyJ", pos)) != std::string_view::npos;) {
-    size_t end = pos;
-    int dots = 0;
-    while (end < bounded.size()) {
-      const char c = bounded[end];
-      if (Syntax::detail::isAsciiAlnum(c) || c == '-' || c == '_') {
-        ++end;
-      } else if (c == '.') {
-        ++dots;
-        ++end;
-      } else {
-        break;
-      }
-    }
-    if (dots >= 2 && (end - pos) >= 24) {
-      plan.addSpan(pos, end, "JWT", 10, "[REDACTED:JWT]");
-      addCat("JWT");
-      pos = end;
-    } else {
-      pos += 3;
-    }
-  }
-
-  // 2. AWS Access Key IDs: AKIA[0-9A-Z]{16}
-  for (size_t pos = 0; (pos = bounded.find("AKIA", pos)) != std::string_view::npos;) {
-    if (pos + 20 <= bounded.size()) {
-      bool ok = true;
-      for (size_t i = pos + 4; i < pos + 20; ++i) {
-        const char c = bounded[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        plan.addSpan(pos, pos + 20, "AWS_KEY", 10, "[REDACTED:AWS_KEY]");
-        addCat("AWS_KEY");
-        pos += 20;
-        continue;
-      }
-    }
-    pos += 4;
-  }
-
-  // 3. Generic API secret keys: `sk-[A-Za-z0-9_-]{16,}`
-  for (size_t pos = 0; (pos = bounded.find("sk-", pos)) != std::string_view::npos;) {
-    size_t end = pos + 3;
-    while (end < bounded.size() &&
-           (Syntax::detail::isAsciiAlnum(bounded[end]) || bounded[end] == '_' ||
-            bounded[end] == '-')) {
-      ++end;
-    }
-    if (end - pos >= 19) {
-      plan.addSpan(pos, end, "API_KEY", 10, "[REDACTED:API_KEY]");
-      addCat("API_KEY");
-      pos = end;
-    } else {
-      pos += 3;
-    }
-  }
-
-  // 4. Secret key=value pairs (`password=`, `passwd=`, `secret=`, `api_key=`, `access_token=`)
-  static constexpr std::array<std::string_view, 5> kSecretKeys = {
-      "password=", "passwd=", "secret=", "api_key=", "access_token=",
-  };
-  for (std::string_view sk : kSecretKeys) {
-    size_t pos = 0;
-    while (pos + sk.size() < bounded.size()) {
-      if (Syntax::detail::istartsWith(bounded.substr(pos), sk)) {
-        const size_t val_start = pos + sk.size();
-        size_t val_end = val_start;
-        while (val_end < bounded.size() && bounded[val_end] != '&' && bounded[val_end] != ' ' &&
-               bounded[val_end] != '"' && bounded[val_end] != '\'' && bounded[val_end] != ';' &&
-               bounded[val_end] != '\r' && bounded[val_end] != '\n') {
-          ++val_end;
-        }
-        if (val_end > val_start) {
-          plan.addSpan(val_start, val_end, "SECRET", 8, "[REDACTED:SECRET]");
-          addCat("SECRET");
-        }
-        pos = val_end;
-      } else {
-        ++pos;
-      }
-    }
-  }
-
-  // 5. PEM private key block header
-  if (const size_t pem = bounded.find("-----BEGIN "); pem != std::string_view::npos) {
-    if (bounded.find("PRIVATE KEY-----", pem) != std::string_view::npos) {
-      plan.addSpan(pem, bounded.size(), "PRIVATE_KEY", 15, "[REDACTED:PRIVATE_KEY]");
-      addCat("PRIVATE_KEY");
-    }
-  }
-
-  if (plan.empty()) {
+  DlpScanConfig dlp_cfg;
+  // Exclude noisy generic email/mobile unless high-confidence secrets + checksum PII (CC/CN_ID)
+  dlp_cfg.enabled_categories = kDlpSecretsMask | kDlpCreditCard | kDlpCnIdCard;
+  dlp_cfg.max_scan_bytes = 2048;
+  const DlpScanResult sr = DlpScanner::scan(bounded, dlp_cfg);
+  if (!sr.hasFindings()) {
     return std::string(bounded.substr(0, std::min(bounded.size(), max_len)));
   }
 
+  for (const auto& f : sr.findings) {
+    const std::string_view cat = DlpScanner::categoryCode(f.category);
+    if (std::find(out_cats.begin(), out_cats.end(), cat) == out_cats.end()) {
+      out_cats.push_back(cat);
+    }
+  }
   out_redacted = true;
-  RedactionResult rr = plan.applyStatic(bounded);
+  RedactionResult rr = DlpScanner::buildRedactionPlan(sr, true).applyStatic(bounded);
   if (rr.output.size() > max_len) {
     rr.output.resize(max_len);
   }
@@ -861,7 +770,7 @@ public:
                                           size_t max_bytes = 4096) {
     std::string out;
     out.reserve(std::min<size_t>(max_bytes, 2048));
-    char num[64];
+    char num[256];
 
     out.append("{\"schema_version\":");
     out.append(std::to_string(r.schema_version));

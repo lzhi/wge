@@ -23,6 +23,7 @@
 #include "begins_with.h"
 #include "contains.h"
 #include "contains_word.h"
+#include "detect_dlp.h"
 #include "detect_sqli.h"
 #include "detect_xss.h"
 #include "ends_with.h"
