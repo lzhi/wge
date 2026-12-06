@@ -83,6 +83,22 @@ public:
   std::expected<bool, std::string> updatePropertyStore(const std::string& json_string);
 
   /**
+   * Lock-free fast-path check indicating whether a PropertyStore has been installed on this Engine.
+   */
+  bool hasPropertyStore() const noexcept {
+    return has_property_store_.load(std::memory_order_acquire);
+  }
+
+  /**
+   * Atomically load the current PropertyStore snapshot (returns nullptr if none is installed).
+   */
+  std::shared_ptr<Common::PropertyStore> propertyStoreSnapshot() const {
+    if (!has_property_store_.load(std::memory_order_acquire))
+      [[likely]] { return nullptr; }
+    return property_store_.load(std::memory_order_acquire);
+  }
+
+  /**
    * Initialize the engine
    * @note must call once before call makeTransaction, and only once in the life of the engine
    * instance.

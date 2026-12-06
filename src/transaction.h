@@ -84,6 +84,13 @@ public:
    */
   void reset();
 
+  /**
+   * Refresh the per-transaction PropertyStore snapshot from the owning Engine.
+   * Uses Engine::hasPropertyStore() as a lock-free fast path so callers pay zero atomic
+   * shared_ptr spinlock overhead when no PropertyStore is configured.
+   */
+  void refreshPropertyStore();
+
 public:
   // The connection info
   // At the ProcessConnection method, we store the downstream ip, downstream port, upstream ip, and

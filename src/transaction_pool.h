@@ -23,7 +23,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -40,6 +42,11 @@ class TransactionPool;
  * Automatically calls Transaction::reset() and returns the Transaction to its owning pool on
  * destruction (releasing any references to request-scoped buffers/callbacks immediately).
  *
+ * When acquired from a pool constructed with std::shared_ptr<const Engine>, this handle also pins
+ * a strong reference to that Engine snapshot for its entire lifetime (released only after the
+ * underlying Transaction is returned or destroyed), making pooled transactions safe across
+ * EngineSnapshotManager RCU hot-reloads.
+ *
  * Lifetime contract: the owning LocalTransactionPool / TransactionPool must outlive all
  * PooledTransaction handles acquired from it.
  */
@@ -48,8 +55,8 @@ public:
   PooledTransaction() noexcept = default;
 
   PooledTransaction(PooledTransaction&& other) noexcept
-      : tx_(std::move(other.tx_)), local_pool_(other.local_pool_),
-        shared_pool_(other.shared_pool_) {
+      : engine_pin_(std::move(other.engine_pin_)), tx_(std::move(other.tx_)),
+        local_pool_(other.local_pool_), shared_pool_(other.shared_pool_) {
     other.local_pool_ = nullptr;
     other.shared_pool_ = nullptr;
   }
@@ -57,6 +64,7 @@ public:
   PooledTransaction& operator=(PooledTransaction&& other) noexcept {
     if (this != &other) {
       releaseToPool();
+      engine_pin_ = std::move(other.engine_pin_);
       tx_ = std::move(other.tx_);
       local_pool_ = other.local_pool_;
       shared_pool_ = other.shared_pool_;
@@ -77,6 +85,11 @@ public:
   explicit operator bool() const noexcept { return tx_ != nullptr; }
 
   /**
+   * Returns the pinned Engine snapshot (non-null when acquired from a shared_ptr-owning pool).
+   */
+  const std::shared_ptr<const Engine>& pinnedEngine() const noexcept { return engine_pin_; }
+
+  /**
    * Explicitly return the transaction to the pool before scope exit.
    */
   void release() { releaseToPool(); }
@@ -85,14 +98,18 @@ private:
   friend class LocalTransactionPool;
   friend class TransactionPool;
 
-  PooledTransaction(TransactionPtr&& tx, LocalTransactionPool* pool) noexcept
-      : tx_(std::move(tx)), local_pool_(pool) {}
+  PooledTransaction(TransactionPtr&& tx, LocalTransactionPool* pool,
+                    std::shared_ptr<const Engine> engine_pin = nullptr) noexcept
+      : engine_pin_(std::move(engine_pin)), tx_(std::move(tx)), local_pool_(pool) {}
 
-  PooledTransaction(TransactionPtr&& tx, TransactionPool* pool) noexcept
-      : tx_(std::move(tx)), shared_pool_(pool) {}
+  PooledTransaction(TransactionPtr&& tx, TransactionPool* pool,
+                    std::shared_ptr<const Engine> engine_pin = nullptr) noexcept
+      : engine_pin_(std::move(engine_pin)), tx_(std::move(tx)), shared_pool_(pool) {}
 
   inline void releaseToPool();
 
+  // Declared BEFORE tx_ so even if tx_ is destroyed directly, engine_pin_ outlives tx_.
+  std::shared_ptr<const Engine> engine_pin_;
   TransactionPtr tx_;
   LocalTransactionPool* local_pool_{nullptr};
   TransactionPool* shared_pool_{nullptr};
@@ -103,12 +120,22 @@ private:
  * event loops. Uses no thread_local storage (100% libwge.so unload safe).
  *
  * Transactions are reset on return to the pool so idle pooled instances never retain references
- * to completed request buffers or callbacks, and acquire() returns an already-clean Transaction.
+ * to completed request buffers or callbacks, and acquire() refreshes the PropertyStore snapshot
+ * so pooled transactions always observe Engine::updatePropertyStore() changes immediately.
+ *
+ * Prefer the std::shared_ptr<const Engine> constructor when pairing with EngineSnapshotManager
+ * so pooled and in-flight transactions safely pin the Engine snapshot across RCU hot-reloads.
  */
 class LocalTransactionPool final {
 public:
   explicit LocalTransactionPool(const Engine& engine, size_t max_pooled = 16)
-      : engine_(engine), max_pooled_(max_pooled) {
+      : owned_engine_(nullptr), engine_(engine), max_pooled_(max_pooled) {
+    pool_.reserve(max_pooled_);
+  }
+
+  explicit LocalTransactionPool(std::shared_ptr<const Engine> engine, size_t max_pooled = 16)
+      : owned_engine_(validateEngine(std::move(engine))), engine_(*owned_engine_),
+        max_pooled_(max_pooled) {
     pool_.reserve(max_pooled_);
   }
 
@@ -120,11 +147,12 @@ public:
       [[likely]] {
         TransactionPtr tx = std::move(pool_.back());
         pool_.pop_back();
+        tx->refreshPropertyStore();
         ++hits_;
-        return PooledTransaction(std::move(tx), this);
+        return PooledTransaction(std::move(tx), this, owned_engine_);
       }
     ++misses_;
-    return PooledTransaction(engine_.makeTransaction(), this);
+    return PooledTransaction(engine_.makeTransaction(), this, owned_engine_);
   }
 
   void returnTransaction(TransactionPtr&& tx) {
@@ -142,9 +170,19 @@ public:
   size_t maxPooled() const noexcept { return max_pooled_; }
   uint64_t hits() const noexcept { return hits_; }
   uint64_t misses() const noexcept { return misses_; }
+  const std::shared_ptr<const Engine>& pinnedEngine() const noexcept { return owned_engine_; }
   void clear() noexcept { pool_.clear(); }
 
 private:
+  static std::shared_ptr<const Engine> validateEngine(std::shared_ptr<const Engine> engine) {
+    if (!engine) {
+      throw std::invalid_argument("LocalTransactionPool requires a non-null Engine snapshot");
+    }
+    return engine;
+  }
+
+  // Declared BEFORE engine_ and pool_ so all pooled Transactions are destroyed BEFORE owned_engine_.
+  std::shared_ptr<const Engine> owned_engine_;
   const Engine& engine_;
   size_t max_pooled_;
   std::vector<TransactionPtr> pool_;
@@ -156,11 +194,20 @@ private:
  * Thread-safe bounded Transaction pool for multi-threaded services sharing one Engine.
  * Transaction::reset() and fallback Engine::makeTransaction() / destruction run outside the mutex
  * to minimize critical-section contention across worker threads. Uses no thread_local storage.
+ *
+ * Prefer the std::shared_ptr<const Engine> constructor when pairing with EngineSnapshotManager
+ * so pooled and in-flight transactions safely pin the Engine snapshot across RCU hot-reloads.
  */
 class TransactionPool final {
 public:
   explicit TransactionPool(const Engine& engine, size_t max_pooled = 64)
-      : engine_(engine), max_pooled_(max_pooled) {
+      : owned_engine_(nullptr), engine_(engine), max_pooled_(max_pooled) {
+    pool_.reserve(max_pooled_);
+  }
+
+  explicit TransactionPool(std::shared_ptr<const Engine> engine, size_t max_pooled = 64)
+      : owned_engine_(validateEngine(std::move(engine))), engine_(*owned_engine_),
+        max_pooled_(max_pooled) {
     pool_.reserve(max_pooled_);
   }
 
@@ -179,11 +226,12 @@ public:
     }
     if (tx)
       [[likely]] {
+        tx->refreshPropertyStore();
         hits_.fetch_add(1, std::memory_order_relaxed);
-        return PooledTransaction(std::move(tx), this);
+        return PooledTransaction(std::move(tx), this, owned_engine_);
       }
     misses_.fetch_add(1, std::memory_order_relaxed);
-    return PooledTransaction(engine_.makeTransaction(), this);
+    return PooledTransaction(engine_.makeTransaction(), this, owned_engine_);
   }
 
   void returnTransaction(TransactionPtr&& tx) {
@@ -211,6 +259,7 @@ public:
   size_t maxPooled() const noexcept { return max_pooled_; }
   uint64_t hits() const noexcept { return hits_.load(std::memory_order_relaxed); }
   uint64_t misses() const noexcept { return misses_.load(std::memory_order_relaxed); }
+  const std::shared_ptr<const Engine>& pinnedEngine() const noexcept { return owned_engine_; }
 
   void clear() {
     std::vector<TransactionPtr> to_drop;
@@ -221,6 +270,15 @@ public:
   }
 
 private:
+  static std::shared_ptr<const Engine> validateEngine(std::shared_ptr<const Engine> engine) {
+    if (!engine) {
+      throw std::invalid_argument("TransactionPool requires a non-null Engine snapshot");
+    }
+    return engine;
+  }
+
+  // Declared BEFORE engine_ and pool_ so all pooled Transactions are destroyed BEFORE owned_engine_.
+  std::shared_ptr<const Engine> owned_engine_;
   const Engine& engine_;
   size_t max_pooled_;
   mutable std::mutex mutex_;
@@ -230,20 +288,20 @@ private:
 };
 
 inline void PooledTransaction::releaseToPool() {
-  if (!tx_) {
-    return;
+  if (tx_) {
+    if (local_pool_) {
+      LocalTransactionPool* p = local_pool_;
+      local_pool_ = nullptr;
+      p->returnTransaction(std::move(tx_));
+    } else if (shared_pool_) {
+      TransactionPool* p = shared_pool_;
+      shared_pool_ = nullptr;
+      p->returnTransaction(std::move(tx_));
+    } else {
+      tx_.reset();
+    }
   }
-  if (local_pool_) {
-    LocalTransactionPool* p = local_pool_;
-    local_pool_ = nullptr;
-    p->returnTransaction(std::move(tx_));
-  } else if (shared_pool_) {
-    TransactionPool* p = shared_pool_;
-    shared_pool_ = nullptr;
-    p->returnTransaction(std::move(tx_));
-  } else {
-    tx_.reset();
-  }
+  engine_pin_.reset();
 }
 
 } // namespace Wge

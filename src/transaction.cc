@@ -77,8 +77,17 @@ inline void Transaction::flushEngineMetrics() {
 
 Transaction::~Transaction() { flushEngineMetrics(); }
 
+void Transaction::refreshPropertyStore() {
+  if (engine_.hasPropertyStore())
+    [[unlikely]] { property_store_ = engine_.propertyStoreSnapshot(); }
+  else if (property_store_)
+    [[unlikely]] { property_store_.reset(); }
+}
+
 void Transaction::reset() {
   flushEngineMetrics();
+  // Refresh the PropertyStore snapshot so pooled transactions observe Engine::updatePropertyStore().
+  refreshPropertyStore();
   // Flush evaluation budget metrics for the finished request and start a clean budget.
   evaluation_budget_.reset(engine_.evaluationBudget(), &engine_.evaluationBudgetMetrics());
   stats_.reset();
