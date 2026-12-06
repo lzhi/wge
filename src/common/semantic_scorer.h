@@ -479,7 +479,7 @@ private:
 
   // Skip whitespace and SQL inline comments /* ... */ in amortized O(1) across monotonic scans.
   static size_t skipSqlWsAndComments(std::string_view s, size_t pos, bool& saw_inline_comment,
-                                     SqlCommentCache* cache = nullptr) noexcept {
+                                     SqlCommentCache* cache) noexcept {
     const size_t start_pos = pos;
     size_t comments_skipped = 0;
     while (pos < s.size()) {
@@ -686,14 +686,15 @@ private:
     static constexpr AsciiMask2 kUnionSelectMask = makeMask("unionselect");
     if (kUnionSelectMask.subsetOf(lower_mask)) {
       SqlCommentCache cmt_cache;
+      SqlCommentCache mod_cmt_cache;
       size_t pos = 0;
       while ((pos = findWord(lower, "union", pos)) != std::string_view::npos) {
         bool inline_comment = false;
         size_t cur = skipSqlWsAndComments(lower, pos + 5, inline_comment, &cmt_cache);
         if (matchWordAt(lower, cur, "all")) {
-          cur = skipSqlWsAndComments(lower, cur + 3, inline_comment, &cmt_cache);
+          cur = skipSqlWsAndComments(lower, cur + 3, inline_comment, &mod_cmt_cache);
         } else if (matchWordAt(lower, cur, "distinct")) {
-          cur = skipSqlWsAndComments(lower, cur + 8, inline_comment, &cmt_cache);
+          cur = skipSqlWsAndComments(lower, cur + 8, inline_comment, &mod_cmt_cache);
         }
         if (matchWordAt(lower, cur, "select")) {
           pts += 55;
@@ -715,6 +716,7 @@ private:
     static constexpr AsciiMask2 kSelectFromMask = makeMask("selectfrom");
     if (kSelectFromMask.subsetOf(lower_mask)) {
       SqlCommentCache cmt_cache;
+      SqlCommentCache from_cmt_cache;
       size_t pos = 0;
       while ((pos = findWord(lower, "select", pos)) != std::string_view::npos) {
         bool inline_comment = false;
@@ -760,7 +762,8 @@ private:
             ++words;
           }
 
-          size_t after_from = skipSqlWsAndComments(lower, from_pos + 4, inline_comment);
+          size_t after_from =
+              skipSqlWsAndComments(lower, from_pos + 4, inline_comment, &from_cmt_cache);
           size_t tbl_start = after_from;
           std::string_view tbl = readSqlAtom(lower, after_from);
           bool from_prose_article =
@@ -801,15 +804,18 @@ private:
         kLikeMask.subsetOf(lower_mask) || saw_quote_breakout) {
       auto checkBoolOp = [&](std::string_view kw) {
         SqlCommentCache cmt_cache;
+        SqlCommentCache paren_cmt_cache;
+        SqlCommentCache lhs_cmt_cache;
+        SqlCommentCache cmp_cmt_cache;
         size_t pos = 0;
         while ((pos = findWord(lower, kw, pos)) != std::string_view::npos) {
           bool inline_comment = false;
           size_t cur = skipSqlWsAndComments(lower, pos + kw.size(), inline_comment, &cmt_cache);
           if (cur < n && data[cur] == '(') {
-            cur = skipSqlWsAndComments(lower, cur + 1, inline_comment);
+            cur = skipSqlWsAndComments(lower, cur + 1, inline_comment, &paren_cmt_cache);
           }
           std::string_view lhs = readSqlAtom(lower, cur);
-          cur = skipSqlWsAndComments(lower, cur, inline_comment);
+          cur = skipSqlWsAndComments(lower, cur, inline_comment, &lhs_cmt_cache);
           if (lhs.empty()) {
             pos += kw.size();
             continue;
@@ -849,7 +855,7 @@ private:
           }
 
           if (cmp != Cmp::None) {
-            cur = skipSqlWsAndComments(lower, cur, inline_comment);
+            cur = skipSqlWsAndComments(lower, cur, inline_comment, &cmp_cmt_cache);
             std::string_view rhs = readSqlAtom(lower, cur);
             if (!rhs.empty()) {
               const bool lhs_lit = isAsciiDigit(lhs[0]) || lhs[0] == '\'' || lhs[0] == '"';

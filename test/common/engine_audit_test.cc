@@ -194,6 +194,10 @@ TEST(EngineAuditTest, SemanticScorerLinearTimeAndExactParity) {
   const std::string sqli_chained = ";" + repeatPattern("/*;/* */", 16380);
   const std::string sqli_chained_unclosed_tail = ";" + repeatPattern("/*;/* */", 16384);
   const std::string sqli_or_cmt = repeatPattern("or /* ", 16380) + "=";
+  const std::string sqli_or_paren_cmt = repeatPattern("or (/* ", 16380) + "=";
+  const std::string sqli_or_lhs_cmt = repeatPattern("or 1 /* ", 16380) + "=";
+  const std::string sqli_or_cmp_cmt = repeatPattern("or 1 = /* ", 16380);
+  const std::string sqli_select_from_cmt = repeatPattern("select a from /* ", 16380);
   const std::string sqli_selects = repeatPattern("select ", 16370) + "from";
   const std::string cmd_unclosed = repeatPattern("$(", 16384);
   const std::string cmd_end_rp = cmd_unclosed.substr(0, 16382) + ")";
@@ -204,13 +208,17 @@ TEST(EngineAuditTest, SemanticScorerLinearTimeAndExactParity) {
   (void)SemanticScorer::score(sqli_chained);
   (void)SemanticScorer::score(sqli_chained_unclosed_tail);
   (void)SemanticScorer::score(sqli_or_cmt);
+  (void)SemanticScorer::score(sqli_or_paren_cmt);
+  (void)SemanticScorer::score(sqli_or_lhs_cmt);
+  (void)SemanticScorer::score(sqli_or_cmp_cmt);
+  (void)SemanticScorer::score(sqli_select_from_cmt);
   (void)SemanticScorer::score(sqli_selects);
   (void)SemanticScorer::score(cmd_unclosed);
   (void)SemanticScorer::score(cmd_end_rp);
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
 
-  // Was >140ms at -O3 on just two of these; strictly O(n) completes in a few ms even under ASan.
+  // Was >190ms at -O3 across these payloads; strictly O(n) completes in a few ms even under ASan.
   EXPECT_LT(elapsed_ms, 500);
 
   // Exact detection parity on chained comments, union/bool/stacked SQLi, and nested subshells
