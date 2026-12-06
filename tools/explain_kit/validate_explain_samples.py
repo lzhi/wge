@@ -252,6 +252,70 @@ def validate(dict_path: Path, samples_path: Path, header_path: Path | None = Non
         print(f"FAIL line {idx} ({rid}): unknown remediation hint '{h}'", file=sys.stderr)
         return 1
 
+    # Invariant 4: Optional crs_eval consistency with cross_matrix.rule & matched_rule_id
+    if "crs_eval" in rec:
+      ce = rec["crs_eval"]
+      if not isinstance(ce, dict):
+        print(f"FAIL line {idx} ({rid}): crs_eval must be a JSON object", file=sys.stderr)
+        return 1
+      mode = ce.get("mode", "")
+      if mode not in ("live_pl4", "live_pl3", "live_pl2", "live_pl1", "manual", "non_http"):
+        print(f"FAIL line {idx} ({rid}): invalid crs_eval.mode '{mode}'", file=sys.stderr)
+        return 1
+      if int(ce.get("norm_score", -1)) != int(cm.get("rule", -2)):
+        print(
+            f"FAIL line {idx} ({rid}): crs_eval.norm_score ({ce.get('norm_score')}) != cross_matrix.rule ({cm.get('rule')})",
+            file=sys.stderr,
+        )
+        return 1
+      crs_act = ce.get("crs_only_action")
+      if crs_act not in ("ALLOW", "BLOCK"):
+        print(f"FAIL line {idx} ({rid}): invalid crs_eval.crs_only_action '{crs_act}'", file=sys.stderr)
+        return 1
+      if mode.startswith("live_pl"):
+        p1, p2, p3, p4 = (
+            int(ce.get("raw_pl1", 0)),
+            int(ce.get("raw_pl2", 0)),
+            int(ce.get("raw_pl3", 0)),
+            int(ce.get("raw_pl4", 0)),
+        )
+        if not (0 <= p1 <= p2 <= p3 <= p4):
+          print(
+              f"FAIL line {idx} ({rid}): non-monotonic CRS PL scores ({p1}, {p2}, {p3}, {p4})",
+              file=sys.stderr,
+          )
+          return 1
+        active_raw = int(ce.get("active_raw", 0))
+        thresh = int(ce.get("threshold", 5))
+        exp_act = "BLOCK" if active_raw >= thresh else "ALLOW"
+        if crs_act != exp_act:
+          print(
+              f"FAIL line {idx} ({rid}): crs_only_action={crs_act} disagrees with active_raw={active_raw} vs threshold={thresh}",
+              file=sys.stderr,
+          )
+          return 1
+        mrules = ce.get("matched_rules", [])
+        if active_raw > 0:
+          if int(ce.get("matched_count", 0)) < 1 or not mrules:
+            print(
+                f"FAIL line {idx} ({rid}): active_raw={active_raw} > 0 but matched_rules is empty",
+                file=sys.stderr,
+            )
+            return 1
+          if matched_rule_id != int(mrules[0].get("id", 0)):
+            print(
+                f"FAIL line {idx} ({rid}): matched_rule_id={matched_rule_id} != top CRS matched_rules[0].id={mrules[0].get('id')}",
+                file=sys.stderr,
+            )
+            return 1
+        else:
+          if int(ce.get("matched_count", 0)) != 0 or matched_rule_id != 0:
+            print(
+                f"FAIL line {idx} ({rid}): active_raw=0 but matched_count={ce.get('matched_count')} or matched_rule_id={matched_rule_id}",
+                file=sys.stderr,
+            )
+            return 1
+
   print(f"EXPLAIN_KIT_VALIDATION_OK records={len(lines)} dict_signals={len(valid_signals)}")
   return 0
 

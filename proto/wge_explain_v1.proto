@@ -156,4 +156,30 @@ message ExplainRecord {
   SessionRiskSnapshot session_snapshot = 30;
   uint32 canonicalize_flags = 31;
   FusionTrace fusion = 32;
+  CrsEvalInfo crs_eval = 33;
 }
+
+message CrsMatchedRule {
+  uint64 id = 1;
+  uint32 pl = 2;
+  uint32 score = 3;
+  string msg_redacted = 4;
+}
+
+message CrsEvalInfo {
+  bool present = 1;
+  string mode = 2;               // "live_pl4" | "live_pl2" | "live_pl1" | "manual" | "non_http"
+  uint32 active_pl = 3;
+  uint32 raw_pl1 = 4;
+  uint32 raw_pl2 = 5;
+  uint32 raw_pl3 = 6;
+  uint32 raw_pl4 = 7;
+  uint32 active_raw_score = 8;
+  uint32 crs_threshold = 9;
+  uint32 normalized_score = 10;
+  string crs_only_action = 11;   // "ALLOW" | "BLOCK"
+  uint32 crs_eval_us = 12;
+  uint32 matched_count = 13;
+  repeated CrsMatchedRule matched_rules = 14;
+}
+

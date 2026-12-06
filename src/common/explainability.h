@@ -212,6 +212,58 @@ struct EngineCrossMatrix {
   std::string l2_threat_label;
 };
 
+struct CrsMatchedRule {
+  uint64_t id{0};
+  uint8_t pl{1};
+  uint16_t score{0};
+  std::string msg_redacted;
+};
+
+/**
+ * Optional side-by-side OWASP CRS v4.3.0 evaluation metadata when WGE runs real `Wge::Transaction`
+ * CRS rules alongside Tri-Engine (or explicit manual rule_score override).
+ */
+struct CrsEvalInfo {
+  bool present{false};
+  std::string mode;             // "live_pl4" | "live_pl2" | "live_pl1" | "manual" | "non_http"
+  uint8_t active_pl{0};         // 1..4 for live_pl*, 0 for manual / non_http
+  uint16_t raw_pl1{0};          // Cumulative CRS inbound anomaly score at PL1
+  uint16_t raw_pl2{0};          // Cumulative CRS inbound anomaly score at PL2
+  uint16_t raw_pl3{0};          // Cumulative CRS inbound anomaly score at PL3
+  uint16_t raw_pl4{0};          // Cumulative CRS inbound anomaly score at PL4
+  uint16_t active_raw_score{0}; // Raw CRS score at active_pl
+  uint16_t crs_threshold{5};    // CRS tx.inbound_anomaly_score_threshold (default 5)
+  uint8_t normalized_score{0};  // 0..100 score fed into TriEngineInput::rule_anomaly_score
+  L2Action crs_only_action{L2Action::Allow};
+  uint32_t crs_eval_us{0};
+  uint16_t matched_count{0};
+  std::vector<CrsMatchedRule> matched_rules;
+};
+
+/**
+ * Deterministic, boundary-preserving normalization from OWASP CRS raw inbound anomaly score
+ * (threshold=5: CRITICAL=5, ERROR=4, WARNING=3, NOTICE=2) to WGE's 0..100 `rule_anomaly_score`
+ * (`wge_block_threshold`=70): `raw >= crs_threshold` iff `normalized >= wge_block_threshold`.
+ */
+[[nodiscard]] constexpr uint8_t normalizeCrsAnomalyScore(int64_t raw_crs_score,
+                                                         int64_t crs_threshold = 5,
+                                                         uint8_t wge_block_threshold = 70) noexcept {
+  if (raw_crs_score <= 0) {
+    return 0;
+  }
+  const int64_t eff_thresh = std::max<int64_t>(1, crs_threshold);
+  if (raw_crs_score < eff_thresh) {
+    const int64_t scaled =
+        (raw_crs_score * static_cast<int64_t>(wge_block_threshold)) / eff_thresh;
+    return static_cast<uint8_t>(
+        std::clamp<int64_t>(scaled, 1, static_cast<int64_t>(wge_block_threshold) - 1));
+  }
+  const int64_t base = std::min<int64_t>(100, static_cast<int64_t>(wge_block_threshold) + 5);
+  const int64_t extra = (raw_crs_score - eff_thresh) * 2;
+  return static_cast<uint8_t>(
+      std::clamp<int64_t>(base + extra, static_cast<int64_t>(wge_block_threshold), 100));
+}
+
 /**
  * Complete machine-readable forensic record emitted by WGE on the cold path.
  * Contains ZERO human prose / UI templates; intended for consumption by an independent
@@ -246,6 +298,7 @@ struct ExplainRecord {
   PayloadFingerprint fingerprint{};
   SessionRiskContext session_snapshot{};
   FusionTrace fusion{};
+  CrsEvalInfo crs_eval{};
 
   std::vector<DecodeLineageStep> decode_lineage;
   std::vector<ScoreContribution> score_ledger;
@@ -1584,7 +1637,8 @@ public:
                                            std::string_view protocol = "http",
                                            uint64_t matched_rule_id = 0,
                                            uint32_t total_eval_us = 0,
-                                           const TriEngineConfig& tri_cfg = {}) {
+                                           const TriEngineConfig& tri_cfg = {},
+                                           const CrsEvalInfo* crs_eval = nullptr) {
     ExplainRecord rec;
     rec.schema_version = 1;
     rec.engine_snapshot_version = cfg.engine_snapshot_version;
@@ -2124,6 +2178,37 @@ public:
       rec.remediation_hint_codes.push_back("hint.review_multi_layer_evasion");
     }
 
+    // 8. Optional real OWASP CRS v4.3.0 evaluation metadata (with mandatory DLP redaction on rule messages)
+    if (crs_eval != nullptr && crs_eval->present) {
+      rec.crs_eval.present = true;
+      rec.crs_eval.mode = crs_eval->mode;
+      rec.crs_eval.active_pl = crs_eval->active_pl;
+      rec.crs_eval.raw_pl1 = crs_eval->raw_pl1;
+      rec.crs_eval.raw_pl2 = crs_eval->raw_pl2;
+      rec.crs_eval.raw_pl3 = crs_eval->raw_pl3;
+      rec.crs_eval.raw_pl4 = crs_eval->raw_pl4;
+      rec.crs_eval.active_raw_score = crs_eval->active_raw_score;
+      rec.crs_eval.crs_threshold = crs_eval->crs_threshold;
+      rec.crs_eval.normalized_score = crs_eval->normalized_score;
+      rec.crs_eval.crs_only_action = crs_eval->crs_only_action;
+      rec.crs_eval.crs_eval_us = crs_eval->crs_eval_us;
+      rec.crs_eval.matched_count = crs_eval->matched_count;
+      const size_t max_crs_rules = std::min<size_t>(4u, crs_eval->matched_rules.size());
+      rec.crs_eval.matched_rules.reserve(max_crs_rules);
+      for (size_t i = 0; i < max_crs_rules; ++i) {
+        const auto& src_mr = crs_eval->matched_rules[i];
+        CrsMatchedRule dst_mr;
+        dst_mr.id = src_mr.id;
+        dst_mr.pl = src_mr.pl;
+        dst_mr.score = src_mr.score;
+        dst_mr.msg_redacted = explain_detail::redactForExplain(
+            src_mr.msg_redacted, cfg.redact_sensitive_spans, 80u, rec.redacted,
+            rec.redacted_categories, nullptr,
+            std::max<size_t>(256u, src_mr.msg_redacted.size()));
+        rec.crs_eval.matched_rules.push_back(std::move(dst_mr));
+      }
+    }
+
     return rec;
   }
 };
@@ -2173,6 +2258,12 @@ public:
       upper += (r.evasion_codes.size() + r.redacted_categories.size() +
                 r.remediation_hint_codes.size()) *
                128;
+      if (r.crs_eval.present) {
+        upper += 512;
+        for (const auto& mr : r.crs_eval.matched_rules) {
+          upper += 128 + mr.msg_redacted.size() * 6;
+        }
+      }
       target_cap = std::min<size_t>(max_bytes, std::max<size_t>(upper, sizeof(stack_buf)));
       heap_buf.resize(target_cap);
       target_buf = heap_buf.data();
@@ -2487,7 +2578,63 @@ public:
         break;
       }
     }
-    w.writeLit("],\"eval_us\":");
+    w.put(']');
+
+    // Optional OWASP CRS v4.3.0 evaluation summary (rolls back cleanly under tight byte caps)
+    if (r.crs_eval.present) {
+      char* const crs_cp = w.checkpoint();
+      const size_t crs_lim = (max_bytes > kReserveAfterHints) ? (max_bytes - kReserveAfterHints) : 0;
+      w.writeLit(",\"crs_eval\":{\"mode\":");
+      w.writeJsonEscaped(r.crs_eval.mode, 32, crs_lim, false);
+      w.writeLit(",\"active_pl\":");
+      w.writeInt(r.crs_eval.active_pl);
+      w.writeLit(",\"raw_pl1\":");
+      w.writeInt(r.crs_eval.raw_pl1);
+      w.writeLit(",\"raw_pl2\":");
+      w.writeInt(r.crs_eval.raw_pl2);
+      w.writeLit(",\"raw_pl3\":");
+      w.writeInt(r.crs_eval.raw_pl3);
+      w.writeLit(",\"raw_pl4\":");
+      w.writeInt(r.crs_eval.raw_pl4);
+      w.writeLit(",\"active_raw\":");
+      w.writeInt(r.crs_eval.active_raw_score);
+      w.writeLit(",\"threshold\":");
+      w.writeInt(r.crs_eval.crs_threshold);
+      w.writeLit(",\"norm_score\":");
+      w.writeInt(r.crs_eval.normalized_score);
+      w.writeLit(",\"crs_only_action\":");
+      w.writeJsonKnownSafe(actionName(r.crs_eval.crs_only_action));
+      w.writeLit(",\"crs_eval_us\":");
+      w.writeInt(r.crs_eval.crs_eval_us);
+      w.writeLit(",\"matched_count\":");
+      w.writeInt(r.crs_eval.matched_count);
+      w.writeLit(",\"matched_rules\":[");
+      const size_t rules_lim = (crs_lim > 4) ? (crs_lim - 4) : 0;
+      for (size_t i = 0; i < r.crs_eval.matched_rules.size(); ++i) {
+        char* const rcp = w.checkpoint();
+        if (i > 0) w.put(',');
+        const auto& mr = r.crs_eval.matched_rules[i];
+        w.writeLit("{\"id\":");
+        w.writeInt(mr.id);
+        w.writeLit(",\"pl\":");
+        w.writeInt(mr.pl);
+        w.writeLit(",\"score\":");
+        w.writeInt(mr.score);
+        w.writeLit(",\"msg\":");
+        w.writeJsonEscaped(mr.msg_redacted, 96, rules_lim, false);
+        w.put('}');
+        if (w.overflowed() || w.size() + kReserveAfterHints + 4 > max_bytes) [[unlikely]] {
+          w.rollback(rcp);
+          break;
+        }
+      }
+      w.writeLit("]}");
+      if (w.overflowed() || w.size() + kReserveAfterHints > max_bytes) [[unlikely]] {
+        w.rollback(crs_cp);
+      }
+    }
+
+    w.writeLit(",\"eval_us\":");
     w.writeInt(r.total_eval_us);
     w.put('}');
 
@@ -2514,7 +2661,8 @@ public:
       IExplainSink* sink, std::string_view request_id = {}, std::string_view route_id = {},
       std::string_view field_name = {}, std::string_view protocol = "http",
       uint64_t matched_rule_id = 0, const TriEngineConfig& tri_cfg = {},
-      uint64_t now_ms = L2GrayZoneDispatcher::nowMs()) {
+      uint64_t now_ms = L2GrayZoneDispatcher::nowMs(),
+      const CrsEvalInfo* crs_eval = nullptr) {
     const bool might_emit = (sink != nullptr && explain_cfg.level != ExplainLevel::Off);
     const auto t0 = might_emit ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
@@ -2529,7 +2677,7 @@ public:
               .count());
       ExplainRecord rec =
           ExplainBuilder::build(in, verdict, explain_cfg, request_id, route_id, field_name,
-                                protocol, matched_rule_id, eval_us, tri_cfg);
+                                protocol, matched_rule_id, eval_us, tri_cfg, crs_eval);
       sink->emit(rec);
     }
     return verdict;
