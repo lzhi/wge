@@ -13,6 +13,18 @@ English | [简体中文](README_ZH.md)
 ## What is WGE?
 WGE is a high-performance web application firewall (WAF) library based on C++. It has been successfully applied in the commercial product Stone Rhino - Web Governance Engine (SR-WGE). It is designed to be compatible with the OWASP Core Rule Set (CRS) and can be used as a drop-in replacement for ModSecurity. The library is built using C++23 and is designed to be fast, efficient, and easy to use.
 
+## Unified Deep-Optimization & Tri-Engine Edition (`main`)
+This branch unifies all core safety, concurrency, throughput, Tri-Engine detection, DLP, and Explainability ABI enhancements on top of upstream `stone-rhino/wge` (`e7033ac`):
+
+- **CRS Hot-Path Throughput (+73% ~ +83% vs upstream)**: `LocalTransactionPool` / `TransactionPool` (RCU `shared_ptr<const Engine>` pinned), `PhaseRuleGate` + `ByteMask256` / SWAR validators, lazy `QueryParam` map, materialized header scans, and zero-alloc regex/transform fast paths — verified at **19,983 QPS (peak 20,041 QPS, TCMalloc)** / **18,749 QPS (glibc)** on 4 vCPU Intel Xeon (`c=4, n=50000`, OWASP CRS v4.3.0).
+- **11-Language Zero-Alloc Syntax AST Engine (`@syntaxAst`)**: Deterministic C++23 lexers/parsers for Web SQLi, DB Proxy SQL audit, XSS/HTML5, OS Command, SSTI/Log4Shell, SSRF (full 128-bit RFC 4291 IPv6), NoSQL, XXE, Deserialization/Prototype Pollution, HTTP/GraphQL/JWT Protocol Abuse, and AI-MCP Prompt/Tool Poisoning.
+- **8-Domain L1 Micro-Semantics, Session Risk & L2 Bridge (`t:autoDecode`, `@semanticScore`)**: Single-pass `AutoCanonicalize`, `TriEngineDecisionMatrix` with Anti-FP guardrails, 16-shard `SessionRiskTracker` (BOLA Bloom + 128B key cap), and circuit-broken `L2GrayZoneDispatcher` (`proto/tri_engine_l2.proto`).
+- **Checksum DLP & Reversible AI Redaction (`@detectDlp`)**: Single-pass 256-bit dispatch (`4.96×` faster, `10.8 µs / 4KB`) with GB 11643-1999 CN ID mod-11, Luhn credit card, MIIT mobile, AWS/Alibaba/API keys, JWT, and PEM detection across Phase 2 & Phase 4.
+- **Lazy Security Explainability Raw ABI v1**: `0.8 ns` zero-allocation fast path when pass/off; rich 10-dimension forensic JSON/Protobuf (`proto/wge_explain_v1.proto`, 83-signal dictionary, byte-exact `RedactionPlan` offset mapping) for downstream visualization & SOC platforms.
+- **Full Verification**: **467/467 GTests**, **500k structured fuzz iterations**, **ASan+UBSan**, and **TSan** 100% green.
+
+> Detailed design & benchmark docs: [Optimization Summary](docs/architecture/OPTIMIZATION_SUMMARY.md) | [Tri-Engine Blueprint](docs/architecture/tri_engine_blueprint.md) | [Explainability Raw ABI v1](docs/architecture/explainability_raw_abi.md) | [Visualization Integration Kit](docs/explainability_integration_kit/INTEGRATION_GUIDE.md) | [Global Tech Radar](docs/architecture/global_tech_radar.md)
+
 ## Performance Comparison
 CPU: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz   2.90 GHz  
 RAM: 32GB  

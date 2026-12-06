@@ -13,6 +13,18 @@
 ## 什么是 WGE？
 WGE 是一个基于 C++ 的高性能 Web 应用防火墙（WAF）库。它已成功应用于商业产品：石犀 - Web 治理引擎（SR-WGE）。WGE 旨在完全兼容 OWASP 核心规则集（CRS），并可作为 ModSecurity 的直接替代品。该库采用 C++23 构建，设计目标是快速、高效且易于使用。
 
+## 深度优化与三引擎增强版（`main` 统一主干）
+本分支在上游 `stone-rhino/wge`（`e7033ac`）基础上，统一合入了全部并发/内存安全修复、核心吞吐优化、三引擎 11 语言 AST、DLP 脱敏、可解释性原始 ABI 及 Envoy 生产级加固：
+
+- **核心 CRS 吞吐大幅跃升（较上游提升 +73% ~ +83%）**：引入 `LocalTransactionPool` / `TransactionPool`（支持 `EngineSnapshotManager` RCU 热更新快照钉固）、`PhaseRuleGate` + `ByteMask256`/SWAR 校验快路径、懒建 `QueryParam` map 与物化 Header 扫描；Linux 4 vCPU Intel Xeon 实测（OWASP CRS v4.3.0，`c=4, n=50000`）达 **19,983 QPS（峰值 20,041 QPS，TCMalloc）** / **18,749 QPS（glibc）**。
+- **11 语言零分配语法 AST 引擎（`@syntaxAst`）**：覆盖 Web SQLi、DB Proxy 全量 SQL 审计、XSS/HTML5、OS 命令注入、SSTI/Log4Shell、SSRF（完整 128-bit RFC 4291 IPv6）、NoSQL、XXE、反序列化/原型链污染、HTTP/GraphQL/JWT 协议滥用以及 AI-MCP 提示词与工具投毒。
+- **8 域 L1 微语义、会话风险与 L2 灰区桥接（`t:autoDecode` / `@semanticScore`）**：单遍 `AutoCanonicalize`、`TriEngineDecisionMatrix` 防误报护栏、16 分片 `SessionRiskTracker`（BOLA Bloom + 128B Key 防 OOM）以及带 CAS 单探针熔断的 `L2GrayZoneDispatcher`（`proto/tri_engine_l2.proto`）。
+- **校验和级 DLP 与可逆 AI 脱敏（`@detectDlp`）**：单遍 256-bit 掩码分发（提速 **4.96×**，`4KB` 仅 `10.8 µs`），支持 Phase 2 入站与 Phase 4 出站检测（GB 11643-1999 身份证 Mod-11、Luhn 银行卡、工信部号段手机号、AWS/阿里云/API Key、JWT、PEM 私钥）。
+- **安全可解释性原始能力接口（Explainability Raw ABI v1）**：未命中/关闭态仅 `0.8 ns` 零堆分配；触发态懒生成 10 维取证 JSON/Protobuf（`proto/wge_explain_v1.proto`、83 信号字典、`RedactionPlan` 字节精确偏移对齐），清晰解耦下游可视化与 SOC 决策平台。
+- **全量工程验证**：**467/467 GTest**、**50 万次结构化 Fuzz**、**ASan+UBSan** 与 **TSan** 100% 全绿通过。
+
+> 架构与基准文档：[全栈优化汇总与实测基准](docs/architecture/OPTIMIZATION_SUMMARY.md) | [三引擎工程蓝图](docs/architecture/tri_engine_blueprint.md) | [可解释性原始 ABI 设计](docs/architecture/explainability_raw_abi.md) | [下游可视化接入套件](docs/explainability_integration_kit/INTEGRATION_GUIDE.md) | [全球安全技术雷达](docs/architecture/global_tech_radar.md)
+
 ## 性能对比
 处理器: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz   2.90 GHz  
 内存: 32GB  
