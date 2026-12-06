@@ -469,23 +469,59 @@ private:
     return pos;
   }
 
-  // Skip whitespace and SQL inline comments /* ... */
-  static size_t skipSqlWsAndComments(std::string_view s, size_t pos, bool& saw_inline_comment) {
+  struct SqlCommentCache {
+    size_t close_search_from{0};
+    size_t close_found_pos{0};
+    bool has_close{false};
+    size_t chain_start{0};
+    size_t chain_end{0};
+  };
+
+  // Skip whitespace and SQL inline comments /* ... */ in amortized O(1) across monotonic scans.
+  static size_t skipSqlWsAndComments(std::string_view s, size_t pos, bool& saw_inline_comment,
+                                     SqlCommentCache* cache = nullptr) noexcept {
+    const size_t start_pos = pos;
+    size_t comments_skipped = 0;
     while (pos < s.size()) {
       if (isSpace(s[pos])) {
         ++pos;
         continue;
       }
       if (pos + 1 < s.size() && s[pos] == '/' && s[pos + 1] == '*') {
-        size_t end = s.find("*/", pos + 2);
+        const size_t body = pos + 2;
+        size_t end = std::string_view::npos;
+        if (cache && cache->has_close && body >= cache->close_search_from &&
+            (cache->close_found_pos == std::string_view::npos || body <= cache->close_found_pos)) {
+          end = cache->close_found_pos;
+        } else {
+          end = s.find("*/", body);
+          if (cache && comments_skipped == 0) {
+            cache->close_search_from = body;
+            cache->close_found_pos = end;
+            cache->has_close = true;
+          }
+        }
         if (end == std::string_view::npos) {
+          if (cache && comments_skipped >= 1 && s.size() > cache->chain_end) {
+            cache->chain_start = start_pos;
+            cache->chain_end = s.size();
+          }
           return s.size();
         }
         saw_inline_comment = true;
+        ++comments_skipped;
         pos = end + 2;
+        if (cache && cache->chain_end > cache->chain_start && pos >= cache->chain_start &&
+            pos < cache->chain_end) {
+          return cache->chain_end;
+        }
         continue;
       }
       break;
+    }
+    if (cache && comments_skipped >= 2 && pos > cache->chain_end) {
+      cache->chain_start = start_pos;
+      cache->chain_end = pos;
     }
     return pos;
   }
@@ -649,14 +685,15 @@ private:
     // 1b. UNION [ALL|DISTINCT] [/*...*/] SELECT
     static constexpr AsciiMask2 kUnionSelectMask = makeMask("unionselect");
     if (kUnionSelectMask.subsetOf(lower_mask)) {
+      SqlCommentCache cmt_cache;
       size_t pos = 0;
       while ((pos = findWord(lower, "union", pos)) != std::string_view::npos) {
         bool inline_comment = false;
-        size_t cur = skipSqlWsAndComments(lower, pos + 5, inline_comment);
+        size_t cur = skipSqlWsAndComments(lower, pos + 5, inline_comment, &cmt_cache);
         if (matchWordAt(lower, cur, "all")) {
-          cur = skipSqlWsAndComments(lower, cur + 3, inline_comment);
+          cur = skipSqlWsAndComments(lower, cur + 3, inline_comment, &cmt_cache);
         } else if (matchWordAt(lower, cur, "distinct")) {
-          cur = skipSqlWsAndComments(lower, cur + 8, inline_comment);
+          cur = skipSqlWsAndComments(lower, cur + 8, inline_comment, &cmt_cache);
         }
         if (matchWordAt(lower, cur, "select")) {
           pts += 55;
@@ -677,10 +714,11 @@ private:
     // 1c. Structured SELECT ... FROM ... (distinguishing real SQL from English prose)
     static constexpr AsciiMask2 kSelectFromMask = makeMask("selectfrom");
     if (kSelectFromMask.subsetOf(lower_mask)) {
+      SqlCommentCache cmt_cache;
       size_t pos = 0;
       while ((pos = findWord(lower, "select", pos)) != std::string_view::npos) {
         bool inline_comment = false;
-        size_t cur = skipSqlWsAndComments(lower, pos + 6, inline_comment);
+        size_t cur = skipSqlWsAndComments(lower, pos + 6, inline_comment, &cmt_cache);
         bool structured_projection = false;
         if (cur < n && data[cur] == '*') {
           structured_projection = true;
@@ -690,7 +728,9 @@ private:
 
         // Check up to 80 bytes ahead for FROM with SQL projection syntax (single ident, comma,
         // paren, dot, or asterisk — NOT English articles "a/an/the").
-        size_t from_pos = findWord(lower, "from", cur);
+        // Bound the search slice to cur + 85 (80 + 4 for "from" + 1 boundary byte) to stay O(1).
+        const size_t from_search_end = (n - cur > 85) ? (cur + 85) : n;
+        size_t from_pos = findWord(lower.substr(0, from_search_end), "from", cur);
         if (from_pos != std::string_view::npos && from_pos - cur <= 80) {
           std::string_view proj = lower.substr(cur, from_pos - cur);
           while (!proj.empty() && isSpace(proj.back())) {
@@ -760,10 +800,11 @@ private:
     if (lower_mask.test('=') || lower_mask.test('<') || lower_mask.test('>') ||
         kLikeMask.subsetOf(lower_mask) || saw_quote_breakout) {
       auto checkBoolOp = [&](std::string_view kw) {
+        SqlCommentCache cmt_cache;
         size_t pos = 0;
         while ((pos = findWord(lower, kw, pos)) != std::string_view::npos) {
           bool inline_comment = false;
-          size_t cur = skipSqlWsAndComments(lower, pos + kw.size(), inline_comment);
+          size_t cur = skipSqlWsAndComments(lower, pos + kw.size(), inline_comment, &cmt_cache);
           if (cur < n && data[cur] == '(') {
             cur = skipSqlWsAndComments(lower, cur + 1, inline_comment);
           }
@@ -1012,10 +1053,11 @@ private:
 
     // 1g. Stacked query: "; <DML/DDL keyword>"
     if (lower_mask.test(';')) {
+      SqlCommentCache cmt_cache;
       size_t pos = 0;
       while ((pos = lower.find(';', pos)) != std::string_view::npos) {
         bool inline_comment = false;
-        size_t cur = skipSqlWsAndComments(lower, pos + 1, inline_comment);
+        size_t cur = skipSqlWsAndComments(lower, pos + 1, inline_comment, &cmt_cache);
         if (cur < n) {
           std::string_view matched_kw;
           switch (data[cur]) {
@@ -1578,11 +1620,23 @@ private:
     }
 
     // 3b. Subshell substitution: $(cmd...) or `cmd...`
-    if (lower_mask.test('$') && lower_mask.test('(')) {
+    if (lower_mask.test('$') && lower_mask.test('(') && lower_mask.test(')')) {
       size_t pos = 0;
+      size_t cached_close = 0;
+      bool has_cached_close = false;
       while ((pos = lower.find("$(", pos)) != std::string_view::npos) {
-        size_t close = lower.find(')', pos + 2);
-        if (close != std::string_view::npos && close > pos + 2) {
+        size_t close = std::string_view::npos;
+        if (has_cached_close && (cached_close == std::string_view::npos || pos + 2 <= cached_close)) {
+          close = cached_close;
+        } else {
+          close = lower.find(')', pos + 2);
+          cached_close = close;
+          has_cached_close = true;
+        }
+        if (close == std::string_view::npos) {
+          break;
+        }
+        if (close > pos + 2) {
           size_t cur = skipSpaces(lower, pos + 2);
           size_t end_tok = cur;
           while (end_tok < close &&

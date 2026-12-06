@@ -107,6 +107,34 @@ std::string buildSecretBearingBlob(size_t target_bytes) {
   return out;
 }
 
+std::string buildRealisticBenignJsonBlob(size_t target_bytes) {
+  std::string out = "{\"events\":[";
+  out.reserve(target_bytes + 256);
+  size_t id = 100000;
+  while (out.size() < target_bytes) {
+    if (id > 100000) {
+      out.push_back(',');
+    }
+    out += "{\"trace_id\":\"550e8400-e29b-41d4-a716-44665544";
+    out += std::to_string(1000 + (id % 9000));
+    out += "\",\"ts\":\"2026-12-06T02:15:30.123Z\",\"url\":\"https://api-v2.example.com/v1/items/";
+    out += std::to_string(id++);
+    out += "?sort=asc&limit=50\",\"code\":\"A-100-200-300\","
+           "\"ua\":\"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36\"}";
+  }
+  out += "]}";
+  return out;
+}
+
+std::string buildRepeatedPattern(std::string_view pat, size_t target_bytes) {
+  std::string out;
+  out.reserve(target_bytes);
+  while (out.size() + pat.size() <= target_bytes) {
+    out.append(pat);
+  }
+  return out;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -157,6 +185,10 @@ int main(int argc, char** argv) {
   const std::string blob_4kb_benign = buildBenignJsonBlob(4096);
   const std::string blob_64kb_benign = buildBenignJsonBlob(65536);
   const std::string blob_4kb_secrets = buildSecretBearingBlob(4096);
+  const std::string blob_4kb_realistic = buildRealisticBenignJsonBlob(4096);
+  const std::string blob_64kb_realistic = buildRealisticBenignJsonBlob(65536);
+  const std::string blob_64kb_adv_jwt = buildRepeatedPattern("eyJ", 65536);
+  const std::string blob_64kb_adv_pem = buildRepeatedPattern("-----BEGIN ", 65536);
 
   // 1. AutoCanonicalize
   runBench("auto_canon_benign", scaled(200000), [&](uint64_t i) -> uint64_t {
@@ -191,7 +223,7 @@ int main(int argc, char** argv) {
     return static_cast<uint64_t>(r.max_score);
   });
 
-  // 4. DlpScanner (4KB benign, 64KB benign, 4KB secret-bearing)
+  // 4. DlpScanner (synthetic benign, realistic benign, secret-bearing, adversarial O(n) guard)
   runBench("dlp_4kb_benign", scaled(5000), [&](uint64_t) -> uint64_t {
     const auto r = DlpScanner::scan(blob_4kb_benign);
     return r.findings.size() + r.categories_mask;
@@ -202,16 +234,44 @@ int main(int argc, char** argv) {
     return r.findings.size() + r.categories_mask;
   });
 
+  runBench("dlp_4kb_realistic", scaled(2000), [&](uint64_t) -> uint64_t {
+    const auto r = DlpScanner::scan(blob_4kb_realistic);
+    return r.findings.size() + r.categories_mask;
+  });
+
+  runBench("dlp_64kb_realistic", scaled(200), [&](uint64_t) -> uint64_t {
+    const auto r = DlpScanner::scan(blob_64kb_realistic);
+    return r.findings.size() + r.categories_mask;
+  });
+
   runBench("dlp_4kb_secrets", scaled(5000), [&](uint64_t) -> uint64_t {
     const auto r = DlpScanner::scan(blob_4kb_secrets);
     return r.findings.size() + r.categories_mask;
   });
 
-  // 5. TriEngineDecisionMatrix full path
+  runBench("dlp_64kb_adv_jwt", scaled(200), [&](uint64_t) -> uint64_t {
+    const auto r = DlpScanner::scan(blob_64kb_adv_jwt);
+    return r.findings.size() + r.categories_mask;
+  });
+
+  runBench("dlp_64kb_adv_pem", scaled(200), [&](uint64_t) -> uint64_t {
+    const auto r = DlpScanner::scan(blob_64kb_adv_pem);
+    return r.findings.size() + r.categories_mask;
+  });
+
+  // 5. TriEngineDecisionMatrix full path (FreeText subset vs Any full 11-lang)
   runBench("tri_engine_benign", scaled(20000), [&](uint64_t i) -> uint64_t {
     TriEngineInput in;
     in.payload = kBenignCorpus[i & 7u];
     in.field_type = FieldType::FreeText;
+    const auto d = TriEngineDecisionMatrix::evaluate(in);
+    return static_cast<uint64_t>(d.fused_score) + static_cast<uint64_t>(d.route);
+  });
+
+  runBench("tri_engine_benign_any", scaled(20000), [&](uint64_t i) -> uint64_t {
+    TriEngineInput in;
+    in.payload = kBenignCorpus[i & 7u];
+    in.field_type = FieldType::Any;
     const auto d = TriEngineDecisionMatrix::evaluate(in);
     return static_cast<uint64_t>(d.fused_score) + static_cast<uint64_t>(d.route);
   });

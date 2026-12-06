@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -58,6 +59,10 @@ struct CanonicalizeConfig {
   bool decode_html_entities{true};
   bool decode_backslash_escapes{true};
   bool decode_overlong_utf8{true};
+  // Maximum input bytes scanned in pass 0 (0 = automatic bound derived from max_output_bytes:
+  // max(cap * 4, min(cap * 8, 65536)) so shrinking transforms like NUL-stripping or leading-zero
+  // HTML entities cannot force O(input_size) work on multi-MB bodies).
+  size_t max_input_bytes{0};
 };
 
 struct CanonicalizeResult {
@@ -106,16 +111,28 @@ public:
       return res;
     }
 
+    const size_t default_input_cap =
+        (cap > std::numeric_limits<size_t>::max() / 8)
+            ? std::numeric_limits<size_t>::max()
+            : std::max<size_t>(cap * 4, std::min<size_t>(cap * 8, 65536));
+    const size_t input_cap =
+        config.max_input_bytes == 0 ? default_input_cap : std::max<size_t>(config.max_input_bytes, cap);
+    const bool input_capped = input.size() > input_cap;
+    const std::string_view bounded_input = input_capped ? input.substr(0, input_cap) : input;
+
     // Pass 0 decodes directly into res.owned_ with lazy allocation:
     // benign inputs (including query strings with literal '&' or '%') incur ZERO heap allocations.
     uint32_t flags = kCanonicalizeFlagNone;
-    bool truncated = false;
+    bool truncated = input_capped;
+    if (input_capped) {
+      flags |= kCanonicalizeFlagTruncated;
+    }
     {
       uint32_t pass_flags = kCanonicalizeFlagNone;
       bool pass_truncated = false;
       const bool changed =
-          decodePass</*ProbeOnly=*/false>(input, res.owned_, config, trig_mask, cap, pass_flags,
-                                          pass_truncated);
+          decodePass</*ProbeOnly=*/false>(bounded_input, res.owned_, config, trig_mask, cap,
+                                          pass_flags, pass_truncated);
       if (!changed) {
         if (input.size() > cap) {
           res.original_view_ = input.substr(0, cap);
@@ -534,16 +551,22 @@ private:
         }
         i = next_trig;
       } else {
-        const size_t next_trig = findNextTrigger(data, i, n, trig_mask);
+        if (out.size() >= cap) {
+          truncated = true;
+          break;
+        }
+        const size_t avail = cap - out.size();
+        // Bound literal trigger scanning to at most `avail` bytes from chunk_start: if no trigger
+        // appears before max_copy_end, copying [chunk_start, max_copy_end) already fills `out`.
+        const size_t max_copy_end = (avail <= n - chunk_start) ? (chunk_start + avail) : n;
+        if (i >= max_copy_end) {
+          out.append(data + chunk_start, avail);
+          truncated = (max_copy_end < n);
+          return true;
+        }
+        const size_t next_trig = findNextTrigger(data, i, max_copy_end, trig_mask);
         if (next_trig > chunk_start) {
-          const size_t avail = cap - out.size();
-          const size_t copy_len = next_trig - chunk_start;
-          if (copy_len > avail) {
-            out.append(data + chunk_start, avail);
-            truncated = true;
-            return true;
-          }
-          out.append(data + chunk_start, copy_len);
+          out.append(data + chunk_start, next_trig - chunk_start);
         }
         i = next_trig;
         chunk_start = i;
@@ -559,12 +582,14 @@ private:
       const char c = data[i];
       const uint8_t u = static_cast<uint8_t>(c);
 
-      // 1. Raw NUL byte stripping.
+      // 1. Raw NUL byte stripping (skip contiguous NUL runs in one tight loop).
       if (c == '\0' && config.strip_null_bytes) {
         if constexpr (ProbeOnly) return true;
         ensureStarted();
         flags |= kCanonicalizeFlagNullStripped;
-        ++i;
+        do {
+          ++i;
+        } while (i < n && data[i] == '\0');
         chunk_start = i;
         continue;
       }

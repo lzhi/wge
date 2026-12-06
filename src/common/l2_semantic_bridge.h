@@ -256,7 +256,7 @@ public:
     }
 
     if (client_ == nullptr) {
-      return applyFallback(final_verdict, L2CallStatus::Unavailable);
+      return applyFallback(final_verdict, L2CallStatus::Unavailable, in.shadow_mode);
     }
 
     // Lock-free epoch-tagged gate:
@@ -273,7 +273,7 @@ public:
         break;
       }
       if (st == InternalState::Opening || st == InternalState::HalfOpen) {
-        return applyFallback(final_verdict, L2CallStatus::CircuitOpen);
+        return applyFallback(final_verdict, L2CallStatus::CircuitOpen, in.shadow_mode);
       }
       // InternalState::Open
       const uint64_t opened_at = opened_at_ms_.load(std::memory_order_acquire);
@@ -282,7 +282,7 @@ public:
         continue;
       }
       if (!cooldownElapsed(opened_at, now_ms)) {
-        return applyFallback(final_verdict, L2CallStatus::CircuitOpen);
+        return applyFallback(final_verdict, L2CallStatus::CircuitOpen, in.shadow_mode);
       }
       const uint64_t next_half_open = makeState(epochOf(raw) + 1, InternalState::HalfOpen);
       if (cb_state_.compare_exchange_strong(raw, next_half_open, std::memory_order_acq_rel,
@@ -296,7 +296,7 @@ public:
       if (stateOf(raw) == InternalState::Closed) {
         break;
       }
-      return applyFallback(final_verdict, L2CallStatus::CircuitOpen);
+      return applyFallback(final_verdict, L2CallStatus::CircuitOpen, in.shadow_mode);
     }
 
     // Exception-safe completion guard: if client_->inspect() (or canonicalization) throws, record a
@@ -318,7 +318,16 @@ public:
     // on a UTF-8 codepoint boundary so proto3 `string` serialization never fails.
     CanonicalizeConfig canon_cfg;
     canon_cfg.max_output_bytes = std::max<size_t>(cfg_.max_candidate_bytes, 64);
-    const CanonicalizeResult canon = AutoCanonicalize::canonicalize(in.payload, canon_cfg);
+    const size_t max_raw_for_l2 =
+        (canon_cfg.max_output_bytes > std::numeric_limits<size_t>::max() / 8)
+            ? std::numeric_limits<size_t>::max()
+            : std::max<size_t>(canon_cfg.max_output_bytes * 8,
+                               tri_cfg.syntax_cfg.max_input_bytes > 0
+                                   ? tri_cfg.syntax_cfg.max_input_bytes
+                                   : size_t{8192});
+    const std::string_view l2_raw =
+        in.payload.size() > max_raw_for_l2 ? in.payload.substr(0, max_raw_for_l2) : in.payload;
+    const CanonicalizeResult canon = AutoCanonicalize::canonicalize(l2_raw, canon_cfg);
     const std::string_view bounded_canonical =
         l2_detail::truncateUtf8Safe(canon.view(), cfg_.max_candidate_bytes);
 
@@ -353,7 +362,7 @@ public:
     if (resp.status != L2CallStatus::Ok) {
       onFailure(now_ms, is_half_open_probe, probe_token);
       call_guard.completed = true;
-      return applyFallback(final_verdict, resp.status);
+      return applyFallback(final_verdict, resp.status, in.shadow_mode);
     }
 
     // Healthy L2 response -> reset circuit breaker cleanly
@@ -419,17 +428,18 @@ private:
     return delta >= cfg_.cooldown_ms;
   }
 
-  FinalInlineVerdict applyFallback(FinalInlineVerdict& v, L2CallStatus reason) noexcept {
+  FinalInlineVerdict applyFallback(FinalInlineVerdict& v, L2CallStatus reason,
+                                   bool shadow_mode) noexcept {
     v.l2_fallback_used = true;
     v.async_mirror_audit = true;
     v.l2_response.status = reason;
     if (metrics_ != nullptr) {
       metrics_->recordL2TimeoutFallback();
     }
-    if (cfg_.failure_policy == L2FailurePolicy::FailClosed) {
+    if (cfg_.failure_policy == L2FailurePolicy::FailClosed && !shadow_mode) {
       v.action = L2Action::Block;
     } else {
-      // FailOpenToL1: gray-zone (<70) allows inline and logs to mirror control plane
+      // FailOpenToL1 or shadow_mode canary: allow inline and log to mirror control plane
       v.action = L2Action::Allow;
     }
     return v;

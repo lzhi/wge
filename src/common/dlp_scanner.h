@@ -864,7 +864,14 @@ private:
       // 1. PEM Private Keys (`-----BEGIN ... PRIVATE KEY-----`)
       if ((en & kDlpPrivateKeyPem) != 0 && pos >= st.pem_skip && pos + 11 <= n &&
           p[pos + 1] == '-' && std::memcmp(p + pos, "-----BEGIN ", 11) == 0) {
-        const size_t hdr_end = input.find("PRIVATE KEY-----", pos);
+        // The header marker must start within 48 bytes of "-----BEGIN ", so only search that
+        // window (48 + 16 bytes). An unbounded find() here made every "-----BEGIN " anchor rescan
+        // to the end of the input: O(n^2) on adversarial bodies.
+        constexpr size_t kPemHdrWindow = 48 + 16;
+        size_t hdr_end = input.substr(pos, kPemHdrWindow).find("PRIVATE KEY-----");
+        if (hdr_end != std::string_view::npos) {
+          hdr_end += pos;
+        }
         if (hdr_end != std::string_view::npos && (hdr_end - pos) <= 48) {
           size_t block_end = input.find("PRIVATE KEY-----", hdr_end + 16);
           if (block_end != std::string_view::npos) {
@@ -968,12 +975,22 @@ private:
       if (start < st.jwt_skip) return true;
       size_t end = start;
       int dots = 0;
+      size_t first_dot = std::string_view::npos;
       while (end < n) {
         const char bc = p[end];
         if ((kCharClass[static_cast<uint8_t>(bc)] & kCcKeyTail) != 0) {
           ++end;
         } else if (bc == '.') {
           ++dots;
+          if (dots == 1) {
+            first_dot = end;
+          } else if (dots == 3) {
+            // Every `eyJ` before first_dot belongs to the same contiguous run and also sees >= 3
+            // dots; breaking here and advancing jwt_skip to first_dot + 1 visits each segment at
+            // most 3 times across the entire input (strictly O(n)) while preserving valid 2-dot
+            // JWTs starting in later segments (e.g. "eyJjunk.eyJhdr.eyJpay.sig").
+            break;
+          }
           ++end;
         } else {
           break;
@@ -983,7 +1000,13 @@ private:
         st.jwt_skip = end;
         return emit(kDlpJwtToken, start, end, 98, false);
       }
-      st.jwt_skip = start + 3;
+      if (dots >= 3 && first_dot != std::string_view::npos) {
+        st.jwt_skip = first_dot + 1;
+      } else {
+        // dots < 2 (no later start in [start, end) can have 2 dots), or dots == 2 with
+        // (end - start) < 24 (any later start in [start, end) is strictly shorter with <= 2 dots).
+        st.jwt_skip = end;
+      }
       return true;
     }
 
