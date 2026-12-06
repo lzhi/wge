@@ -506,7 +506,6 @@ void Transaction::removeVariable(const std::string& ns, const std::string& name)
     removeVariable(ns, index.value());
   } else {
     auto local_index = getLocalVariableIndex(ns, name);
-    assert(local_index.has_value());
     if (local_index.has_value())
       [[likely]] { removeVariable(ns, local_index.value()); }
   }
@@ -545,7 +544,6 @@ const Common::Variant& Transaction::getVariable(const std::string& ns,
     return getVariable(ns, index.value());
   } else {
     auto local_index = getLocalVariableIndex(ns, name);
-    assert(local_index.has_value());
     if (local_index.has_value())
       [[likely]] { return getVariable(ns, local_index.value()); }
   }
@@ -648,7 +646,6 @@ bool Transaction::hasVariable(const std::string& ns, const std::string& name) co
     [[likely]] { return index.has_value() && hasVariable(ns, index.value()); }
   else {
     auto local_index = getLocalVariableIndex(ns, name);
-    assert(local_index.has_value());
     return local_index.has_value() && hasVariable(ns, local_index.value());
   }
 }

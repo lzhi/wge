@@ -177,21 +177,32 @@ public:
       : client_(client), metrics_(metrics), cfg_(cfg) {}
 
   [[nodiscard]] static uint64_t nowMs() noexcept {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     std::chrono::steady_clock::now().time_since_epoch())
-                                     .count());
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    return ms > 0 ? static_cast<uint64_t>(ms) : 0ULL;
   }
 
   [[nodiscard]] CircuitState circuitState(uint64_t now_ms = nowMs()) const noexcept {
-    const uint8_t s = circuit_state_.load(std::memory_order_acquire);
-    if (s == static_cast<uint8_t>(CircuitState::Open)) {
-      const uint64_t opened_at = opened_at_ms_.load(std::memory_order_acquire);
-      if (now_ms >= opened_at && (now_ms - opened_at) >= cfg_.cooldown_ms) {
+    for (;;) {
+      const uint64_t raw = cb_state_.load(std::memory_order_acquire);
+      const InternalState st = stateOf(raw);
+      if (st == InternalState::Closed) {
+        return CircuitState::Closed;
+      }
+      if (st == InternalState::Opening) {
+        return CircuitState::Open;
+      }
+      if (st == InternalState::HalfOpen) {
         return CircuitState::HalfOpen;
       }
-      return CircuitState::Open;
+      // InternalState::Open: verify opened_at_ms_ belongs to this exact epoch.
+      const uint64_t opened_at = opened_at_ms_.load(std::memory_order_acquire);
+      if (cb_state_.load(std::memory_order_acquire) != raw) {
+        continue;
+      }
+      return cooldownElapsed(opened_at, now_ms) ? CircuitState::HalfOpen : CircuitState::Open;
     }
-    return static_cast<CircuitState>(s);
   }
 
   /**
@@ -245,68 +256,78 @@ public:
     }
 
     if (client_ == nullptr) {
-      return applyFallback(final_verdict, L2CallStatus::Unavailable);
+      return applyFallback(final_verdict, L2CallStatus::Unavailable, in.shadow_mode);
     }
 
+    // Lock-free epoch-tagged gate:
+    // - Closed: pass through with zero CAS contention.
+    // - Opening / HalfOpen: reject immediately (single-probe invariant).
+    // - Open: verify cooldown against the matching epoch's opened_at_ms_, then allow exactly ONE
+    //   worker to claim (epoch + 1, HalfOpen) via CAS (ABA-immune across rapid Open->HalfOpen->Open).
     bool is_half_open_probe = false;
-    const uint8_t raw_state = circuit_state_.load(std::memory_order_acquire);
-    if (raw_state == static_cast<uint8_t>(CircuitState::Open)) {
+    uint64_t probe_token = 0;
+    for (;;) {
+      uint64_t raw = cb_state_.load(std::memory_order_acquire);
+      const InternalState st = stateOf(raw);
+      if (st == InternalState::Closed) {
+        break;
+      }
+      if (st == InternalState::Opening || st == InternalState::HalfOpen) {
+        return applyFallback(final_verdict, L2CallStatus::CircuitOpen, in.shadow_mode);
+      }
+      // InternalState::Open
       const uint64_t opened_at = opened_at_ms_.load(std::memory_order_acquire);
-      if (!(now_ms >= opened_at && (now_ms - opened_at) >= cfg_.cooldown_ms)) {
-        return applyFallback(final_verdict, L2CallStatus::CircuitOpen);
+      if (cb_state_.load(std::memory_order_acquire) != raw) {
+        // Epoch changed concurrently while reading opened_at_ms_; re-read fresh state.
+        continue;
       }
-      // Cooldown elapsed: allow exactly ONE worker to probe L2 via atomic CAS.
-      bool expected = false;
-      if (!half_open_probe_in_flight_.compare_exchange_strong(expected, true,
-                                                              std::memory_order_acq_rel,
-                                                              std::memory_order_acquire)) {
-        return applyFallback(final_verdict, L2CallStatus::CircuitOpen);
+      if (!cooldownElapsed(opened_at, now_ms)) {
+        return applyFallback(final_verdict, L2CallStatus::CircuitOpen, in.shadow_mode);
       }
-      uint8_t expected_state = static_cast<uint8_t>(CircuitState::Open);
-      if (circuit_state_.compare_exchange_strong(
-              expected_state, static_cast<uint8_t>(CircuitState::HalfOpen),
-              std::memory_order_acq_rel, std::memory_order_acquire)) {
+      const uint64_t next_half_open = makeState(epochOf(raw) + 1, InternalState::HalfOpen);
+      if (cb_state_.compare_exchange_strong(raw, next_half_open, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
         is_half_open_probe = true;
-      } else if (expected_state == static_cast<uint8_t>(CircuitState::HalfOpen)) {
-        is_half_open_probe = true;
-      } else {
-        // Circuit concurrently reset/closed; release probe token and run normally.
-        half_open_probe_in_flight_.store(false, std::memory_order_release);
+        probe_token = next_half_open;
+        break;
       }
-    } else if (raw_state == static_cast<uint8_t>(CircuitState::HalfOpen)) {
-      // Another worker is already probing; reject concurrent callers until probe resolves.
-      bool expected = false;
-      if (!half_open_probe_in_flight_.compare_exchange_strong(expected, true,
-                                                              std::memory_order_acq_rel,
-                                                              std::memory_order_acquire)) {
-        return applyFallback(final_verdict, L2CallStatus::CircuitOpen);
+      // CAS lost: if circuit concurrently transitioned to Closed (e.g. resetCircuit), run normally;
+      // otherwise another worker claimed the probe or opened a newer epoch -> reject cleanly.
+      if (stateOf(raw) == InternalState::Closed) {
+        break;
       }
-      const uint8_t cur_state = circuit_state_.load(std::memory_order_acquire);
-      if (cur_state == static_cast<uint8_t>(CircuitState::HalfOpen)) {
-        is_half_open_probe = true;
-      } else if (cur_state == static_cast<uint8_t>(CircuitState::Open)) {
-        half_open_probe_in_flight_.store(false, std::memory_order_release);
-        return applyFallback(final_verdict, L2CallStatus::CircuitOpen);
-      } else {
-        half_open_probe_in_flight_.store(false, std::memory_order_release);
-      }
+      return applyFallback(final_verdict, L2CallStatus::CircuitOpen, in.shadow_mode);
     }
 
-    struct ProbeReleaseGuard {
-      std::atomic<bool>& flag;
-      bool active;
-      ~ProbeReleaseGuard() {
-        if (active) {
-          flag.store(false, std::memory_order_release);
+    // Exception-safe completion guard: if client_->inspect() (or canonicalization) throws, record a
+    // failure and release any HalfOpen probe token back to Open so the circuit never jams.
+    struct CallCompletionGuard {
+      L2GrayZoneDispatcher* self;
+      uint64_t ts_ms;
+      bool half_open;
+      uint64_t token;
+      bool completed{false};
+      ~CallCompletionGuard() {
+        if (!completed) {
+          self->onFailure(ts_ms, half_open, token);
         }
       }
-    } probe_guard{half_open_probe_in_flight_, is_half_open_probe};
+    } call_guard{this, now_ms, is_half_open_probe, probe_token, false};
 
     // Canonicalize gray-zone candidate (zero-alloc fast path when unchanged) and truncate safely
     // on a UTF-8 codepoint boundary so proto3 `string` serialization never fails.
     CanonicalizeConfig canon_cfg;
     canon_cfg.max_output_bytes = std::max<size_t>(cfg_.max_candidate_bytes, 64);
-    const CanonicalizeResult canon = AutoCanonicalize::canonicalize(in.payload, canon_cfg);
+    const size_t max_raw_for_l2 =
+        (canon_cfg.max_output_bytes > std::numeric_limits<size_t>::max() / 8)
+            ? std::numeric_limits<size_t>::max()
+            : std::max<size_t>(canon_cfg.max_output_bytes * 8,
+                               tri_cfg.syntax_cfg.max_input_bytes > 0
+                                   ? tri_cfg.syntax_cfg.max_input_bytes
+                                   : size_t{8192});
+    const std::string_view l2_raw =
+        in.payload.size() > max_raw_for_l2 ? in.payload.substr(0, max_raw_for_l2) : in.payload;
+    const CanonicalizeResult canon = AutoCanonicalize::canonicalize(l2_raw, canon_cfg);
     const std::string_view bounded_canonical =
         l2_detail::truncateUtf8Safe(canon.view(), cfg_.max_candidate_bytes);
 
@@ -339,14 +360,14 @@ public:
     }
 
     if (resp.status != L2CallStatus::Ok) {
-      onFailure(now_ms, is_half_open_probe);
-      probe_guard.active = false;
-      return applyFallback(final_verdict, resp.status);
+      onFailure(now_ms, is_half_open_probe, probe_token);
+      call_guard.completed = true;
+      return applyFallback(final_verdict, resp.status, in.shadow_mode);
     }
 
     // Healthy L2 response -> reset circuit breaker cleanly
-    onSuccess(is_half_open_probe);
-    probe_guard.active = false;
+    onSuccess(is_half_open_probe, probe_token);
+    call_guard.completed = true;
 
     if (resp.action == L2Action::Block && resp.malicious_prob >= cfg_.block_prob_threshold) {
       final_verdict.action = in.shadow_mode ? L2Action::Allow : L2Action::Block;
@@ -365,33 +386,79 @@ public:
 
   void resetCircuit() noexcept {
     consecutive_failures_.store(0, std::memory_order_relaxed);
-    opened_at_ms_.store(0, std::memory_order_release);
-    circuit_state_.store(static_cast<uint8_t>(CircuitState::Closed), std::memory_order_release);
-    half_open_probe_in_flight_.store(false, std::memory_order_release);
+    uint64_t raw = cb_state_.load(std::memory_order_acquire);
+    for (;;) {
+      const uint64_t next_closed = makeState(epochOf(raw) + 1, InternalState::Closed);
+      if (cb_state_.compare_exchange_weak(raw, next_closed, std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+        break;
+      }
+    }
   }
 
 private:
-  FinalInlineVerdict applyFallback(FinalInlineVerdict& v, L2CallStatus reason) noexcept {
+  enum class InternalState : uint64_t {
+    Closed = 0,
+    Opening = 1, // Transient single-writer state while publishing opened_at_ms_
+    Open = 2,
+    HalfOpen = 3,
+  };
+
+  static constexpr uint64_t kStateMask = 0x3ULL;
+
+  [[nodiscard]] static constexpr InternalState stateOf(uint64_t raw) noexcept {
+    return static_cast<InternalState>(raw & kStateMask);
+  }
+
+  [[nodiscard]] static constexpr uint64_t epochOf(uint64_t raw) noexcept { return raw >> 2; }
+
+  [[nodiscard]] static constexpr uint64_t makeState(uint64_t epoch, InternalState st) noexcept {
+    return (epoch << 2) | static_cast<uint64_t>(st);
+  }
+
+  /**
+   * Clock-regression-safe cooldown check:
+   * - Normal forward time: elapsed = now_ms - opened_at >= cooldown_ms.
+   * - Minor cross-thread jitter (now_ms slightly < opened_at): delta < cooldown_ms -> stays Open.
+   * - Major backward clock regression (opened_at - now_ms >= cooldown_ms): allows recovery probe
+   *   instead of permanently locking the circuit Open.
+   */
+  [[nodiscard]] bool cooldownElapsed(uint64_t opened_at, uint64_t now_ms) const noexcept {
+    const uint64_t delta = (now_ms >= opened_at) ? (now_ms - opened_at) : (opened_at - now_ms);
+    return delta >= cfg_.cooldown_ms;
+  }
+
+  FinalInlineVerdict applyFallback(FinalInlineVerdict& v, L2CallStatus reason,
+                                   bool shadow_mode) noexcept {
     v.l2_fallback_used = true;
     v.async_mirror_audit = true;
     v.l2_response.status = reason;
     if (metrics_ != nullptr) {
       metrics_->recordL2TimeoutFallback();
     }
-    if (cfg_.failure_policy == L2FailurePolicy::FailClosed) {
+    if (cfg_.failure_policy == L2FailurePolicy::FailClosed && !shadow_mode) {
       v.action = L2Action::Block;
     } else {
-      // FailOpenToL1: gray-zone (<70) allows inline and logs to mirror control plane
+      // FailOpenToL1 or shadow_mode canary: allow inline and log to mirror control plane
       v.action = L2Action::Allow;
     }
     return v;
   }
 
-  void onSuccess(bool from_half_open) noexcept {
-    consecutive_failures_.store(0, std::memory_order_relaxed);
-    circuit_state_.store(static_cast<uint8_t>(CircuitState::Closed), std::memory_order_release);
+  void onSuccess(bool from_half_open, uint64_t probe_token) noexcept {
     if (from_half_open) {
-      half_open_probe_in_flight_.store(false, std::memory_order_release);
+      uint64_t expected = probe_token;
+      const uint64_t next_closed = makeState(epochOf(probe_token) + 1, InternalState::Closed);
+      if (cb_state_.compare_exchange_strong(expected, next_closed, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        consecutive_failures_.store(0, std::memory_order_relaxed);
+      }
+      return;
+    }
+    // Normal Closed-state success: only reset failure streak while still Closed (never override a
+    // concurrently opened circuit from a slow earlier in-flight call).
+    if (stateOf(cb_state_.load(std::memory_order_acquire)) == InternalState::Closed) {
+      consecutive_failures_.store(0, std::memory_order_relaxed);
     }
   }
 
@@ -406,15 +473,42 @@ private:
     return cur;
   }
 
-  void onFailure(uint64_t now_ms, bool from_half_open) noexcept {
+  void onFailure(uint64_t now_ms, bool from_half_open, uint64_t probe_token) noexcept {
     const uint32_t fails = saturatingIncrementFailures();
-    const uint32_t threshold = std::max<uint32_t>(1u, cfg_.failure_threshold);
-    if (from_half_open || fails >= threshold) {
-      opened_at_ms_.store(now_ms, std::memory_order_release);
-      circuit_state_.store(static_cast<uint8_t>(CircuitState::Open), std::memory_order_release);
-    }
     if (from_half_open) {
-      half_open_probe_in_flight_.store(false, std::memory_order_release);
+      uint64_t expected = probe_token;
+      const uint64_t opening = makeState(epochOf(probe_token), InternalState::Opening);
+      if (cb_state_.compare_exchange_strong(expected, opening, std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+        opened_at_ms_.store(now_ms, std::memory_order_release);
+        uint64_t opening_expected = opening;
+        const uint64_t next_open = makeState(epochOf(probe_token) + 1, InternalState::Open);
+        // Fails harmlessly if resetCircuit() concurrently advanced the epoch.
+        (void)cb_state_.compare_exchange_strong(opening_expected, next_open,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire);
+      }
+      return;
+    }
+
+    const uint32_t threshold = std::max<uint32_t>(1u, cfg_.failure_threshold);
+    if (fails < threshold) {
+      return;
+    }
+
+    uint64_t raw = cb_state_.load(std::memory_order_acquire);
+    while (stateOf(raw) == InternalState::Closed) {
+      const uint64_t opening = makeState(epochOf(raw), InternalState::Opening);
+      if (cb_state_.compare_exchange_weak(raw, opening, std::memory_order_acq_rel,
+                                          std::memory_order_acquire)) {
+        opened_at_ms_.store(now_ms, std::memory_order_release);
+        uint64_t opening_expected = opening;
+        const uint64_t next_open = makeState(epochOf(raw) + 1, InternalState::Open);
+        (void)cb_state_.compare_exchange_strong(opening_expected, next_open,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_acquire);
+        return;
+      }
     }
   }
 
@@ -422,9 +516,8 @@ private:
   EngineMetrics* metrics_{nullptr};
   L2DispatcherConfig cfg_{};
   std::atomic<uint32_t> consecutive_failures_{0};
-  std::atomic<uint8_t> circuit_state_{static_cast<uint8_t>(CircuitState::Closed)};
+  std::atomic<uint64_t> cb_state_{makeState(0, InternalState::Closed)};
   std::atomic<uint64_t> opened_at_ms_{0};
-  std::atomic<bool> half_open_probe_in_flight_{false};
 };
 
 } // namespace Common

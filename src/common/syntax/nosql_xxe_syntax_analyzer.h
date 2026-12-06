@@ -55,11 +55,14 @@ public:
     const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
     const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
-    // Fast-path pre-gate: NoSQL operator injection requires `$` or `"script"` (ES painless)
+    // Fast-path pre-gate: NoSQL operator injection requires `$`, `"script"` (ES painless),
+    // or MongoDB JS call (`db.<col>.<op>(` / `this.<prop>.match(`).
     const bool has_dollar = (input.find('$') != std::string_view::npos);
     const bool has_quote = (input.find('"') != std::string_view::npos);
     const bool has_script_key = has_quote && detail::icontains(input, "\"script\"");
-    if (!has_dollar && !has_script_key) {
+    const bool has_dot_paren =
+        (input.find('.') != std::string_view::npos && input.find('(') != std::string_view::npos);
+    if (!has_dollar && !has_script_key && !has_dot_paren) {
       return verdict;
     }
 
@@ -68,38 +71,39 @@ public:
     uint8_t score = 0;
     bool confirmed = false;
 
-    // 1. High-risk MongoDB server-side JS execution operators ($where, $function, $accumulator)
+    // 1 & 2. Single-pass case-insensitive MongoDB operator scan strictly in JSON key `"$op":`,
+    //        bracket query `[$op]`, unquoted JS object `{ $op: ... }`, or brace-less `$where:`
+    //        JS execution operator injection (`true, $where: '1 == 1'`).
     if (has_dollar) {
-      static constexpr std::array<std::string_view, 3> kExecOps = {"$where", "$function",
-                                                                    "$accumulator"};
-      for (std::string_view op : kExecOps) {
-        if (const size_t pos = findNoSqlOperatorKey(input, op, has_braces);
-            pos != std::string_view::npos) {
-          verdict.dialect_mask |= kDialectMongoNoSql;
-          verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(pos),
-                          static_cast<uint32_t>(op.size()));
-          score = std::max<uint8_t>(score, 95);
-          confirmed = true;
-        }
-      }
-
-      // 2. MongoDB comparison/logical/evaluation/pipeline/mutation operators strictly in JSON key
-      //    `"$op":`, bracket query syntax `[$op]`, or unquoted JS object `{ $op: ... }`
-      static constexpr std::array<std::string_view, 21> kQueryOps = {
-          "$ne",       "$gt",     "$gte",    "$lt",     "$lte",   "$in",     "$nin",
-          "$regex",    "$exists", "$expr",   "$or",     "$and",   "$nor",    "$not",
-          "$lookup",   "$merge",  "$out",    "$set",    "$unset", "$elemMatch", "$type",
-      };
       uint8_t op_hits = 0;
-      for (std::string_view op : kQueryOps) {
-        if (const size_t pos = findNoSqlOperatorKey(input, op, has_braces);
-            pos != std::string_view::npos) {
-          ++op_hits;
-          verdict.dialect_mask |= kDialectMongoNoSql;
-          const bool is_bracket = (pos > 0 && input[pos - 1] == '[');
-          verdict.addFlag(is_bracket ? kNoSqlAstBracketOperator : kNoSqlAstJsonOperator,
-                          static_cast<uint32_t>(pos), static_cast<uint32_t>(op.size()));
+      size_t pos = 0;
+      while ((pos = input.find('$', pos)) != std::string_view::npos) {
+        size_t end = pos + 1;
+        while (end < input.size() && detail::isAsciiAlpha(input[end]) && (end - pos) <= 16) {
+          ++end;
         }
+        const size_t tok_len = end - pos;
+        if (tok_len >= 3 && tok_len <= 12) {
+          const std::string_view op = input.substr(pos, tok_len);
+          const OpClass cls = classifyNoSqlOp(op);
+          bool is_bracket = false;
+          if (cls != OpClass::None &&
+              isNoSqlKeyContext(input, pos, end, has_braces, cls == OpClass::Exec, is_bracket)) {
+            if (cls == OpClass::Exec) {
+              verdict.dialect_mask |= kDialectMongoNoSql;
+              verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(pos),
+                              static_cast<uint32_t>(tok_len));
+              score = std::max<uint8_t>(score, 95);
+              confirmed = true;
+            } else {
+              ++op_hits;
+              verdict.dialect_mask |= kDialectMongoNoSql;
+              verdict.addFlag(is_bracket ? kNoSqlAstBracketOperator : kNoSqlAstJsonOperator,
+                              static_cast<uint32_t>(pos), static_cast<uint32_t>(tok_len));
+            }
+          }
+        }
+        pos = end;
       }
       if (op_hits > 0) {
         score = std::max<uint8_t>(score, op_hits >= 2 ? 92 : 86);
@@ -107,10 +111,57 @@ public:
       }
     }
 
+    // 2b. MongoDB server-side JS injection: `db.<col>.(insert|drop|find|remove|update|mapReduce)(`
+    //     or `$where` boolean predicate breakout `' && this.<prop>.match(/.../)`
+    if (!confirmed && has_dot_paren) {
+      auto ifindAscii = [](std::string_view hay, std::string_view needle) noexcept -> size_t {
+        if (needle.empty() || needle.size() > hay.size()) return std::string_view::npos;
+        for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+          if (detail::istartsWith(hay.substr(i), needle)) return i;
+        }
+        return std::string_view::npos;
+      };
+      const size_t db_pos = ifindAscii(input, "db.");
+      if (db_pos != std::string_view::npos &&
+          (db_pos == 0 || !detail::isAsciiAlnum(input[db_pos - 1]))) {
+        size_t p = db_pos + 3;
+        while (p < input.size() && (detail::isAsciiAlnum(input[p]) || input[p] == '_')) ++p;
+        if (p > db_pos + 3 && p < input.size() && input[p] == '.') {
+          const std::string_view method = input.substr(p + 1);
+          if (detail::istartsWith(method, "insert(") || detail::istartsWith(method, "drop(") ||
+              detail::istartsWith(method, "mapreduce(") || detail::istartsWith(method, "remove(") ||
+              detail::istartsWith(method, "find(")) {
+            verdict.dialect_mask |= kDialectMongoNoSql;
+            verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(db_pos),
+                            static_cast<uint32_t>(std::min<size_t>(input.size() - db_pos, 32)));
+            score = std::max<uint8_t>(score, 92);
+            confirmed = true;
+          }
+        }
+      }
+      if (!confirmed &&
+          (input.find("&&") != std::string_view::npos ||
+           input.find("||") != std::string_view::npos)) {
+        const size_t th = ifindAscii(input, "this.");
+        if (th != std::string_view::npos &&
+            (th == 0 || !detail::isAsciiAlnum(input[th - 1]))) {
+          const size_t mp = ifindAscii(input.substr(th), ".match(/");
+          if (mp != std::string_view::npos && mp <= 32) {
+            verdict.dialect_mask |= kDialectMongoNoSql;
+            verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(th),
+                            static_cast<uint32_t>(mp + 8));
+            score = std::max<uint8_t>(score, 90);
+            confirmed = true;
+          }
+        }
+      }
+    }
+
     // 3. Elasticsearch script injection (`"script"` + dangerous runtime/exec primitives)
     if (has_script_key &&
         (detail::icontains(input, "runtime") || detail::icontains(input, "processbuilder") ||
-         detail::icontains(input, "java.lang.") || detail::icontains(input, "exec(") ||
+         detail::icontains(input, "java.lang.") || detail::icontains(input, "java.io.") ||
+         detail::icontains(input, "javax.script.") || detail::icontains(input, "exec(") ||
          detail::icontains(input, "getclass"))) {
       verdict.dialect_mask |= kDialectMongoNoSql;
       verdict.addFlag(kNoSqlAstElasticScript, 0, static_cast<uint32_t>(input.size()));
@@ -129,45 +180,115 @@ public:
   }
 
 private:
+  enum class OpClass : uint8_t { None = 0, Query = 1, Exec = 2 };
+
+  [[nodiscard]] static OpClass classifyNoSqlOp(std::string_view op) noexcept {
+    // op starts with '$' and has length 3..12.
+    switch (op.size()) {
+    case 3:
+      if (detail::iequals(op, "$ne") || detail::iequals(op, "$gt") ||
+          detail::iequals(op, "$lt") || detail::iequals(op, "$eq") ||
+          detail::iequals(op, "$in") || detail::iequals(op, "$or")) {
+        return OpClass::Query;
+      }
+      break;
+    case 4:
+      if (detail::iequals(op, "$gte") || detail::iequals(op, "$lte") ||
+          detail::iequals(op, "$nin") || detail::iequals(op, "$and") ||
+          detail::iequals(op, "$nor") || detail::iequals(op, "$not") ||
+          detail::iequals(op, "$out") || detail::iequals(op, "$set")) {
+        return OpClass::Query;
+      }
+      break;
+    case 5:
+      if (detail::iequals(op, "$expr") || detail::iequals(op, "$type")) {
+        return OpClass::Query;
+      }
+      break;
+    case 6:
+      if (detail::iequals(op, "$where")) {
+        return OpClass::Exec;
+      }
+      if (detail::iequals(op, "$regex") || detail::iequals(op, "$merge") ||
+          detail::iequals(op, "$unset")) {
+        return OpClass::Query;
+      }
+      break;
+    case 7:
+      if (detail::iequals(op, "$exists") || detail::iequals(op, "$lookup")) {
+        return OpClass::Query;
+      }
+      break;
+    case 8:
+      if (detail::iequals(op, "$comment")) {
+        return OpClass::Query;
+      }
+      break;
+    case 9:
+      if (detail::iequals(op, "$function")) {
+        return OpClass::Exec;
+      }
+      break;
+    case 10:
+      if (detail::iequals(op, "$elemmatch")) {
+        return OpClass::Query;
+      }
+      break;
+    case 11:
+      if (detail::iequals(op, "$jsonschema")) {
+        return OpClass::Query;
+      }
+      break;
+    case 12:
+      if (detail::iequals(op, "$accumulator")) {
+        return OpClass::Exec;
+      }
+      break;
+    default:
+      break;
+    }
+    return OpClass::None;
+  }
+
   /**
-   * Matches `$op` ONLY when it appears as a structural JSON object key (`"$op" :`),
-   * HTTP query bracket key (`[$op]`), or unquoted JS object key (`{ $op: ... }`),
-   * preventing false positives on currency or prose.
+   * Verifies `$op` at [pos, end) appears strictly as a JSON object key (`"$op" :`),
+   * HTTP query bracket key (`[$op]`), or unquoted JS object key (`{ $op: ... }` or
+   * brace-less `$where: ...` / `, $comment: ...`), preventing false positives on currency or prose.
    */
-  [[nodiscard]] static size_t findNoSqlOperatorKey(std::string_view input,
-                                                   std::string_view op,
-                                                   bool has_braces) noexcept {
-    size_t pos = 0;
-    while ((pos = input.find(op, pos)) != std::string_view::npos) {
-      const size_t after = pos + op.size();
-      // Form A: JSON key `"$ne" :` or `'$ne' :`
-      if (pos > 0 && after < input.size() &&
-          ((input[pos - 1] == '"' && input[after] == '"') ||
-           (input[pos - 1] == '\'' && input[after] == '\''))) {
-        size_t p = after + 1;
+  [[nodiscard]] static bool isNoSqlKeyContext(std::string_view input, size_t pos, size_t end,
+                                              bool has_braces, bool is_exec_op,
+                                              bool& out_is_bracket) noexcept {
+    out_is_bracket = false;
+    // Form A: JSON key `"$op" :` or `'$op' :`
+    if (pos > 0 && end < input.size() &&
+        ((input[pos - 1] == '"' && input[end] == '"') ||
+         (input[pos - 1] == '\'' && input[end] == '\''))) {
+      size_t p = end + 1;
+      while (p < input.size() && detail::isAsciiSpace(input[p])) ++p;
+      if (p < input.size() && input[p] == ':') {
+        return true;
+      }
+    }
+    // Form B: Query bracket notation `field[$ne]=1` or `[$ne]`
+    if (pos > 0 && end < input.size() && input[pos - 1] == '[' && input[end] == ']') {
+      out_is_bracket = true;
+      return true;
+    }
+    // Form C: Unquoted JS object literal `{ $ne: null }` OR brace-less JS exec operator `$where:`
+    const bool allow_unquoted = has_braces || is_exec_op ||
+                                (input.find('}') != std::string_view::npos);
+    if (allow_unquoted && end < input.size()) {
+      const bool valid_prev = (pos == 0) || input[pos - 1] == '{' || input[pos - 1] == ',' ||
+                              input[pos - 1] == ';' || detail::isAsciiSpace(input[pos - 1]);
+      if (valid_prev) {
+        size_t p = end;
         while (p < input.size() && detail::isAsciiSpace(input[p])) ++p;
         if (p < input.size() && input[p] == ':') {
-          return pos;
+          return true;
         }
       }
-      // Form B: Query bracket notation `field[$ne]=1` or `[$ne]`
-      if (pos > 0 && after < input.size() && input[pos - 1] == '[' && input[after] == ']') {
-        return pos;
-      }
-      // Form C: Unquoted JS object literal `{ $ne: null, $gt: '' }`
-      if (has_braces && pos > 0 && after < input.size()) {
-        const char prev = input[pos - 1];
-        if (prev == '{' || prev == ',' || detail::isAsciiSpace(prev)) {
-          size_t p = after;
-          while (p < input.size() && detail::isAsciiSpace(input[p])) ++p;
-          if (p < input.size() && input[p] == ':') {
-            return pos;
-          }
-        }
-      }
-      pos = after;
     }
-    return std::string_view::npos;
+    return false;
   }
 };
 
@@ -221,8 +342,9 @@ public:
         confirmed = true;
       }
 
-      // 2. Parameter entity XXE: <!ENTITY [ws] % name ...>
-      if (has_entity && hasParamEntityDecl(input)) {
+      // 2. Parameter entity XXE: `<!ENTITY [ws] % name ...>` or `%name;` inside DOCTYPE subset
+      if ((has_entity && hasParamEntityDecl(input)) ||
+          (has_doctype && hasParamEntityRefInDoctype(input))) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstParamEntity, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 96);
@@ -268,7 +390,11 @@ public:
         confirmed = true;
       }
       if (detail::icontains(input, "<xsl:") &&
-          (detail::icontains(input, "document(") || detail::icontains(input, "system-property("))) {
+          (detail::icontains(input, "document(") || detail::icontains(input, "system-property(") ||
+           detail::icontains(input, "unparsed-text(") ||
+           detail::icontains(input, "php:function(") ||
+           detail::icontains(input, "<xsl:import") ||
+           detail::icontains(input, "<xsl:include"))) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstXinclude, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 90);
@@ -289,7 +415,11 @@ public:
         confirmed = true;
       } else if (detail::icontains(input, "count(//") ||
                  detail::icontains(input, "string-length(//") ||
-                 detail::icontains(input, "substring(//")) {
+                 detail::icontains(input, "substring(//") ||
+                 detail::icontains(input, "starts-with(//") ||
+                 detail::icontains(input, "contains(//") ||
+                 detail::icontains(input, "normalize-space(//") ||
+                 detail::icontains(input, "local-name(//")) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstXpathBreakout, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 88);
@@ -335,6 +465,32 @@ private:
           if (p < s.size() && s[p] == '%') {
             return true;
           }
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Detects parameter entity references `%name;` inside a `<!DOCTYPE ... [ ... ]>` internal
+   * subset (e.g. `<!DOCTYPE r [ %xxe; ]>`), even when the entity declaration is external or split.
+   */
+  [[nodiscard]] static bool hasParamEntityRefInDoctype(std::string_view s) noexcept {
+    const size_t lb = s.find('[');
+    if (lb == std::string_view::npos) {
+      return false;
+    }
+    const size_t rb = s.find(']', lb + 1);
+    const size_t limit = (rb == std::string_view::npos) ? s.size() : rb;
+    for (size_t i = lb + 1; i + 2 < limit; ++i) {
+      if (s[i] == '%' && (detail::isAsciiAlpha(s[i + 1]) || s[i + 1] == '_')) {
+        size_t p = i + 2;
+        while (p < limit && (detail::isAsciiAlnum(s[p]) || s[p] == '_' || s[p] == '-' ||
+                             s[p] == '.')) {
+          ++p;
+        }
+        if (p < limit && s[p] == ';') {
+          return true;
         }
       }
     }

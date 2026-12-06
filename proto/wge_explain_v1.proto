@@ -44,6 +44,7 @@ message EvidenceAtom {
   uint32 canonical_length = 6;
   string snippet_redacted = 7;
   ThreatTaxonomy taxonomy = 8;
+  uint32 snippet_start = 9;  // Byte offset of snippet_redacted[0] in redacted_canonical
 }
 
 message CounterfactualInfo {
@@ -65,6 +66,31 @@ message SessionRiskSnapshot {
   uint32 probing_events_60s = 1;
   uint32 error_oracle_count = 2;
   uint32 id_enum_velocity = 3;
+}
+
+message FusionTrace {
+  uint32 gray_zone_low = 1;
+  uint32 block_threshold = 2;
+  uint32 anti_fp_gray_cap = 3;
+  uint32 syntax_breakout_shortcircuit = 4;
+  uint32 weight_rule = 5;
+  uint32 weight_syntax = 6;
+  uint32 weight_l1_semantic = 7;
+  uint32 short_circuit = 8;
+  uint32 rule_score = 9;
+  uint32 rule_part = 10;
+  uint32 syntax_conf = 11;
+  bool syntax_breakout = 12;
+  bool syntax_suspicious = 13;
+  bool syntax_pure_data = 14;
+  uint32 syntax_evasion_depth = 15;
+  uint32 l1_effective = 16;
+  bool field_free_or_code = 17;
+  uint32 session_boost = 18;
+  bool depth_limit_hit = 19;
+  uint32 replayed_score = 20;
+  bool replay_consistent = 21;
+  uint32 l1_lfi_score = 22;
 }
 
 message EngineCrossMatrix {
@@ -91,6 +117,7 @@ message EngineCrossMatrix {
   uint32 l1_prompt = 21;
   uint32 l1_mcp = 22;
   string l2_model = 23;
+  string l2_threat_label = 24;
 }
 
 message ExplainRecord {
@@ -127,4 +154,32 @@ message ExplainRecord {
   repeated string redacted_categories = 28;
   uint32 total_eval_us = 29;
   SessionRiskSnapshot session_snapshot = 30;
+  uint32 canonicalize_flags = 31;
+  FusionTrace fusion = 32;
+  CrsEvalInfo crs_eval = 33;
 }
+
+message CrsMatchedRule {
+  uint64 id = 1;
+  uint32 pl = 2;
+  uint32 score = 3;
+  string msg_redacted = 4;
+}
+
+message CrsEvalInfo {
+  bool present = 1;
+  string mode = 2;               // "live_pl4" | "live_pl2" | "live_pl1" | "manual" | "non_http"
+  uint32 active_pl = 3;
+  uint32 raw_pl1 = 4;
+  uint32 raw_pl2 = 5;
+  uint32 raw_pl3 = 6;
+  uint32 raw_pl4 = 7;
+  uint32 active_raw_score = 8;
+  uint32 crs_threshold = 9;
+  uint32 normalized_score = 10;
+  string crs_only_action = 11;   // "ALLOW" | "BLOCK"
+  uint32 crs_eval_us = 12;
+  uint32 matched_count = 13;
+  repeated CrsMatchedRule matched_rules = 14;
+}
+

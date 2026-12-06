@@ -21,12 +21,14 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -228,6 +230,11 @@ public:
     result.output.reserve(input.size());
     std::unordered_map<std::string, uint64_t> category_counters;
     std::unordered_map<std::string, std::string> dedup_map;
+    ReservedTokenIndex reserved_tokens;
+    const bool has_bracket = (input.find('[') != std::string_view::npos);
+    if (has_bracket) {
+      reserved_tokens = indexBracketTokens(input);
+    }
 
     size_t cursor = 0;
     for (const auto& span : result.merged_spans) {
@@ -248,12 +255,14 @@ public:
         if (it != dedup_map.end()) {
           token = it->second;
         } else {
-          token = allocateUniqueToken(category, input, category_counters, result.token_to_original);
+          token = allocateUniqueToken(category, input, has_bracket, reserved_tokens,
+                                      category_counters, result.token_to_original);
           result.token_to_original.emplace(token, std::string(original));
           dedup_map.emplace(std::move(dedup_key), token);
         }
       } else {
-        token = allocateUniqueToken(category, input, category_counters, result.token_to_original);
+        token = allocateUniqueToken(category, input, has_bracket, reserved_tokens,
+                                    category_counters, result.token_to_original);
         result.token_to_original.emplace(token, std::string(original));
       }
 
@@ -352,13 +361,79 @@ public:
   }
 
 private:
+  using ReservedTokenIndex = std::unordered_map<std::string_view, std::unordered_set<uint64_t>>;
+
+  // Single O(n) pass collecting all literal `[<category>_<uint64>]` tokens present in `input`
+  // (for categories not containing '[' or ']'), preventing O(n^2) `input.find()` DoS.
+  static ReservedTokenIndex indexBracketTokens(std::string_view input) {
+    ReservedTokenIndex idx;
+    const size_t n = input.size();
+    size_t pos = 0;
+    while (pos < n) {
+      const size_t open = input.find('[', pos);
+      if (open == std::string_view::npos) {
+        break;
+      }
+      size_t p = open + 1;
+      size_t last_under = std::string_view::npos;
+      bool restarted = false;
+      while (p < n) {
+        const char c = input[p];
+        if (c == '[') {
+          pos = p;
+          restarted = true;
+          break;
+        }
+        if (c == ']') {
+          if (last_under != std::string_view::npos && last_under > open + 1 && last_under + 1 < p) {
+            const std::string_view num_sv = input.substr(last_under + 1, p - (last_under + 1));
+            if (num_sv[0] >= '1' && num_sv[0] <= '9') {
+              uint64_t val = 0;
+              auto [ptr, ec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), val);
+              if (ec == std::errc{} && ptr == num_sv.data() + num_sv.size()) {
+                const std::string_view cat_sv = input.substr(open + 1, last_under - (open + 1));
+                idx[cat_sv].insert(val);
+              }
+            }
+          }
+          pos = p + 1;
+          restarted = true;
+          break;
+        }
+        if (c == '_') {
+          last_under = p;
+        }
+        ++p;
+      }
+      if (!restarted) {
+        break;
+      }
+    }
+    return idx;
+  }
+
   static std::string
   allocateUniqueToken(const std::string& category, std::string_view original_input,
+                      bool has_bracket, const ReservedTokenIndex& reserved_tokens,
                       std::unordered_map<std::string, uint64_t>& category_counters,
                       const std::unordered_map<std::string, std::string>& existing_tokens) {
+    const bool can_use_index =
+        !has_bracket ||
+        (category.find('[') == std::string::npos && category.find(']') == std::string::npos);
+    const std::unordered_set<uint64_t>* reserved_set = nullptr;
+    if (has_bracket && can_use_index) {
+      auto it = reserved_tokens.find(std::string_view(category));
+      if (it != reserved_tokens.end()) {
+        reserved_set = &it->second;
+      }
+    }
+
     uint64_t& counter = category_counters[category];
     while (true) {
       ++counter;
+      if (reserved_set != nullptr && reserved_set->find(counter) != reserved_set->end()) {
+        continue;
+      }
       std::string candidate;
       candidate.reserve(category.size() + 24);
       candidate.push_back('[');
@@ -368,7 +443,7 @@ private:
       candidate.push_back(']');
 
       if (existing_tokens.find(candidate) == existing_tokens.end() &&
-          original_input.find(candidate) == std::string_view::npos) {
+          (can_use_index || original_input.find(candidate) == std::string_view::npos)) {
         return candidate;
       }
     }

@@ -83,6 +83,9 @@ public:
   }
 
   [[nodiscard]] static bool mayMatchXss(const detail::FastByteMask& m) noexcept {
+    if (!m.isPureAscii()) {
+      return true;
+    }
     static const detail::FastByteMask kMask = []() {
       detail::FastByteMask b;
       for (char c : std::string_view("<>\"'=:(`$")) {
@@ -90,18 +93,26 @@ public:
       }
       return b;
     }();
-    return m.intersects(kMask);
+    if (m.intersects(kMask)) {
+      return true;
+    }
+    // UTF-7 `<tag` (`+ADw-tag` or `ADw-tag` after `+`->space canonicalization)
+    return m.test('-') && (m.test('a') || m.test('A')) && (m.test('d') || m.test('D')) &&
+           (m.test('w') || m.test('W'));
   }
 
   [[nodiscard]] static bool mayMatchShell(const detail::FastByteMask& m) noexcept {
     static const detail::FastByteMask kMask = []() {
       detail::FastByteMask b;
-      for (char c : std::string_view(";|&`$\n\r></-")) {
+      for (char c : std::string_view(";|&`$\n\r></-'\"{\\=")) {
         b.set(static_cast<uint8_t>(c));
       }
       return b;
     }();
-    return m.intersects(kMask);
+    if (m.intersects(kMask)) {
+      return true;
+    }
+    return m.test(' ') || m.test('\t');
   }
 
   [[nodiscard]] static bool mayMatchTemplate(const detail::FastByteMask& m) noexcept {
@@ -109,9 +120,11 @@ public:
       detail::FastByteMask b;
       b.set('{');
       b.set('<');
+      b.set('#');
+      b.set('@');
       return b;
     }();
-    return m.intersects(kMask);
+    return m.intersects(kMask) || (m.test('&') && m.test(';'));
   }
 
   [[nodiscard]] static bool mayMatchSsrf(const detail::FastByteMask& m) noexcept {
@@ -133,7 +146,7 @@ public:
       b.set('\'');
       return b;
     }();
-    return m.intersects(kMask);
+    return m.intersects(kMask) || (m.test('.') && m.test('('));
   }
 
   [[nodiscard]] static bool mayMatchXxe(const detail::FastByteMask& m) noexcept {
@@ -147,15 +160,26 @@ public:
     return m.intersects(kMask);
   }
 
-  [[nodiscard]] static bool mayMatchDeserProto(const detail::FastByteMask& m) noexcept {
+  [[nodiscard]] static bool mayMatchDeserProto(const detail::FastByteMask& m,
+                                               size_t len = 16) noexcept {
+    if (!m.isPureAscii()) {
+      return true;
+    }
     static const detail::FastByteMask kMask = []() {
       detail::FastByteMask b;
-      for (char c : std::string_view("_ .[\":!\n0")) {
-        if (c != ' ') b.set(static_cast<uint8_t>(c));
+      for (char c : std::string_view("_.[\":!\n0<$('=/")) {
+        b.set(static_cast<uint8_t>(c));
       }
       return b;
     }();
-    return m.intersects(kMask);
+    if (m.intersects(kMask)) {
+      return true;
+    }
+    // Standalone Java gadget identifiers (`InvokerTransformer`, `ProcessBuilder`, `XMLDecoder`,
+    // `ForClosure`) and Base64 serialization/gadget tokens (`KztAAU`, `Cs7QAF`, `cnVudGltZQ`)
+    return len >= 8 &&
+           (m.test('r') || m.test('R') || m.test('t') || m.test('T') || m.test('A') ||
+            m.test('Q') || m.test('U') || m.test('F'));
   }
 
   [[nodiscard]] static bool mayMatchProtocolAbuse(const detail::FastByteMask& m) noexcept {
@@ -274,12 +298,16 @@ public:
       return attachEvasion(XxeSyntaxAnalyzer::analyze(target, eff_cfg));
     }
     case SyntaxLang::DeserProto: {
-      if (!mayMatchDeserProto(target_mask)) {
-        SyntaxVerdict empty;
-        empty.lang = SyntaxLang::DeserProto;
-        return empty;
+      SyntaxVerdict v;
+      v.lang = SyntaxLang::DeserProto;
+      if (mayMatchDeserProto(target_mask, target.size())) {
+        v = attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, eff_cfg));
       }
-      return attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, eff_cfg));
+      if (!v.isBreakout() && !raw_mask.isPureAscii() && raw_mask.test(0x00)) {
+        const SyntaxVerdict rv = DeserProtoSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
+        if (rv.confidence > v.confidence) v = rv;
+      }
+      return v;
     }
     case SyntaxLang::ProtocolAbuse: {
       if (!mayMatchProtocolAbuse(target_mask)) {
@@ -290,23 +318,27 @@ public:
       return attachEvasion(ProtocolAbuseSyntaxAnalyzer::analyze(target, eff_cfg));
     }
     case SyntaxLang::McpJsonRpc: {
-      SyntaxVerdict raw_v;
-      raw_v.lang = SyntaxLang::McpJsonRpc;
+      SyntaxVerdict v;
+      v.lang = SyntaxLang::McpJsonRpc;
       if (mayMatchMcp(raw_mask, raw_bounded.size())) {
-        raw_v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
+        v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
       }
-      if (ext_cache) {
-        ext_cache->has_mcp = true;
-        ext_cache->mcp = raw_v;
-      }
-      SyntaxVerdict v = raw_v;
       if (canon_layers > 0 && mayMatchMcp(target_mask, target.size())) {
         SyntaxVerdict v2 = McpSyntaxAnalyzer::analyze(target, eff_cfg);
         v2.evasion_depth =
             static_cast<uint8_t>(std::min<uint32_t>(16u, v2.evasion_depth + canon_layers));
-        if (v2.confidence > v.confidence) {
-          return v2;
+        if (v2.isBreakout() && v2.confidence < 100) {
+          v2.confidence =
+              static_cast<uint8_t>(std::min<uint32_t>(100u, v2.confidence + canon_layers * 2u));
         }
+        if (v2.confidence > v.confidence ||
+            (v2.confidence == v.confidence && v2.isBreakout() && !v.isBreakout())) {
+          v = v2;
+        }
+      }
+      if (ext_cache) {
+        ext_cache->has_mcp = true;
+        ext_cache->mcp = v;
       }
       return v;
     }
@@ -359,8 +391,11 @@ public:
       if (mayMatchXxe(target_mask)) {
         pick(attachEvasion(XxeSyntaxAnalyzer::analyze(target, eff_cfg)));
       }
-      if (mayMatchDeserProto(target_mask)) {
+      if (mayMatchDeserProto(target_mask, target.size())) {
         pick(attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, eff_cfg)));
+      }
+      if (!raw_mask.isPureAscii() && raw_mask.test(0x00)) {
+        pick(DeserProtoSyntaxAnalyzer::analyze(raw_bounded, eff_cfg));
       }
       if (mayMatchProtocolAbuse(target_mask)) {
         pick(attachEvasion(ProtocolAbuseSyntaxAnalyzer::analyze(target, eff_cfg)));
@@ -370,6 +405,22 @@ public:
         mcp_v.lang = SyntaxLang::McpJsonRpc;
         if (mayMatchMcp(raw_mask, raw_bounded.size())) {
           mcp_v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
+        }
+        if (canon_layers > 0 && mayMatchMcp(target_mask, target.size())) {
+          SyntaxVerdict decoded_mcp = McpSyntaxAnalyzer::analyze(target, eff_cfg);
+          decoded_mcp.evasion_depth = static_cast<uint8_t>(
+              std::min<uint32_t>(16u, decoded_mcp.evasion_depth + canon_layers));
+          if (decoded_mcp.isBreakout() && decoded_mcp.confidence < 100) {
+            decoded_mcp.confidence = static_cast<uint8_t>(
+                std::min<uint32_t>(100u, decoded_mcp.confidence + canon_layers * 2u));
+          }
+          if (decoded_mcp.confidence > mcp_v.confidence ||
+              (decoded_mcp.confidence == mcp_v.confidence && decoded_mcp.isBreakout() &&
+               !mcp_v.isBreakout())) {
+            mcp_v = decoded_mcp;
+          }
+        }
+        if (mcp_v.confidence > 0) {
           pick(mcp_v);
         }
         if (ext_cache) {

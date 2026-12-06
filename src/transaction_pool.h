@@ -20,6 +20,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +37,19 @@ namespace Wge {
 
 class LocalTransactionPool;
 class TransactionPool;
+
+/**
+ * Snapshot of TransactionPool / LocalTransactionPool observability metrics.
+ */
+struct TransactionPoolStats {
+  size_t current_pooled{0};
+  size_t max_pooled{0};
+  size_t high_water_mark{0};
+  uint64_t hits{0};
+  uint64_t misses{0};
+  uint64_t dropped_overflow{0};
+  uint64_t dropped_reset_error{0};
+};
 
 /**
  * RAII lease holding a pooled Transaction.
@@ -56,20 +70,16 @@ public:
 
   PooledTransaction(PooledTransaction&& other) noexcept
       : engine_pin_(std::move(other.engine_pin_)), tx_(std::move(other.tx_)),
-        local_pool_(other.local_pool_), shared_pool_(other.shared_pool_) {
-    other.local_pool_ = nullptr;
-    other.shared_pool_ = nullptr;
-  }
+        local_pool_(std::exchange(other.local_pool_, nullptr)),
+        shared_pool_(std::exchange(other.shared_pool_, nullptr)) {}
 
   PooledTransaction& operator=(PooledTransaction&& other) noexcept {
     if (this != &other) {
       releaseToPool();
       engine_pin_ = std::move(other.engine_pin_);
       tx_ = std::move(other.tx_);
-      local_pool_ = other.local_pool_;
-      shared_pool_ = other.shared_pool_;
-      other.local_pool_ = nullptr;
-      other.shared_pool_ = nullptr;
+      local_pool_ = std::exchange(other.local_pool_, nullptr);
+      shared_pool_ = std::exchange(other.shared_pool_, nullptr);
     }
     return *this;
   }
@@ -92,7 +102,7 @@ public:
   /**
    * Explicitly return the transaction to the pool before scope exit.
    */
-  void release() { releaseToPool(); }
+  void release() noexcept { releaseToPool(); }
 
 private:
   friend class LocalTransactionPool;
@@ -106,7 +116,7 @@ private:
                     std::shared_ptr<const Engine> engine_pin = nullptr) noexcept
       : engine_pin_(std::move(engine_pin)), tx_(std::move(tx)), shared_pool_(pool) {}
 
-  inline void releaseToPool();
+  inline void releaseToPool() noexcept;
 
   // Declared BEFORE tx_ so even if tx_ is destroyed directly, engine_pin_ outlives tx_.
   std::shared_ptr<const Engine> engine_pin_;
@@ -130,17 +140,19 @@ class LocalTransactionPool final {
 public:
   explicit LocalTransactionPool(const Engine& engine, size_t max_pooled = 16)
       : owned_engine_(nullptr), engine_(engine), max_pooled_(max_pooled) {
-    pool_.reserve(max_pooled_);
+    pool_.reserve(std::min<size_t>(max_pooled_, 64));
   }
 
   explicit LocalTransactionPool(std::shared_ptr<const Engine> engine, size_t max_pooled = 16)
       : owned_engine_(validateEngine(std::move(engine))), engine_(*owned_engine_),
         max_pooled_(max_pooled) {
-    pool_.reserve(max_pooled_);
+    pool_.reserve(std::min<size_t>(max_pooled_, 64));
   }
 
   LocalTransactionPool(const LocalTransactionPool&) = delete;
   LocalTransactionPool& operator=(const LocalTransactionPool&) = delete;
+  LocalTransactionPool(LocalTransactionPool&&) = delete;
+  LocalTransactionPool& operator=(LocalTransactionPool&&) = delete;
 
   PooledTransaction acquire() {
     if (!pool_.empty())
@@ -151,25 +163,72 @@ public:
         ++hits_;
         return PooledTransaction(std::move(tx), this, owned_engine_);
       }
+    TransactionPtr tx = engine_.makeTransaction();
     ++misses_;
-    return PooledTransaction(engine_.makeTransaction(), this, owned_engine_);
+    if (!tx) {
+      return {};
+    }
+    return PooledTransaction(std::move(tx), this, owned_engine_);
   }
 
-  void returnTransaction(TransactionPtr&& tx) {
-    if (!tx) {
+  void returnTransaction(TransactionPtr&& tx) noexcept {
+    // Always consume ownership immediately so overflow or reset failures destroy tx cleanly.
+    TransactionPtr returned = std::move(tx);
+    if (!returned) {
       return;
     }
     if (pool_.size() < max_pooled_)
       [[likely]] {
-        tx->reset();
-        pool_.emplace_back(std::move(tx));
+        try {
+          returned->reset();
+          pool_.emplace_back(std::move(returned));
+          if (pool_.size() > high_water_mark_) {
+            high_water_mark_ = pool_.size();
+          }
+        } catch (...) {
+          // Drop corrupted transaction instead of returning a half-reset instance or terminating.
+          ++dropped_reset_error_;
+          returned.reset();
+        }
       }
+    else {
+      ++dropped_overflow_;
+    }
   }
+
+  /**
+   * Evict oldest idle pooled transactions until at most `target_size` remain, curbing post-burst
+   * high-water-mark memory retention while keeping the most-recently-used transactions warm.
+   * @return Number of idle transactions evicted.
+   */
+  size_t trimTo(size_t target_size) noexcept {
+    if (pool_.size() <= target_size) {
+      return 0;
+    }
+    const size_t excess = pool_.size() - target_size;
+    pool_.erase(pool_.begin(), pool_.begin() + static_cast<std::ptrdiff_t>(excess));
+    return excess;
+  }
+
+  /**
+   * Dynamically adjust the maximum pooled capacity and immediately evict any excess idle entries.
+   * @return Number of idle transactions evicted.
+   */
+  size_t setMaxPooled(size_t new_max) noexcept {
+    max_pooled_ = new_max;
+    return trimTo(new_max);
+  }
+
+  void shrinkToFit() { pool_.shrink_to_fit(); }
 
   size_t size() const noexcept { return pool_.size(); }
   size_t maxPooled() const noexcept { return max_pooled_; }
   uint64_t hits() const noexcept { return hits_; }
   uint64_t misses() const noexcept { return misses_; }
+  [[nodiscard]] TransactionPoolStats stats() const noexcept {
+    return TransactionPoolStats{pool_.size(),         max_pooled_,       high_water_mark_, hits_,
+                                misses_,              dropped_overflow_, dropped_reset_error_};
+  }
   const std::shared_ptr<const Engine>& pinnedEngine() const noexcept { return owned_engine_; }
   void clear() noexcept { pool_.clear(); }
 
@@ -186,8 +245,11 @@ private:
   const Engine& engine_;
   size_t max_pooled_;
   std::vector<TransactionPtr> pool_;
+  size_t high_water_mark_{0};
   uint64_t hits_{0};
   uint64_t misses_{0};
+  uint64_t dropped_overflow_{0};
+  uint64_t dropped_reset_error_{0};
 };
 
 /**
@@ -202,17 +264,19 @@ class TransactionPool final {
 public:
   explicit TransactionPool(const Engine& engine, size_t max_pooled = 64)
       : owned_engine_(nullptr), engine_(engine), max_pooled_(max_pooled) {
-    pool_.reserve(max_pooled_);
+    pool_.reserve(std::min<size_t>(max_pooled, 64));
   }
 
   explicit TransactionPool(std::shared_ptr<const Engine> engine, size_t max_pooled = 64)
       : owned_engine_(validateEngine(std::move(engine))), engine_(*owned_engine_),
         max_pooled_(max_pooled) {
-    pool_.reserve(max_pooled_);
+    pool_.reserve(std::min<size_t>(max_pooled, 64));
   }
 
   TransactionPool(const TransactionPool&) = delete;
   TransactionPool& operator=(const TransactionPool&) = delete;
+  TransactionPool(TransactionPool&&) = delete;
+  TransactionPool& operator=(TransactionPool&&) = delete;
 
   PooledTransaction acquire() {
     TransactionPtr tx;
@@ -230,35 +294,129 @@ public:
         hits_.fetch_add(1, std::memory_order_relaxed);
         return PooledTransaction(std::move(tx), this, owned_engine_);
       }
+    tx = engine_.makeTransaction();
     misses_.fetch_add(1, std::memory_order_relaxed);
-    return PooledTransaction(engine_.makeTransaction(), this, owned_engine_);
+    if (!tx) {
+      return {};
+    }
+    return PooledTransaction(std::move(tx), this, owned_engine_);
   }
 
-  void returnTransaction(TransactionPtr&& tx) {
-    if (!tx) {
+  void returnTransaction(TransactionPtr&& tx) noexcept {
+    // Always consume ownership immediately so overflow or reset failures destroy tx cleanly.
+    TransactionPtr returned = std::move(tx);
+    if (!returned) {
+      return;
+    }
+    // Fast-path drop when pooling is disabled (max_pooled == 0); ~Transaction() flushes metrics.
+    if (max_pooled_.load(std::memory_order_relaxed) == 0) {
+      dropped_overflow_.fetch_add(1, std::memory_order_relaxed);
       return;
     }
     // Reset outside the mutex so parallel worker threads don't contend during reset.
-    tx->reset();
+    try {
+      returned->reset();
+    } catch (...) {
+      // Drop corrupted transaction instead of pooling a half-reset instance or terminating.
+      dropped_reset_error_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     TransactionPtr overflow_drop;
-    {
+    try {
       std::lock_guard<std::mutex> lock(mutex_);
-      if (pool_.size() < max_pooled_)
-        [[likely]] { pool_.emplace_back(std::move(tx)); }
+      const size_t cap = max_pooled_.load(std::memory_order_relaxed);
+      if (pool_.size() < cap)
+        [[likely]] {
+          pool_.emplace_back(std::move(returned));
+          if (pool_.size() > high_water_mark_) {
+            high_water_mark_ = pool_.size();
+          }
+        }
       else {
-        overflow_drop = std::move(tx);
+        overflow_drop = std::move(returned);
+        dropped_overflow_.fetch_add(1, std::memory_order_relaxed);
       }
+    } catch (...) {
+      // e.g. vector growth OOM under lock: drop transaction outside lock.
+      overflow_drop = std::move(returned);
+      dropped_reset_error_.fetch_add(1, std::memory_order_relaxed);
     }
     // overflow_drop destroyed outside the lock if pool was already at capacity.
+  }
+
+  /**
+   * Evict oldest idle pooled transactions until at most `target_size` remain, destroying evicted
+   * instances outside `mutex_`. Keeps the most-recently-used transactions warm in cache.
+   * @return Number of idle transactions evicted.
+   */
+  size_t trimTo(size_t target_size) {
+    std::vector<TransactionPtr> to_drop;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (pool_.size() > target_size) {
+        const size_t excess = pool_.size() - target_size;
+        to_drop.reserve(excess);
+        for (size_t i = 0; i < excess; ++i) {
+          to_drop.emplace_back(std::move(pool_[i]));
+        }
+        pool_.erase(pool_.begin(), pool_.begin() + static_cast<std::ptrdiff_t>(excess));
+      }
+    }
+    return to_drop.size();
+  }
+
+  /**
+   * Dynamically adjust the maximum pooled capacity and immediately evict excess idle transactions
+   * outside `mutex_`.
+   * @return Number of idle transactions evicted.
+   */
+  size_t setMaxPooled(size_t new_max) {
+    std::vector<TransactionPtr> to_drop;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      max_pooled_.store(new_max, std::memory_order_relaxed);
+      if (pool_.size() > new_max) {
+        const size_t excess = pool_.size() - new_max;
+        to_drop.reserve(excess);
+        for (size_t i = 0; i < excess; ++i) {
+          to_drop.emplace_back(std::move(pool_[i]));
+        }
+        pool_.erase(pool_.begin(), pool_.begin() + static_cast<std::ptrdiff_t>(excess));
+      }
+    }
+    return to_drop.size();
+  }
+
+  void shrinkToFit() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pool_.shrink_to_fit();
   }
 
   size_t size() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return pool_.size();
   }
-  size_t maxPooled() const noexcept { return max_pooled_; }
+  size_t maxPooled() const noexcept { return max_pooled_.load(std::memory_order_relaxed); }
   uint64_t hits() const noexcept { return hits_.load(std::memory_order_relaxed); }
   uint64_t misses() const noexcept { return misses_.load(std::memory_order_relaxed); }
+  [[nodiscard]] TransactionPoolStats stats() const {
+    size_t pooled = 0;
+    size_t hwm = 0;
+    size_t max_cap = 0;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      pooled = pool_.size();
+      hwm = high_water_mark_;
+      max_cap = max_pooled_.load(std::memory_order_relaxed);
+    }
+    return TransactionPoolStats{pooled,
+                                max_cap,
+                                hwm,
+                                hits_.load(std::memory_order_relaxed),
+                                misses_.load(std::memory_order_relaxed),
+                                dropped_overflow_.load(std::memory_order_relaxed),
+                                dropped_reset_error_.load(std::memory_order_relaxed)};
+  }
   const std::shared_ptr<const Engine>& pinnedEngine() const noexcept { return owned_engine_; }
 
   void clear() {
@@ -280,25 +438,27 @@ private:
   // Declared BEFORE engine_ and pool_ so all pooled Transactions are destroyed BEFORE owned_engine_.
   std::shared_ptr<const Engine> owned_engine_;
   const Engine& engine_;
-  size_t max_pooled_;
+  std::atomic<size_t> max_pooled_;
   mutable std::mutex mutex_;
   std::vector<TransactionPtr> pool_;
+  size_t high_water_mark_{0};
   std::atomic<uint64_t> hits_{0};
   std::atomic<uint64_t> misses_{0};
+  std::atomic<uint64_t> dropped_overflow_{0};
+  std::atomic<uint64_t> dropped_reset_error_{0};
 };
 
-inline void PooledTransaction::releaseToPool() {
-  if (tx_) {
-    if (local_pool_) {
-      LocalTransactionPool* p = local_pool_;
-      local_pool_ = nullptr;
-      p->returnTransaction(std::move(tx_));
-    } else if (shared_pool_) {
-      TransactionPool* p = shared_pool_;
-      shared_pool_ = nullptr;
-      p->returnTransaction(std::move(tx_));
+inline void PooledTransaction::releaseToPool() noexcept {
+  LocalTransactionPool* lp = std::exchange(local_pool_, nullptr);
+  TransactionPool* sp = std::exchange(shared_pool_, nullptr);
+  TransactionPtr tx = std::move(tx_);
+  if (tx) {
+    if (lp) {
+      lp->returnTransaction(std::move(tx));
+    } else if (sp) {
+      sp->returnTransaction(std::move(tx));
     } else {
-      tx_.reset();
+      tx.reset();
     }
   }
   engine_pin_.reset();
