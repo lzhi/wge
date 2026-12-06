@@ -36,6 +36,12 @@ install(
 )
 
 install(
+  DIRECTORY proto/
+  DESTINATION include/wge/proto
+  FILES_MATCHING PATTERN "*.proto"
+)
+
+install(
   TARGETS wge_shared
   OPTIONAL
 )

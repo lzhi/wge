@@ -109,11 +109,36 @@ def _infer_field_type(name: str, schema: dict[str, Any]) -> tuple[str, list[str]
   return "FieldType::Any", []
 
 
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+_UINT64_MAX = (1 << 64) - 1
+_MAX_LEN_CAP = 1 << 20  # 1 MiB safe contract cap
+
+
+def _opt_int(val: Any) -> int | None:
+  if isinstance(val, bool) or not isinstance(val, int):
+    return None
+  return val
+
+
+def _safe_len(val: Any, default: int) -> int:
+  if isinstance(val, bool):
+    return default
+  try:
+    iv = int(val)
+  except (TypeError, ValueError):
+    return default
+  return max(0, min(_MAX_LEN_CAP, iv))
+
+
 def _compile_object_props(
     schema: dict[str, Any], required_set: set[str] | None = None
 ) -> list[CompiledField]:
   props = schema.get("properties", {})
-  req = set(schema.get("required", []))
+  if not isinstance(props, dict):
+    return []
+  raw_req = schema.get("required", [])
+  req = set(str(x) for x in raw_req) if isinstance(raw_req, list) else set()
   if required_set:
     req |= required_set
 
@@ -122,10 +147,11 @@ def _compile_object_props(
     if not isinstance(prop_schema, dict):
       continue
     ftype, enum_vals = _infer_field_type(prop_name, prop_schema)
-    min_len = int(prop_schema.get("minLength", 0))
-    max_len = int(prop_schema.get("maxLength", 16384 if ftype in ("FieldType::FreeText", "FieldType::CodeOrPrompt") else 4096))
-    min_int = prop_schema.get("minimum") if isinstance(prop_schema.get("minimum"), int) else None
-    max_int = prop_schema.get("maximum") if isinstance(prop_schema.get("maximum"), int) else None
+    min_len = _safe_len(prop_schema.get("minLength", 0), 0)
+    default_max = 16384 if ftype in ("FieldType::FreeText", "FieldType::CodeOrPrompt") else 4096
+    max_len = _safe_len(prop_schema.get("maxLength", default_max), default_max)
+    min_int = _opt_int(prop_schema.get("minimum"))
+    max_int = _opt_int(prop_schema.get("maximum"))
     fields.append(
         CompiledField(
             name=prop_name,
@@ -165,10 +191,10 @@ def parse_openapi(doc: dict[str, Any]) -> list[CompiledEndpoint]:
                 name=pname,
                 cpp_field_type=ftype,
                 required=bool(param.get("required", False)),
-                min_len=int(pschema.get("minLength", 0)),
-                max_len=int(pschema.get("maxLength", 1024)),
-                min_int=pschema.get("minimum") if isinstance(pschema.get("minimum"), int) else None,
-                max_int=pschema.get("maximum") if isinstance(pschema.get("maximum"), int) else None,
+                min_len=_safe_len(pschema.get("minLength", 0), 0),
+                max_len=_safe_len(pschema.get("maxLength", 1024), 1024),
+                min_int=_opt_int(pschema.get("minimum")),
+                max_int=_opt_int(pschema.get("maximum")),
                 enum_values=enum_vals,
             )
         )
@@ -222,7 +248,51 @@ def parse_mcp_tools(doc: dict[str, Any]) -> list[CompiledEndpoint]:
 
 
 def _cpp_escape(s: str) -> str:
-  return s.replace("\\", "\\\\").replace('"', '\\"')
+  out: list[str] = []
+  for ch in s:
+    o = ord(ch)
+    if ch == "\\":
+      out.append("\\\\")
+    elif ch == '"':
+      out.append('\\"')
+    elif ch == "\n":
+      out.append("\\n")
+    elif ch == "\r":
+      out.append("\\r")
+    elif ch == "\t":
+      out.append("\\t")
+    elif o < 0x20 or o == 0x7F:
+      out.append(f"\\{o:03o}")
+    else:
+      out.append(ch)
+  return "".join(out)
+
+
+def _cpp_comment_safe(s: str) -> str:
+  return re.sub(r"[\x00-\x1f\x7f]+", " ", s).replace("*/", "* /").strip()
+
+
+def _seclang_safe_ident(s: str) -> str:
+  return re.sub(r"[^A-Za-z0-9_.\-]", "", s)
+
+
+def _seclang_safe_msg(s: str) -> str:
+  cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+  return cleaned.replace("\\", "\\\\").replace("'", "").replace('"', "").strip()
+
+
+def _cpp_int64_expr(val: int) -> str:
+  clamped = max(_INT64_MIN, min(_INT64_MAX, val))
+  if clamped == _INT64_MIN:
+    return "std::numeric_limits<int64_t>::min()"
+  return f"{clamped}LL"
+
+
+def _cpp_uint64_expr(val: int) -> str:
+  clamped = max(0, min(_UINT64_MAX, val))
+  if clamped == _UINT64_MAX:
+    return "std::numeric_limits<uint64_t>::max()"
+  return f"{clamped}ULL"
 
 
 def emit_cpp(endpoints: list[CompiledEndpoint]) -> str:
@@ -231,6 +301,8 @@ def emit_cpp(endpoints: list[CompiledEndpoint]) -> str:
       "// DO NOT EDIT MANUALLY — regenerate from OpenAPI 3.x / MCP tools/list JSON.",
       "#pragma once",
       "",
+      "#include <cstdint>",
+      "#include <limits>",
       "#include <string>",
       "#include <unordered_map>",
       '#include "common/field_contract.h"',
@@ -244,7 +316,9 @@ def emit_cpp(endpoints: list[CompiledEndpoint]) -> str:
   ]
   for ep in endpoints:
     var = f"ep_{re.sub(r'[^a-zA-Z0-9_]', '_', ep.endpoint_id)}"
-    lines.append(f"  // [{ep.protocol.upper()}] {ep.method} {ep.path}")
+    lines.append(
+        f"  // [{_cpp_comment_safe(ep.protocol.upper())}] {_cpp_comment_safe(ep.method)} {_cpp_comment_safe(ep.path)}"
+    )
     lines.append("  {")
     key = f"{ep.method} {ep.path}"
     lines.append(
@@ -260,14 +334,14 @@ def emit_cpp(endpoints: list[CompiledEndpoint]) -> str:
       lines.append(f"      fc.max_len = {f.max_len};")
       if f.cpp_field_type == "FieldType::UInt64":
         if f.min_int is not None and f.min_int >= 0:
-          lines.append(f"      fc.min_uint = {f.min_int}ULL;")
+          lines.append(f"      fc.min_uint = {_cpp_uint64_expr(f.min_int)};")
         if f.max_int is not None and f.max_int >= 0:
-          lines.append(f"      fc.max_uint = {f.max_int}ULL;")
+          lines.append(f"      fc.max_uint = {_cpp_uint64_expr(f.max_int)};")
       else:
         if f.min_int is not None:
-          lines.append(f"      fc.min_int = {f.min_int}LL;")
+          lines.append(f"      fc.min_int = {_cpp_int64_expr(f.min_int)};")
         if f.max_int is not None:
-          lines.append(f"      fc.max_int = {f.max_int}LL;")
+          lines.append(f"      fc.max_int = {_cpp_int64_expr(f.max_int)};")
       if f.enum_values:
         vals = ", ".join(f'"{_cpp_escape(v)}"' for v in sorted(f.enum_values))
         lines.append(f"      fc.enum_values = {{{vals}}};")
@@ -292,42 +366,48 @@ def emit_seclang(endpoints: list[CompiledEndpoint], base_rule_id: int = 980000) 
   ]
   rid = base_rule_id
   for ep in endpoints:
-    lines.append(f"# Route: {ep.method} {ep.path} ({ep.protocol})")
+    safe_path = _seclang_safe_msg(ep.path)
+    lines.append(
+        f"# Route: {_cpp_comment_safe(ep.method)} {_cpp_comment_safe(ep.path)} ({_cpp_comment_safe(ep.protocol)})"
+    )
     if ep.protocol == "mcp":
       lines.append(
           f'SecRule REQUEST_BODY "@syntaxAst mcp:70" '
           f'"id:{rid},phase:2,deny,status:403,capture,t:none,'
-          f"msg:'MCP structural poisoning/SSRF on {ep.path}'\""
+          f"msg:'MCP structural poisoning/SSRF on {safe_path}'\""
       )
       rid += 1
       lines.append(
           f'SecRule REQUEST_BODY "@semanticScore ssrf:75" '
           f'"id:{rid},phase:2,deny,status:403,capture,t:autoDecode,'
-          f"msg:'MCP tool argument SSRF on {ep.path}'\""
+          f"msg:'MCP tool argument SSRF on {safe_path}'\""
       )
       rid += 1
       continue
 
     for f in ep.fields:
+      safe_fname = _seclang_safe_ident(f.name)
+      if not safe_fname:
+        continue
       if f.cpp_field_type == "FieldType::CodeOrPrompt":
         lines.append(
-            f'SecRule ARGS:{f.name} "@syntaxAst mcp:75" '
+            f'SecRule ARGS:{safe_fname} "@syntaxAst mcp:75" '
             f'"id:{rid},phase:2,deny,status:403,capture,t:none,'
-            f"msg:'Prompt/MCP injection on {ep.path} field {f.name}'\""
+            f"msg:'Prompt/MCP injection on {safe_path} field {safe_fname}'\""
         )
         rid += 1
       elif f.cpp_field_type == "FieldType::FreeText":
         lines.append(
-            f'SecRule ARGS:{f.name} "@syntaxAst xss:75" '
+            f'SecRule ARGS:{safe_fname} "@syntaxAst xss:75" '
             f'"id:{rid},phase:2,deny,status:403,capture,t:autoDecode,'
-            f"msg:'HTML5/JS XSS breakout on FreeText {ep.path}:{f.name}'\""
+            f"msg:'HTML5/JS XSS breakout on FreeText {safe_path}:{safe_fname}'\""
         )
         rid += 1
       elif f.cpp_field_type == "FieldType::Any":
         lines.append(
-            f'SecRule ARGS:{f.name} "@syntaxAst any:75" '
+            f'SecRule ARGS:{safe_fname} "@syntaxAst any:75" '
             f'"id:{rid},phase:2,deny,status:403,capture,t:autoDecode,'
-            f"msg:'Syntax AST breakout on {ep.path}:{f.name}'\""
+            f"msg:'Syntax AST breakout on {safe_path}:{safe_fname}'\""
         )
         rid += 1
     lines.append("")

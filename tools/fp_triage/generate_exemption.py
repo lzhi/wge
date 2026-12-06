@@ -22,44 +22,69 @@ def _safe_id_regex(route: str) -> str:
   return re.escape(route)
 
 
+def _sanitize_comment(text: str) -> str:
+  # Strip all control chars (including CR, LF, NUL) so comments can never break into directives.
+  cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+  return cleaned.strip()
+
+
+def _sanitize_seclang_route(route: str) -> str:
+  # Remove control characters and escape backslash/quote for SecRule double-quoted operator arg.
+  cleaned = re.sub(r"[\x00-\x1f\x7f]+", "", route).strip()
+  if not cleaned:
+    return ""
+  return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _safe_positive_int(val: Any, default: int = 0) -> int:
+  if isinstance(val, bool):
+    return default
+  try:
+    iv = int(val)
+  except (TypeError, ValueError):
+    return default
+  return iv if iv > 0 else default
+
+
 def generate_exemptions(
     records: list[dict[str, Any]], min_fp_count: int = 3, base_rule_id: int = 995000
 ) -> str:
   # Aggregate verified FPs by (route, param, rule_id)
   clusters: dict[tuple[str, str, int], dict[str, Any]] = {}
   for rec in records:
-    if not rec.get("verified_fp", False):
+    if not isinstance(rec, dict) or not rec.get("verified_fp", False):
       continue
-    route = str(rec.get("route", "/")).strip()
-    param = str(rec.get("param", "")).strip()
-    rule_id = int(rec.get("rule_id", 0))
-    if not param or rule_id <= 0:
+    route = _sanitize_seclang_route(str(rec.get("route", "/")))
+    raw_param = str(rec.get("param", "")).strip()
+    safe_param = re.sub(r"[^A-Za-z0-9_.\-]", "", raw_param)
+    rule_id = _safe_positive_int(rec.get("rule_id", 0), 0)
+    count = _safe_positive_int(rec.get("count", 1), 0)
+    if not route or not safe_param or rule_id <= 0 or count <= 0:
       continue
-    key = (route, param, rule_id)
+    key = (route, safe_param, rule_id)
     entry = clusters.setdefault(
         key,
         {
             "count": 0,
-            "domain": str(rec.get("field_domain", "FreeText")),
-            "reason": str(rec.get("reason", "L3 verified benign production traffic")),
+            "domain": _sanitize_comment(str(rec.get("field_domain", "FreeText"))),
+            "reason": _sanitize_comment(str(rec.get("reason", "L3 verified benign production traffic"))),
         },
     )
-    entry["count"] += int(rec.get("count", 1))
+    entry["count"] += count
 
   lines = [
       "# AUTO-GENERATED L3 Mirror FP Exemption Patch (validate against Golden Attack + 1M Replay CI)",
       "",
   ]
   by_route: dict[str, list[tuple[str, int, dict[str, Any]]]] = collections.defaultdict(list)
-  for (route, param, rule_id), meta in sorted(clusters.items()):
+  for (route, safe_param, rule_id), meta in sorted(clusters.items()):
     if meta["count"] >= min_fp_count:
-      by_route[route].append((param, rule_id, meta))
+      by_route[route].append((safe_param, rule_id, meta))
 
   rid = base_rule_id
   for route, items in by_route.items():
-    lines.append(f"# Route: {route}")
-    for param, target_rule_id, meta in items:
-      safe_param = re.sub(r"[^A-Za-z0-9_.\-]", "", param)
+    lines.append(f"# Route: {_sanitize_comment(route)}")
+    for safe_param, target_rule_id, meta in items:
       lines.append(
           f"# FP cluster: count={meta['count']} domain={meta['domain']} reason={meta['reason']}"
       )

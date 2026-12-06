@@ -23,12 +23,49 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 
+_MAX_BODY_BYTES = 65536
+_MAX_CANDIDATES = 32
+_MAX_CANDIDATE_TEXT_LEN = 4096
+_SOCKET_TIMEOUT_SEC = 5.0
+
+
 def _sigmoid(x: float) -> float:
+  if not math.isfinite(x):
+    return 0.5
+  x = max(-60.0, min(60.0, x))
   if x >= 0:
     z = math.exp(-x)
     return 1.0 / (1.0 + z)
   z = math.exp(x)
   return z / (1.0 + z)
+
+
+def _safe_float(val: Any, default: float = 0.0, lo: float = -1e6, hi: float = 1e6) -> float:
+  if val is None or isinstance(val, bool):
+    return default
+  try:
+    fv = float(val)
+  except (TypeError, ValueError):
+    raise ValueError(f"invalid numeric value: {val!r}")
+  if not math.isfinite(fv):
+    raise ValueError(f"non-finite numeric value: {val!r}")
+  return max(lo, min(hi, fv))
+
+
+def _safe_int(val: Any, default: int = 0, lo: int = 0, hi: int = 1_000_000) -> int:
+  if val is None or isinstance(val, bool):
+    return default
+  if isinstance(val, float) and not math.isfinite(val):
+    raise ValueError(f"non-finite integer value: {val!r}")
+  try:
+    iv = int(val)
+  except (TypeError, ValueError):
+    raise ValueError(f"invalid integer value: {val!r}")
+  return max(lo, min(hi, iv))
+
+
+def _reject_non_finite_json(token: str) -> Any:
+  raise ValueError(f"non-standard JSON constant not allowed: {token}")
 
 
 class DualHeadL2Scorer:
@@ -59,19 +96,39 @@ class DualHeadL2Scorer:
     self.block_threshold = block_threshold
 
   def inspect(self, req: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(req, dict):
+      raise ValueError("request payload must be a JSON object")
     t0 = time.perf_counter()
-    target_model = str(req.get("target_model", "web_obfuscation")).lower()
-    l1_score = float(req.get("l1_fused_score", 0))
-    session_ctx = req.get("session_ctx", {}) or {}
-    candidates = req.get("candidates", []) or []
+    target_model = str(req.get("target_model", "web_obfuscation")).lower()[:64]
+    l1_score = _safe_float(req.get("l1_fused_score", 0), default=0.0, lo=0.0, hi=100.0)
+
+    raw_session_ctx = req.get("session_ctx")
+    if raw_session_ctx is None:
+      session_ctx: dict[str, Any] = {}
+    elif isinstance(raw_session_ctx, dict):
+      session_ctx = raw_session_ctx
+    else:
+      raise ValueError("session_ctx must be a JSON object")
+
+    raw_candidates = req.get("candidates")
+    if raw_candidates is None:
+      candidates: list[Any] = []
+    elif isinstance(raw_candidates, list):
+      candidates = raw_candidates[:_MAX_CANDIDATES]
+    else:
+      raise ValueError("candidates must be a JSON array")
+
+    probing_events = _safe_int(session_ctx.get("probing_events_60s", 0))
+    error_oracle_count = _safe_int(session_ctx.get("error_oracle_count", 0))
+    id_enum_velocity = _safe_int(session_ctx.get("id_enum_velocity", 0))
 
     # Start with calibrated prior from L1 fused score (centered around 50)
     logit = -2.2 + (l1_score - 45.0) * 0.045
-    if int(session_ctx.get("probing_events_60s", 0)) >= 3:
+    if probing_events >= 3:
       logit += 1.1
-    if int(session_ctx.get("error_oracle_count", 0)) >= 2:
+    if error_oracle_count >= 2:
       logit += 0.9
-    if int(session_ctx.get("id_enum_velocity", 0)) >= 20:
+    if id_enum_velocity >= 20:
       logit += 1.4
 
     patterns = (
@@ -82,9 +139,11 @@ class DualHeadL2Scorer:
 
     matched_label = "benign_gray_zone"
     for cand in candidates:
-      text = str(cand.get("canonical_value", ""))
-      evasion = int(cand.get("evasion_layers", 0))
-      syntax_ctx = int(cand.get("syntax_context", 0))
+      if not isinstance(cand, dict):
+        raise ValueError("each candidate must be a JSON object")
+      text = str(cand.get("canonical_value", ""))[:_MAX_CANDIDATE_TEXT_LEN]
+      evasion = _safe_int(cand.get("evasion_layers", 0), lo=0, hi=16)
+      syntax_ctx = _safe_int(cand.get("syntax_context", 0), lo=0, hi=16)
       if evasion >= 2:
         logit += 0.9 * min(evasion, 4)
       if syntax_ctx == 1:  # SuspiciousExpr
@@ -114,7 +173,7 @@ class DualHeadL2Scorer:
 
     if prob >= self.block_threshold:
       action = "BLOCK"
-    elif prob >= 0.55 and int(session_ctx.get("probing_events_60s", 0)) >= 2:
+    elif prob >= 0.55 and probing_events >= 2:
       action = "CHALLENGE"
     else:
       action = "ALLOW"
@@ -131,6 +190,10 @@ class DualHeadL2Scorer:
 
 def make_handler(scorer: DualHeadL2Scorer):
   class Handler(BaseHTTPRequestHandler):
+    def setup(self) -> None:
+      self.request.settimeout(_SOCKET_TIMEOUT_SEC)
+      super().setup()
+
     def log_message(self, fmt: str, *args: Any) -> None:
       return  # Keep stdout clean for structured telemetry
 
@@ -149,18 +212,26 @@ def make_handler(scorer: DualHeadL2Scorer):
       if self.path != "/v1/inspect":
         self.send_error(404)
         return
-      length = int(self.headers.get("Content-Length", "0"))
-      if length <= 0 or length > 65536:
-        self.send_error(400)
-        return
-      raw = self.rfile.read(length)
       try:
-        req = json.loads(raw.decode("utf-8"))
-      except Exception:
+        length = int(self.headers.get("Content-Length", "0"))
+      except ValueError:
         self.send_error(400)
         return
-      resp = scorer.inspect(req)
-      body = json.dumps(resp).encode("utf-8")
+      if length <= 0 or length > _MAX_BODY_BYTES:
+        self.send_error(400)
+        return
+      try:
+        raw = self.rfile.read(length)
+      except TimeoutError:
+        self.send_error(408)
+        return
+      try:
+        req = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json)
+        resp = scorer.inspect(req)
+        body = json.dumps(resp, allow_nan=False).encode("utf-8")
+      except (UnicodeDecodeError, ValueError, TypeError):
+        self.send_error(400)
+        return
       self.send_response(200)
       self.send_header("Content-Type", "application/json")
       self.send_header("Content-Length", str(len(body)))
