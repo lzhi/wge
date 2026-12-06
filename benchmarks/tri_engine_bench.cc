@@ -369,6 +369,17 @@ int main(int argc, char** argv) {
               << "session_4t_read_heavy"
               << " iters=" << std::setw(8) << total_ops << " ns_op=" << std::setw(10) << ns_per_op
               << " ops_s=" << std::setprecision(0) << ops_per_sec << "\n";
+
+    std::string huge_cookie(1048576, 'C');
+    huge_cookie.replace(0, 16, "session_cookie_=");
+    huge_cookie.replace(huge_cookie.size() - 16, 16, "_tail_sig_998877");
+    (void)tracker.recordObjectAccess(huge_cookie, 0x9999ULL, 1, base_now);
+    runBench("session_1mb_key", scaled(50000), [&](uint64_t i) -> uint64_t {
+      if ((i & 7u) == 0) {
+        return tracker.recordObjectAccess(huge_cookie, 0x9999ULL, i, base_now).id_enum_velocity;
+      }
+      return tracker.snapshot(huge_cookie, base_now).id_enum_velocity;
+    });
   }
 
   return (g_sink == 0xFFFFFFFFFFFFFFFFULL) ? 1 : 0;

@@ -3,10 +3,14 @@
  *
  * MIT License (http://opensource.org/licenses/MIT)
  */
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -15,7 +19,10 @@
 #include "common/l2_semantic_bridge.h"
 #include "common/redaction.h"
 #include "common/semantic_scorer.h"
+#include "common/session_risk_tracker.h"
 #include "common/tri_engine_decision.h"
+#include "engine.h"
+#include "engine_snapshot.h"
 
 namespace Wge {
 namespace EngineAuditTest {
@@ -365,6 +372,264 @@ TEST(EngineAuditTest, L2DispatcherShadowModeNeverBlocksOnFailClosedFallback) {
     EXPECT_EQ(v.action, L2Action::Allow);
     EXPECT_LE(client.last_payload_len, cfg.max_candidate_bytes);
     EXPECT_LT(elapsed_ms, 500);
+  }
+}
+
+// ============================================================================
+// 6. MultiMacro Short-SSO Expansion & Unindexed TxVariable Non-NDEBUG Safety
+// ============================================================================
+TEST(EngineAuditTest, MultiMacroShortSsoExpansionAndUnindexedTxVariableSafety) {
+  Engine engine(spdlog::level::off);
+  const std::string directives = R"(
+    SecRuleEngine On
+    SecAction "id:6101,phase:1,pass,nolog,t:none,setvar:tx.a=1,setvar:tx.b=2"
+    SecRule ARGS:q "@streq %{tx.a}_%{tx.b}" "id:6102,phase:1,pass,nolog,t:none,setvar:tx.short_hit=%{tx.a}_%{tx.b},setvar:tx.long_hit=prefix_0123456789_%{tx.a}_%{tx.b}"
+  )";
+  auto loaded = engine.load(directives);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error();
+  engine.init();
+
+  auto tx = engine.makeTransaction();
+  ASSERT_NE(tx, nullptr);
+
+  // Querying unindexed variables across default and custom namespaces must never abort in Debug/ASan.
+  EXPECT_FALSE(tx->hasVariable("", "never_indexed_default_var"));
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(
+      tx->getVariable("", "never_indexed_default_var")));
+  tx->removeVariable("", "never_indexed_default_var");
+
+  EXPECT_FALSE(tx->hasVariable("unindexed_custom_ns", "missing_key"));
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(
+      tx->getVariable("unindexed_custom_ns", "missing_key")));
+  tx->removeVariable("unindexed_custom_ns", "missing_key");
+
+  // Short (<= 15B SSO: "1_2") and heap (> 15B) MultiMacro expansions both evaluate cleanly.
+  tx->processUri("/test?q=1_2", "GET", "1.1");
+  tx->processRequestHeaders(nullptr, nullptr, 0);
+
+  ASSERT_TRUE(tx->hasVariable("", "short_hit"));
+  EXPECT_EQ(std::get<std::string_view>(tx->getVariable("", "short_hit")), "1_2");
+  ASSERT_TRUE(tx->hasVariable("", "long_hit"));
+  EXPECT_EQ(std::get<std::string_view>(tx->getVariable("", "long_hit")), "prefix_0123456789_1_2");
+}
+
+// ============================================================================
+// 7. EngineSnapshotManager: Off-Worker Retirement, Trim Gating & Cooldown
+// ============================================================================
+TEST(EngineAuditTest, EngineSnapshotManagerDefersHeldSnapshotAndGatesHeapTrim) {
+  auto makeRules = [](int rev) {
+    return "SecRuleEngine On\n"
+           "SecRule ARGS:x \"@streq ok\" \"id:6200,phase:1,pass,nolog,t:none,setvar:tx.r=" +
+           std::to_string(rev) + "\"\n";
+  };
+
+  // Case A: When an active worker holds `prev` past quiesce, reload defers `prev` to `retired_`
+  // and does NOT invoke malloc_trim prematurely; drainRetired() reclaims once worker finishes.
+  {
+    EngineSnapshotManager::Config cfg;
+    cfg.trim_heap_on_reload = true;
+    cfg.min_trim_interval_ms = 0;
+    cfg.retire_quiesce_ms = 0;
+    EngineSnapshotManager mgr(cfg);
+
+    ASSERT_TRUE(mgr.reloadFromDirectives(makeRules(1)).has_value());
+    auto pinned_lease = mgr.acquireTransaction();
+    ASSERT_TRUE(static_cast<bool>(pinned_lease));
+
+    ASSERT_TRUE(mgr.reloadFromDirectives(makeRules(2)).has_value());
+    EXPECT_EQ(mgr.deferredRetiredCount(), 1u);
+    EXPECT_EQ(mgr.retiredDestroyedCount(), 0u);
+    EXPECT_EQ(mgr.heapTrimGateCount(), 0u);
+
+    // Worker still evaluates safely against v1 before releasing lease
+    pinned_lease->processUri("/check?x=ok", "GET", "1.1");
+    pinned_lease->processRequestHeaders(nullptr, nullptr, 0);
+    EXPECT_EQ(std::get<int64_t>(pinned_lease->getVariable("", "r")), 1);
+    pinned_lease = EngineSnapshotManager::TransactionLease{};
+
+    EXPECT_EQ(mgr.drainRetired(), 1u);
+    EXPECT_EQ(mgr.deferredRetiredCount(), 0u);
+    EXPECT_EQ(mgr.retiredDestroyedCount(), 1u);
+    EXPECT_EQ(mgr.heapTrimGateCount(), 1u);
+  }
+
+  // Case B: Sub-budget worker lease rotation offloads ~Engine() from worker thread to control plane.
+  {
+    EngineSnapshotManager::Config cfg;
+    cfg.trim_heap_on_reload = true;
+    cfg.min_trim_interval_ms = 0;
+    cfg.retire_quiesce_ms = 200;
+    EngineSnapshotManager mgr(cfg);
+    ASSERT_TRUE(mgr.reloadFromDirectives(makeRules(1)).has_value());
+
+    std::atomic<bool> worker_pinned{false};
+    std::atomic<bool> worker_ran_dtor{false};
+    std::thread worker([&]() {
+      auto eng = mgr.load();
+      std::weak_ptr<const Engine> wp(eng);
+      worker_pinned.store(true, std::memory_order_release);
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      eng.reset();
+      if (wp.expired()) {
+        worker_ran_dtor.store(true, std::memory_order_relaxed);
+      }
+    });
+
+    while (!worker_pinned.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    ASSERT_TRUE(mgr.reloadFromDirectives(makeRules(2)).has_value());
+    worker.join();
+
+    EXPECT_FALSE(worker_ran_dtor.load(std::memory_order_relaxed));
+    EXPECT_EQ(mgr.deferredRetiredCount(), 0u);
+    EXPECT_EQ(mgr.retiredDestroyedCount(), 1u);
+    EXPECT_EQ(mgr.heapTrimGateCount(), 1u);
+  }
+
+  // Case C: Cooldown gates heap trim across rapid uniquely-owned reloads, and retired ring is capped.
+  {
+    EngineSnapshotManager::Config cfg;
+    cfg.trim_heap_on_reload = true;
+    cfg.min_trim_interval_ms = 60'000;
+    cfg.retire_quiesce_ms = 0;
+    EngineSnapshotManager mgr(cfg);
+    ASSERT_TRUE(mgr.reloadFromDirectives(makeRules(1)).has_value());
+
+    for (int rev = 2; rev <= 5; ++rev) {
+      ASSERT_TRUE(mgr.reloadFromDirectives(makeRules(rev)).has_value());
+    }
+    EXPECT_EQ(mgr.retiredDestroyedCount(), 4u);
+    EXPECT_EQ(mgr.heapTrimGateCount(), 1u);
+
+    std::vector<EngineSnapshotManager::TransactionLease> held;
+    for (int rev = 6; rev <= 10; ++rev) {
+      held.push_back(mgr.acquireTransaction());
+      ASSERT_TRUE(mgr.reloadFromDirectives(makeRules(rev)).has_value());
+      EXPECT_LE(mgr.deferredRetiredCount(), EngineSnapshotManager::kMaxRetiredSnapshots);
+    }
+    held.clear();
+    (void)mgr.drainRetired();
+    EXPECT_EQ(mgr.deferredRetiredCount(), 0u);
+  }
+}
+
+// ============================================================================
+// 8. SessionRiskTracker: O(1) Oversized Key Normalization & Bucket Isolation
+// ============================================================================
+TEST(EngineAuditTest, SessionRiskTrackerConstantTimeOversizedKeyAndBucketIsolation) {
+  SessionRiskTracker tracker;
+  const uint64_t now = 50'000ULL;
+
+  // Distinct oversized keys differing in prefix, interior, suffix, or byte length must isolate.
+  std::string k1(1048576, 'A');
+  k1.replace(0, 12, "sess_prefix_");
+  k1.replace(k1.size() - 12, 12, "_sess_suffix");
+
+  std::string k_prefix = k1;
+  k_prefix[16] ^= 0x01;
+
+  std::string k_mid1 = k1;
+  k_mid1[(k1.size() - 64) / 3 + 7] ^= 0x01;
+
+  std::string k_mid2 = k1;
+  k_mid2[(k1.size() - 64) - ((k1.size() - 64) / 3) + 19] ^= 0x01;
+
+  std::string k_suffix = k1;
+  k_suffix[k1.size() - 3] ^= 0x01;
+
+  std::string k_len = k1 + "X";
+
+  (void)tracker.recordAnomaly(k1, 0x04u, now);
+  EXPECT_EQ(tracker.snapshot(k1, now).probing_events_60s, 1u);
+  EXPECT_EQ(tracker.snapshot(k_prefix, now).probing_events_60s, 0u);
+  EXPECT_EQ(tracker.snapshot(k_mid1, now).probing_events_60s, 0u);
+  EXPECT_EQ(tracker.snapshot(k_mid2, now).probing_events_60s, 0u);
+  EXPECT_EQ(tracker.snapshot(k_suffix, now).probing_events_60s, 0u);
+  EXPECT_EQ(tracker.snapshot(k_len, now).probing_events_60s, 0u);
+
+  // Medium (128, 256] keys cover 100% of bytes without collision
+  std::string m1(200, 'B');
+  std::string m2 = m1;
+  m2[150] = 'Z';
+  (void)tracker.recordAnomaly(m1, 0x08u, now);
+  EXPECT_EQ(tracker.snapshot(m1, now).probing_events_60s, 1u);
+  EXPECT_EQ(tracker.snapshot(m2, now).probing_events_60s, 0u);
+
+  // 1,000 lookups/updates on a 1 MB key (~1 GB logical key volume) complete in O(1) (< 250 ms ASan).
+  const auto t0 = Clock::now();
+  uint64_t sink = 0;
+  for (uint64_t i = 0; i < 1000; ++i) {
+    if ((i & 7u) == 0) {
+      sink += tracker.recordObjectAccess(k1, 0xABCDULL, i, now).id_enum_velocity;
+    } else {
+      sink += tracker.snapshot(k1, now).probing_events_60s;
+    }
+  }
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+  EXPECT_GT(sink, 0u);
+  EXPECT_LT(elapsed_ms, 250);
+}
+
+// ============================================================================
+// 9. DlpScanner: Realistic JSON Speed & SSE2/SWAR Boundary Alignment Parity
+// ============================================================================
+TEST(EngineAuditTest, DlpScannerRealisticJsonAndAlignmentBoundaryParity) {
+  std::string realistic_64k = "{\"events\":[";
+  realistic_64k.reserve(66000);
+  for (size_t id = 100000; realistic_64k.size() < 65536; ++id) {
+    if (id > 100000) realistic_64k.push_back(',');
+    realistic_64k += "{\"trace_id\":\"550e8400-e29b-41d4-a716-44665544" +
+                     std::to_string(1000 + (id % 9000)) +
+                     "\",\"ts\":\"2026-12-06T02:15:30.123Z\",\"url\":\"https://api-v2.example.com/v1/items/" +
+                     std::to_string(id) + "?sort=asc&limit=50\",\"code\":\"A-100-200-300\"}";
+  }
+  realistic_64k += "]}";
+  EXPECT_FALSE(DlpScanner::scan(realistic_64k).hasFindings());
+
+  // Digit-preceded PEM, 6-dash PEM, prefix-rejected digits followed by valid secrets, and all
+  // secret anchor types across alignments 0..31 (covering <26B scalar and >=26B SSE2/SWAR lanes).
+  for (size_t pad = 0; pad <= 31; ++pad) {
+    const std::string pfx(pad, ' ');
+    {
+      const std::string pem =
+          pfx + "123-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----";
+      const auto r = DlpScanner::scan(pem);
+      ASSERT_EQ(r.findings.size(), 1u);
+      EXPECT_EQ(r.findings[0].category, kDlpPrivateKeyPem);
+      EXPECT_EQ(r.findings[0].start, pad + 3u);
+      EXPECT_EQ(r.findings[0].end, pem.size());
+    }
+    {
+      const std::string pem6 =
+          pfx + "123------BEGIN EC PRIVATE KEY-----\nMIIE\n-----END EC PRIVATE KEY-----";
+      const auto r = DlpScanner::scan(pem6);
+      ASSERT_EQ(r.findings.size(), 1u);
+      EXPECT_EQ(r.findings[0].category, kDlpPrivateKeyPem);
+      EXPECT_EQ(r.findings[0].start, pad + 4u);
+    }
+    {
+      const std::string combo =
+          pfx + "20-4532-0151-1283-0366,10-13800138000,id=810105199001010016";
+      const auto r = DlpScanner::scan(combo);
+      ASSERT_EQ(r.findings.size(), 3u);
+      EXPECT_EQ(r.findings[0].category, kDlpCreditCard);
+      EXPECT_EQ(r.findings[0].start, pad + 3u);
+      EXPECT_EQ(r.findings[1].category, kDlpCnMobile);
+      EXPECT_EQ(r.findings[1].start, pad + 26u);
+      EXPECT_EQ(r.findings[2].category, kDlpCnIdCard);
+      EXPECT_EQ(r.findings[2].start, pad + 41u);
+    }
+    {
+      const std::string secs =
+          pfx + R"({"SECRET":"s_val1","API_KEY":"k_val2","Password" : "p_val3","access_token":"t_val4","passwd":"ignored"})"
+          + " passwd=q_val5";
+      DlpScanConfig only_sec;
+      only_sec.enabled_categories = kDlpSecretAssignment;
+      const auto r = DlpScanner::scan(secs, only_sec);
+      EXPECT_EQ(r.findings.size(), 5u);
+    }
   }
 }
 

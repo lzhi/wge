@@ -228,7 +228,14 @@ public:
     size_t i = 0;
 
 #if defined(__SSE2__) && !defined(WGE_FORCE_SWAR_FOR_TEST)
-    if (n >= 16) {
+    if (n >= 26) {
+      if ((kAnchorLut[static_cast<uint8_t>(p[0])] & anchor_mask) != 0) {
+        if (!maybeHandleAnchor(input, 0, en, st, emit)) {
+          return res;
+        }
+      }
+      i = 1;
+
       const __m128i v_dash = _mm_set1_epi8('-');
       const __m128i v_und = _mm_set1_epi8('_');
       const __m128i v_eq = _mm_set1_epi8('=');
@@ -239,18 +246,50 @@ public:
       const __m128i v_J = _mm_set1_epi8('J');
       const __m128i v_dsub = _mm_set1_epi8(static_cast<char>('1' - 128));
       const __m128i v_dcmp = _mm_set1_epi8(static_cast<char>(8 - 128));
+      const __m128i v_0_sub = _mm_set1_epi8(static_cast<char>('0' - 128));
+      const __m128i v_10_cmp = _mm_set1_epi8(static_cast<char>(10 - 128));
+      const __m128i v_0x20 = _mm_set1_epi8(0x20);
+      const __m128i v_a_sub = _mm_set1_epi8(static_cast<char>('a' - 128));
+      const __m128i v_26_cmp = _mm_set1_epi8(static_cast<char>(26 - 128));
 
       if ((en & kDlpAllMask) == kDlpAllMask) [[likely]] {
-        for (; i + 16 <= n; i += 16) {
+        for (; i + 25 <= n; i += 16) {
           const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-          const __m128i m1 = _mm_or_si128(
-              _mm_or_si128(_mm_cmpeq_epi8(v, v_dash), _mm_cmpeq_epi8(v, v_und)),
-              _mm_or_si128(_mm_cmpeq_epi8(v, v_eq), _mm_cmpeq_epi8(v, v_col)));
-          const __m128i m2 = _mm_or_si128(
-              _mm_or_si128(_mm_cmpeq_epi8(v, v_at), _mm_cmpeq_epi8(v, v_A)),
-              _mm_or_si128(_mm_cmpeq_epi8(v, v_L), _mm_cmpeq_epi8(v, v_J)));
-          const __m128i md = _mm_cmplt_epi8(_mm_sub_epi8(v, v_dsub), v_dcmp);
-          int mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m1, m2), md));
+          const __m128i vp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i - 1));
+          const __m128i v8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 8));
+          const __m128i v9 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 9));
+
+          const __m128i vp_dig = _mm_cmplt_epi8(_mm_sub_epi8(vp, v_0_sub), v_10_cmp);
+          const __m128i vp_alp =
+              _mm_cmplt_epi8(_mm_sub_epi8(_mm_or_si128(vp, v_0x20), v_a_sub), v_26_cmp);
+          const __m128i vp_alnum = _mm_or_si128(vp_dig, vp_alp);
+
+          // Every valid CnMobile (11d), CreditCard (>=13 chars, no adjacent separators), or
+          // CnIdCard (18d) has at least one ASCII digit at offset +8 or +9.
+          const __m128i v89_dig =
+              _mm_or_si128(_mm_cmplt_epi8(_mm_sub_epi8(v8, v_0_sub), v_10_cmp),
+                           _mm_cmplt_epi8(_mm_sub_epi8(v9, v_0_sub), v_10_cmp));
+          const __m128i md =
+              _mm_and_si128(_mm_cmplt_epi8(_mm_sub_epi8(v, v_dsub), v_dcmp), v89_dig);
+
+          // Digits '1'..'8', ':', 'A', and 'L' all require !isAlnum(prev).
+          const __m128i m_bnd = _mm_andnot_si128(
+              vp_alnum,
+              _mm_or_si128(_mm_or_si128(md, _mm_cmpeq_epi8(v, v_col)),
+                           _mm_or_si128(_mm_cmpeq_epi8(v, v_A), _mm_cmpeq_epi8(v, v_L))));
+
+          // '-', '_', and '=' never match immediately after a digit (PEM "--" handles digit-before-
+          // first-dash at the second dash via pem_pos = pos - 1).
+          const __m128i m_sym = _mm_andnot_si128(
+              vp_dig,
+              _mm_or_si128(_mm_cmpeq_epi8(v, v_dash),
+                           _mm_or_si128(_mm_cmpeq_epi8(v, v_und), _mm_cmpeq_epi8(v, v_eq))));
+
+          // 'J' ("eyJ") requires an alphabetic predecessor ('y').
+          const __m128i m_j_at = _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_J), vp_alp),
+                                              _mm_cmpeq_epi8(v, v_at));
+
+          int mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m_bnd, m_sym), m_j_at));
           while (mask != 0) {
             const int bit = std::countr_zero(static_cast<unsigned>(mask));
             mask &= (mask - 1);
@@ -270,20 +309,37 @@ public:
         const __m128i e_J = _mm_set1_epi8((anchor_mask & kAncJ) ? -1 : 0);
         const __m128i e_dig = _mm_set1_epi8((anchor_mask & kAncDigit) ? -1 : 0);
 
-        for (; i + 16 <= n; i += 16) {
+        for (; i + 25 <= n; i += 16) {
           const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-          const __m128i m1 = _mm_or_si128(
+          const __m128i vp = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i - 1));
+          const __m128i v8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 8));
+          const __m128i v9 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 9));
+
+          const __m128i vp_dig = _mm_cmplt_epi8(_mm_sub_epi8(vp, v_0_sub), v_10_cmp);
+          const __m128i vp_alp =
+              _mm_cmplt_epi8(_mm_sub_epi8(_mm_or_si128(vp, v_0x20), v_a_sub), v_26_cmp);
+          const __m128i vp_alnum = _mm_or_si128(vp_dig, vp_alp);
+          const __m128i v89_dig =
+              _mm_or_si128(_mm_cmplt_epi8(_mm_sub_epi8(v8, v_0_sub), v_10_cmp),
+                           _mm_cmplt_epi8(_mm_sub_epi8(v9, v_0_sub), v_10_cmp));
+
+          const __m128i md = _mm_and_si128(
+              _mm_and_si128(_mm_cmplt_epi8(_mm_sub_epi8(v, v_dsub), v_dcmp), v89_dig), e_dig);
+          const __m128i m_bnd = _mm_andnot_si128(
+              vp_alnum,
+              _mm_or_si128(_mm_or_si128(md, _mm_and_si128(_mm_cmpeq_epi8(v, v_col), e_col)),
+                           _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_A), e_A),
+                                        _mm_and_si128(_mm_cmpeq_epi8(v, v_L), e_L))));
+          const __m128i m_sym = _mm_andnot_si128(
+              vp_dig,
               _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_dash), e_dash),
-                           _mm_and_si128(_mm_cmpeq_epi8(v, v_und), e_und)),
-              _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_eq), e_eq),
-                           _mm_and_si128(_mm_cmpeq_epi8(v, v_col), e_col)));
-          const __m128i m2 = _mm_or_si128(
-              _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_at), e_at),
-                           _mm_and_si128(_mm_cmpeq_epi8(v, v_A), e_A)),
-              _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_L), e_L),
-                           _mm_and_si128(_mm_cmpeq_epi8(v, v_J), e_J)));
-          const __m128i md = _mm_and_si128(_mm_cmplt_epi8(_mm_sub_epi8(v, v_dsub), v_dcmp), e_dig);
-          int mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m1, m2), md));
+                           _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_und), e_und),
+                                        _mm_and_si128(_mm_cmpeq_epi8(v, v_eq), e_eq))));
+          const __m128i m_j_at = _mm_or_si128(
+              _mm_and_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_J), e_J), vp_alp),
+              _mm_and_si128(_mm_cmpeq_epi8(v, v_at), e_at));
+
+          int mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m_bnd, m_sym), m_j_at));
           while (mask != 0) {
             const int bit = std::countr_zero(static_cast<unsigned>(mask));
             mask &= (mask - 1);
@@ -583,6 +639,28 @@ private:
     return false;
   }
 
+  static constexpr std::array<uint8_t, 256> kCardSpanLut = []() constexpr {
+    std::array<uint8_t, 256> t{};
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<size_t>(c)] = 1;
+    t[static_cast<uint8_t>('-')] = 1;
+    t[static_cast<uint8_t>(' ')] = 1;
+    return t;
+  }();
+
+  [[nodiscard]] static inline bool all8Digits(const char* s) noexcept {
+    uint64_t w = 0;
+    std::memcpy(&w, s, sizeof(w));
+    return ((w & 0xF0F0F0F0F0F0F0F0ULL) == 0x3030303030303030ULL) &&
+           (((w + 0x0606060606060606ULL) & 0xF0F0F0F0F0F0F0F0ULL) == 0x3030303030303030ULL);
+  }
+
+  [[nodiscard]] static inline bool all4Digits(const char* s) noexcept {
+    uint32_t w = 0;
+    std::memcpy(&w, s, sizeof(w));
+    return ((w & 0xF0F0F0F0U) == 0x30303030U) &&
+           (((w + 0x06060606U) & 0xF0F0F0F0U) == 0x30303030U);
+  }
+
   template <typename EmitFn>
   static inline bool maybeHandleAnchor(std::string_view input, size_t pos, uint32_t en,
                                        ScanState& st, EmitFn& emit) {
@@ -594,21 +672,39 @@ private:
       if (pos < st.num_skip || pos + 11 > n) return true;
       if (pos > 0 && isAlnumFast(p[pos - 1])) return true;
       if (c == '1') {
-        if (!isDigitFast(p[pos + 1]) || !isDigitFast(p[pos + 4]) || !isDigitFast(p[pos + 10])) {
+        // Only CnIdCard (11..15, 18 digits) and CnMobile (13..19, 11 digits) start with '1':
+        // both require 11 contiguous digits and never start with "10".
+        if (p[pos + 1] == '0' || !all8Digits(p + pos) || !all4Digits(p + pos + 7)) {
           return true;
         }
       } else if (c == '7' || c == '8') {
         if ((en & kDlpCnIdCard) == 0 || pos + 18 > n ||
-            (p[pos + 1] != '1' && p[pos + 1] != '2') || !isDigitFast(p[pos + 10])) {
+            (p[pos + 1] != '1' && (c != '8' || p[pos + 1] != '2')) || !all8Digits(p + pos) ||
+            !all8Digits(p + pos + 8) || !isDigitFast(p[pos + 16])) {
           return true;
         }
       } else {
+        // '2'..'6': only CnIdCard (18 digits) or CreditCard (13..19 digits + optional '-'/' ').
+        if (pos + 13 > n) return true;
         const char next1 = p[pos + 1];
+        if (c == '2' && (next1 == '0' || next1 == '8' || next1 == '9')) {
+          return true;
+        }
         if (!isDigitFast(next1) &&
             !((next1 == '-' || next1 == ' ') && isDigitFast(p[pos + 2]))) {
           return true;
         }
+        if ((kCardSpanLut[static_cast<uint8_t>(p[pos + 2])] &
+             kCardSpanLut[static_cast<uint8_t>(p[pos + 3])] &
+             kCardSpanLut[static_cast<uint8_t>(p[pos + 6])] &
+             kCardSpanLut[static_cast<uint8_t>(p[pos + 9])] &
+             kCardSpanLut[static_cast<uint8_t>(p[pos + 12])]) == 0) {
+          return true;
+        }
         if (!isDigitFast(p[pos + 4]) && !isDigitFast(p[pos + 5])) {
+          return true;
+        }
+        if (!isDigitFast(p[pos + 12]) && (pos + 13 >= n || !isDigitFast(p[pos + 13]))) {
           return true;
         }
       }
@@ -622,13 +718,18 @@ private:
       if (p[pos - 1] == '"') {
         const unsigned char last_ch = static_cast<unsigned char>(p[pos - 2]) | 32u;
         if (last_ch == 't') {
-          if (p[pos - 8] != '"') return true;
+          if (p[pos - 8] != '"' || (static_cast<unsigned char>(p[pos - 7]) | 32u) != 's') {
+            return true;
+          }
         } else if (last_ch == 'y') {
-          if (pos < 9 || p[pos - 9] != '"') return true;
+          if (pos < 9 || p[pos - 9] != '"' || p[pos - 5] != '_') return true;
         } else if (last_ch == 'd') {
-          if (pos < 10 || p[pos - 10] != '"') return true;
+          if (pos < 10 || p[pos - 10] != '"' ||
+              (static_cast<unsigned char>(p[pos - 9]) | 32u) != 'p') {
+            return true;
+          }
         } else if (last_ch == 'n') {
-          if (pos < 14 || p[pos - 14] != '"') return true;
+          if (pos < 14 || p[pos - 14] != '"' || p[pos - 7] != '_') return true;
         } else {
           return true;
         }
@@ -639,9 +740,14 @@ private:
     }
 
     if (c == '-') {
-      const bool maybe_pem = (pos + 11 <= n && p[pos + 1] == '-');
-      const bool maybe_api =
-          (pos >= 2 && (p[pos - 1] == 'k' || p[pos - 1] == 'b' || p[pos - 1] == 'p'));
+      const size_t pem_pos =
+          (pos > 0 && p[pos - 1] == '-' && (pos + 5 >= n || p[pos + 5] != 'B')) ? (pos - 1) : pos;
+      const bool maybe_pem = (pem_pos >= st.pem_skip && pem_pos + 11 <= n &&
+                              p[pem_pos + 1] == '-' && p[pem_pos + 4] == '-' &&
+                              p[pem_pos + 5] == 'B');
+      const char prev = (pos >= 2) ? p[pos - 1] : '\0';
+      const bool maybe_api = (prev == 'k' && p[pos - 2] == 's') ||
+                             ((prev == 'b' || prev == 'p') && pos >= 4 && p[pos - 2] == 'x');
       if (!maybe_pem && !maybe_api) return true;
       return handleAnchorAt(input, pos, en, st, emit);
     }
@@ -649,31 +755,50 @@ private:
     if (c == 'A') {
       if (pos + 20 > n) return true;
       const char next1 = p[pos + 1];
-      if (next1 != 'K' && next1 != 'S' && next1 != 'I') return true;
+      const char next2 = p[pos + 2];
+      if (!(((next1 == 'K' || next1 == 'S') && next2 == 'I') || (next1 == 'I' && next2 == 'z'))) {
+        return true;
+      }
       return handleAnchorAt(input, pos, en, st, emit);
     }
 
     if (c == '=') {
       if (pos < st.sec_eq_skip || pos < 6) return true;
       const unsigned char last_ch = static_cast<unsigned char>(p[pos - 1]) | 32u;
-      if (last_ch != 't' && last_ch != 'd' && last_ch != 'y' && last_ch != 'n') return true;
+      if (last_ch == 't') {
+        if ((static_cast<unsigned char>(p[pos - 6]) | 32u) != 's') return true;
+      } else if (last_ch == 'd') {
+        if ((static_cast<unsigned char>(p[pos - 6]) | 32u) != 'p' &&
+            (pos < 8 || (static_cast<unsigned char>(p[pos - 8]) | 32u) != 'p')) {
+          return true;
+        }
+      } else if (last_ch == 'y') {
+        if (pos < 7 || p[pos - 4] != '_') return true;
+      } else if (last_ch == 'n') {
+        if (pos < 12 || p[pos - 6] != '_') return true;
+      } else {
+        return true;
+      }
       return handleAnchorAt(input, pos, en, st, emit);
     }
 
     if (c == '_') {
       if (pos < 3) return true;
       const char prev = p[pos - 1];
-      if (prev != 'p' && prev != 'o' && prev != 't') return true;
+      if (!(((prev == 'p' || prev == 'o') && p[pos - 2] == 'h') ||
+            (prev == 't' && pos >= 10 && p[pos - 2] == 'a' && p[pos - 4] == '_'))) {
+        return true;
+      }
       return handleAnchorAt(input, pos, en, st, emit);
     }
 
     if (c == 'L') {
-      if (pos + 16 > n || p[pos + 1] != 'T') return true;
+      if (pos < st.ali_skip || pos + 16 > n || p[pos + 1] != 'T' || p[pos + 2] != 'A') return true;
       return handleAnchorAt(input, pos, en, st, emit);
     }
 
     if (c == 'J') {
-      if (pos < 2 || p[pos - 1] != 'y' || p[pos - 2] != 'e') return true;
+      if (pos < 2 || pos - 2 < st.jwt_skip || p[pos - 1] != 'y' || p[pos - 2] != 'e') return true;
       return handleAnchorAt(input, pos, en, st, emit);
     }
 
@@ -862,17 +987,19 @@ private:
 
     case '-': {
       // 1. PEM Private Keys (`-----BEGIN ... PRIVATE KEY-----`)
-      if ((en & kDlpPrivateKeyPem) != 0 && pos >= st.pem_skip && pos + 11 <= n &&
-          p[pos + 1] == '-' && std::memcmp(p + pos, "-----BEGIN ", 11) == 0) {
+      const size_t pem_pos =
+          (pos > 0 && p[pos - 1] == '-' && (pos + 5 >= n || p[pos + 5] != 'B')) ? (pos - 1) : pos;
+      if ((en & kDlpPrivateKeyPem) != 0 && pem_pos >= st.pem_skip && pem_pos + 11 <= n &&
+          p[pem_pos + 1] == '-' && std::memcmp(p + pem_pos, "-----BEGIN ", 11) == 0) {
         // The header marker must start within 48 bytes of "-----BEGIN ", so only search that
         // window (48 + 16 bytes). An unbounded find() here made every "-----BEGIN " anchor rescan
         // to the end of the input: O(n^2) on adversarial bodies.
         constexpr size_t kPemHdrWindow = 48 + 16;
-        size_t hdr_end = input.substr(pos, kPemHdrWindow).find("PRIVATE KEY-----");
+        size_t hdr_end = input.substr(pem_pos, kPemHdrWindow).find("PRIVATE KEY-----");
         if (hdr_end != std::string_view::npos) {
-          hdr_end += pos;
+          hdr_end += pem_pos;
         }
-        if (hdr_end != std::string_view::npos && (hdr_end - pos) <= 48) {
+        if (hdr_end != std::string_view::npos && (hdr_end - pem_pos) <= 48) {
           size_t block_end = input.find("PRIVATE KEY-----", hdr_end + 16);
           if (block_end != std::string_view::npos) {
             block_end += 16;
@@ -894,9 +1021,9 @@ private:
             block_end = std::max(bp, std::min(n, hdr_end + 16));
           }
           st.pem_skip = block_end;
-          if (!emit(kDlpPrivateKeyPem, pos, block_end, 100, false)) return false;
+          if (!emit(kDlpPrivateKeyPem, pem_pos, block_end, 100, false)) return false;
         } else {
-          st.pem_skip = pos + 11;
+          st.pem_skip = pem_pos + 11;
         }
       }
 

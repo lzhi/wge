@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <list>
 #include <mutex>
@@ -50,8 +51,9 @@ struct SessionRiskTrackerConfig {
  * Production Envoy hardening:
  * - Zero heap allocations on cache hit & read-only snapshot() via transparent string_view lookup.
  * - Shared-lock (`std::shared_mutex`) fast path for concurrent `snapshot()` queries.
- * - Anti-DoS bounded key storage: keys > 128 bytes are hashed into a fixed 36-byte 128-bit digest
- *   on the stack so 1MB Cookie / Session-ID floods cannot OOM Envoy.
+ * - Anti-DoS O(1) bounded key normalization: keys > 128 bytes are hashed in constant time (bounded
+ *   prefix/interior/suffix 64B windows + total byte length) into a fixed 36-byte 128-bit digest on
+ *   the stack so multi-MB Cookie / Session-ID floods can neither OOM nor CPU-stall Envoy.
  * - Exact global `max_sessions_total` cap enforced across shards, reclaiming expired tail entries
  *   before evicting live sessions.
  */
@@ -251,6 +253,23 @@ private:
     return x ^ (x >> 31);
   }
 
+  [[nodiscard]] static uint64_t loadWord64(const char* p) noexcept {
+    uint64_t v = 0;
+    std::memcpy(&v, p, sizeof(v));
+    return v;
+  }
+
+  static void mixChunk64B(const char* p, uint64_t& h1, uint64_t& h2) noexcept {
+    for (size_t k = 0; k < 64; k += 16) {
+      const uint64_t w0 = loadWord64(p + k);
+      const uint64_t w1 = loadWord64(p + k + 8);
+      h1 = mix64(h1 ^ w0);
+      h2 = mix64(h2 ^ (w1 + 0x9E3779B97F4A7C15ULL));
+      h1 ^= (h2 >> 29);
+      h2 ^= (h1 >> 31);
+    }
+  }
+
   [[nodiscard]] static size_t hashKey(std::string_view key) noexcept {
     uint64_t h = 14695981039346656037ULL;
     for (char c : key) {
@@ -261,23 +280,43 @@ private:
   }
 
   /**
-   * Bound untrusted session keys to <= 128 bytes. Oversized keys are hashed into a 36-byte
+   * Bound untrusted session keys to <= 128 bytes in strictly O(1) time (at most 256 bytes /
+   * four 64B windows mixed with total byte length). Oversized keys are normalized into a 36-byte
    * stack-allocated 128-bit digest (`__h:<32 hex>`) with zero heap allocation.
    */
   [[nodiscard]] static std::string_view normalizeKey(std::string_view key,
                                                      char (&buf)[40]) noexcept {
-    if (key.size() <= kMaxRawKeyBytes) [[likely]] {
+    const size_t n = key.size();
+    if (n <= kMaxRawKeyBytes) [[likely]] {
       return key;
     }
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(key.size());
-    for (char c : key) {
-      const uint64_t b = static_cast<unsigned char>(c);
-      h1 = (h1 ^ b) * 1099511628211ULL;
-      h2 = (h2 ^ (b + 0x517CC1B727220A95ULL)) * 0x100000001B3ULL;
+
+    const char* const p = key.data();
+    uint64_t h1 = mix64(14695981039346656037ULL ^ static_cast<uint64_t>(n));
+    uint64_t h2 = mix64(0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(n) * 0x517CC1B727220A95ULL));
+
+    if (n <= 256) {
+      // Keys in (128, 256]: cover 100% of bytes using at most four 64B word chunks.
+      mixChunk64B(p, h1, h2);
+      mixChunk64B(p + 64, h1, h2);
+      if (n > 192) {
+        mixChunk64B(p + 128, h1, h2);
+      }
+      mixChunk64B(p + (n - 64), h1, h2);
+    } else {
+      // Keys > 256B: O(1) bounded 256B sample (64B prefix + 1/3 interior + 2/3 interior + 64B
+      // suffix + exact byte length) so multi-MB Cookie/Authorization headers cannot burn CPU.
+      const size_t span = n - 64;
+      const size_t w1 = span / 3;
+      const size_t w2 = span - w1;
+      mixChunk64B(p, h1, h2);
+      mixChunk64B(p + w1, h1, h2);
+      mixChunk64B(p + w2, h1, h2);
+      mixChunk64B(p + span, h1, h2);
     }
-    h1 = mix64(h1);
-    h2 = mix64(h2);
+
+    h1 = mix64(h1 ^ static_cast<uint64_t>(n));
+    h2 = mix64(h2 ^ h1);
 
     static constexpr char kHex[] = "0123456789abcdef";
     buf[0] = '_';
