@@ -55,11 +55,14 @@ public:
     const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
     const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
-    // Fast-path pre-gate: NoSQL operator injection requires `$` or `"script"` (ES painless)
+    // Fast-path pre-gate: NoSQL operator injection requires `$`, `"script"` (ES painless),
+    // or MongoDB JS call (`db.<col>.<op>(` / `this.<prop>.match(`).
     const bool has_dollar = (input.find('$') != std::string_view::npos);
     const bool has_quote = (input.find('"') != std::string_view::npos);
     const bool has_script_key = has_quote && detail::icontains(input, "\"script\"");
-    if (!has_dollar && !has_script_key) {
+    const bool has_dot_paren =
+        (input.find('.') != std::string_view::npos && input.find('(') != std::string_view::npos);
+    if (!has_dollar && !has_script_key && !has_dot_paren) {
       return verdict;
     }
 
@@ -69,7 +72,8 @@ public:
     bool confirmed = false;
 
     // 1 & 2. Single-pass case-insensitive MongoDB operator scan strictly in JSON key `"$op":`,
-    //        bracket query `[$op]`, or unquoted JS object `{ $op: ... }` positions.
+    //        bracket query `[$op]`, unquoted JS object `{ $op: ... }`, or brace-less `$where:`
+    //        JS execution operator injection (`true, $where: '1 == 1'`).
     if (has_dollar) {
       uint8_t op_hits = 0;
       size_t pos = 0;
@@ -80,17 +84,18 @@ public:
         }
         const size_t tok_len = end - pos;
         if (tok_len >= 3 && tok_len <= 12) {
+          const std::string_view op = input.substr(pos, tok_len);
+          const OpClass cls = classifyNoSqlOp(op);
           bool is_bracket = false;
-          if (isNoSqlKeyContext(input, pos, end, has_braces, is_bracket)) {
-            const std::string_view op = input.substr(pos, tok_len);
-            const OpClass cls = classifyNoSqlOp(op);
+          if (cls != OpClass::None &&
+              isNoSqlKeyContext(input, pos, end, has_braces, cls == OpClass::Exec, is_bracket)) {
             if (cls == OpClass::Exec) {
               verdict.dialect_mask |= kDialectMongoNoSql;
               verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(pos),
                               static_cast<uint32_t>(tok_len));
               score = std::max<uint8_t>(score, 95);
               confirmed = true;
-            } else if (cls == OpClass::Query) {
+            } else {
               ++op_hits;
               verdict.dialect_mask |= kDialectMongoNoSql;
               verdict.addFlag(is_bracket ? kNoSqlAstBracketOperator : kNoSqlAstJsonOperator,
@@ -103,6 +108,52 @@ public:
       if (op_hits > 0) {
         score = std::max<uint8_t>(score, op_hits >= 2 ? 92 : 86);
         confirmed = true;
+      }
+    }
+
+    // 2b. MongoDB server-side JS injection: `db.<col>.(insert|drop|find|remove|update|mapReduce)(`
+    //     or `$where` boolean predicate breakout `' && this.<prop>.match(/.../)`
+    if (!confirmed && has_dot_paren) {
+      auto ifindAscii = [](std::string_view hay, std::string_view needle) noexcept -> size_t {
+        if (needle.empty() || needle.size() > hay.size()) return std::string_view::npos;
+        for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
+          if (detail::istartsWith(hay.substr(i), needle)) return i;
+        }
+        return std::string_view::npos;
+      };
+      const size_t db_pos = ifindAscii(input, "db.");
+      if (db_pos != std::string_view::npos &&
+          (db_pos == 0 || !detail::isAsciiAlnum(input[db_pos - 1]))) {
+        size_t p = db_pos + 3;
+        while (p < input.size() && (detail::isAsciiAlnum(input[p]) || input[p] == '_')) ++p;
+        if (p > db_pos + 3 && p < input.size() && input[p] == '.') {
+          const std::string_view method = input.substr(p + 1);
+          if (detail::istartsWith(method, "insert(") || detail::istartsWith(method, "drop(") ||
+              detail::istartsWith(method, "mapreduce(") || detail::istartsWith(method, "remove(") ||
+              detail::istartsWith(method, "find(")) {
+            verdict.dialect_mask |= kDialectMongoNoSql;
+            verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(db_pos),
+                            static_cast<uint32_t>(std::min<size_t>(input.size() - db_pos, 32)));
+            score = std::max<uint8_t>(score, 92);
+            confirmed = true;
+          }
+        }
+      }
+      if (!confirmed &&
+          (input.find("&&") != std::string_view::npos ||
+           input.find("||") != std::string_view::npos)) {
+        const size_t th = ifindAscii(input, "this.");
+        if (th != std::string_view::npos &&
+            (th == 0 || !detail::isAsciiAlnum(input[th - 1]))) {
+          const size_t mp = ifindAscii(input.substr(th), ".match(/");
+          if (mp != std::string_view::npos && mp <= 32) {
+            verdict.dialect_mask |= kDialectMongoNoSql;
+            verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(th),
+                            static_cast<uint32_t>(mp + 8));
+            score = std::max<uint8_t>(score, 90);
+            confirmed = true;
+          }
+        }
       }
     }
 
@@ -168,6 +219,11 @@ private:
         return OpClass::Query;
       }
       break;
+    case 8:
+      if (detail::iequals(op, "$comment")) {
+        return OpClass::Query;
+      }
+      break;
     case 9:
       if (detail::iequals(op, "$function")) {
         return OpClass::Exec;
@@ -196,13 +252,14 @@ private:
 
   /**
    * Verifies `$op` at [pos, end) appears strictly as a JSON object key (`"$op" :`),
-   * HTTP query bracket key (`[$op]`), or unquoted JS object key (`{ $op: ... }`),
-   * preventing false positives on currency or prose.
+   * HTTP query bracket key (`[$op]`), or unquoted JS object key (`{ $op: ... }` or
+   * brace-less `$where: ...` / `, $comment: ...`), preventing false positives on currency or prose.
    */
   [[nodiscard]] static bool isNoSqlKeyContext(std::string_view input, size_t pos, size_t end,
-                                              bool has_braces, bool& out_is_bracket) noexcept {
+                                              bool has_braces, bool is_exec_op,
+                                              bool& out_is_bracket) noexcept {
     out_is_bracket = false;
-    // Form A: JSON key `"$ne" :` or `'$ne' :`
+    // Form A: JSON key `"$op" :` or `'$op' :`
     if (pos > 0 && end < input.size() &&
         ((input[pos - 1] == '"' && input[end] == '"') ||
          (input[pos - 1] == '\'' && input[end] == '\''))) {
@@ -217,10 +274,13 @@ private:
       out_is_bracket = true;
       return true;
     }
-    // Form C: Unquoted JS object literal `{ $ne: null, $gt: '' }`
-    if (has_braces && pos > 0 && end < input.size()) {
-      const char prev = input[pos - 1];
-      if (prev == '{' || prev == ',' || detail::isAsciiSpace(prev)) {
+    // Form C: Unquoted JS object literal `{ $ne: null }` OR brace-less JS exec operator `$where:`
+    const bool allow_unquoted = has_braces || is_exec_op ||
+                                (input.find('}') != std::string_view::npos);
+    if (allow_unquoted && end < input.size()) {
+      const bool valid_prev = (pos == 0) || input[pos - 1] == '{' || input[pos - 1] == ',' ||
+                              input[pos - 1] == ';' || detail::isAsciiSpace(input[pos - 1]);
+      if (valid_prev) {
         size_t p = end;
         while (p < input.size() && detail::isAsciiSpace(input[p])) ++p;
         if (p < input.size() && input[p] == ':') {

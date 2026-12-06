@@ -83,6 +83,9 @@ public:
   }
 
   [[nodiscard]] static bool mayMatchXss(const detail::FastByteMask& m) noexcept {
+    if (!m.isPureAscii()) {
+      return true;
+    }
     static const detail::FastByteMask kMask = []() {
       detail::FastByteMask b;
       for (char c : std::string_view("<>\"'=:(`$")) {
@@ -90,7 +93,12 @@ public:
       }
       return b;
     }();
-    return m.intersects(kMask);
+    if (m.intersects(kMask)) {
+      return true;
+    }
+    // UTF-7 `<tag` (`+ADw-tag` or `ADw-tag` after `+`->space canonicalization)
+    return m.test('-') && (m.test('a') || m.test('A')) && (m.test('d') || m.test('D')) &&
+           (m.test('w') || m.test('W'));
   }
 
   [[nodiscard]] static bool mayMatchShell(const detail::FastByteMask& m) noexcept {
@@ -101,7 +109,12 @@ public:
       }
       return b;
     }();
-    return m.intersects(kMask);
+    if (m.intersects(kMask)) {
+      return true;
+    }
+    // Windows cmd.exe batch FOR/IF & PowerShell path triggers require whitespace + (`%`&`(` or `=` or `\`)
+    return (m.test(' ') || m.test('\t')) &&
+           ((m.test('%') && m.test('(')) || m.test('=') || m.test('\\'));
   }
 
   [[nodiscard]] static bool mayMatchTemplate(const detail::FastByteMask& m) noexcept {
@@ -133,7 +146,7 @@ public:
       b.set('\'');
       return b;
     }();
-    return m.intersects(kMask);
+    return m.intersects(kMask) || (m.test('.') && m.test('('));
   }
 
   [[nodiscard]] static bool mayMatchXxe(const detail::FastByteMask& m) noexcept {

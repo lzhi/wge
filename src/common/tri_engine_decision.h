@@ -181,6 +181,55 @@ public:
         }
       };
 
+      auto suppressProseLoopbackSsrf = [](std::string_view text, Syntax::SyntaxVerdict& v) noexcept {
+        if (v.lang != Syntax::SyntaxLang::SsrfUrl || !v.isBreakout() || v.evasion_depth > 0) {
+          return;
+        }
+        // NEVER relax Cloud IMDS, dangerous non-HTTP schemes, obfuscated IPs, IPv6 internal,
+        // userinfo confusion, or internal/rebind hostnames even inside prose/prompts.
+        // Only plain un-obfuscated IPv4 private/loopback literals embedded in prose may relax.
+        if (v.ast_flags != Syntax::kSsrfAstPrivateOrLoopbackIp) {
+          return;
+        }
+        // Only relax plain loopback/RFC1918 URLs embedded inside multi-word natural-language prose
+        // (never standalone URLs, query parameters `url=http://...`, JSON, or XML).
+        const size_t sep = text.find("://");
+        if (sep == std::string_view::npos || sep < 5) {
+          return;
+        }
+        const char first = text[0];
+        if (first == '{' || first == '[' || first == '<' || first == '"' || first == '\'') {
+          return;
+        }
+        size_t scheme_start = sep;
+        while (scheme_start > 0 && Syntax::detail::isAsciiAlpha(text[scheme_start - 1])) {
+          --scheme_start;
+        }
+        if (scheme_start == 0 || !Syntax::detail::isAsciiSpace(text[scheme_start - 1])) {
+          return;
+        }
+        size_t url_end = sep + 3;
+        while (url_end < text.size() && !Syntax::detail::isAsciiSpace(text[url_end])) {
+          ++url_end;
+        }
+        if (url_end >= text.size()) {
+          return;
+        }
+        uint32_t spaces = 0;
+        for (char c : text) {
+          if (c == ' ' || c == '\t' || c == '\n') {
+            if (++spaces >= 4) break;
+          }
+        }
+        if (spaces < 4) {
+          return;
+        }
+        v.context = Syntax::ExecutionContext::PureData;
+        v.confidence = 0;
+        v.ast_flags = 0;
+        v.evidence_count = 0;
+      };
+
       if (in.preferred_lang != Syntax::SyntaxLang::Any) {
         if (is_code_or_prompt) {
           out.reason_flags |= kReasonPromptMcpDomain;
@@ -194,9 +243,12 @@ public:
         out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
             raw_bounded, target, clamped_layers, raw_mask, target_mask,
             Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, &ext_cache);
-        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+        Syntax::SyntaxVerdict ssrf_v = Syntax::SyntaxEngine::analyzePreCanonicalized(
             raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::SsrfUrl,
-            eff_syntax_cfg, &ext_cache));
+            eff_syntax_cfg, &ext_cache);
+        suppressProseLoopbackSsrf(target, ssrf_v);
+        if (ext_cache.has_ssrf) ext_cache.ssrf = ssrf_v;
+        pickSyntax(ssrf_v);
       } else if (is_free_text) {
         // FreeText (comments/Markdown): evaluate XSS, SSTI, SSRF, and Prompt/MCP while keeping
         // noisy SQL/Shell prose suppressed.
@@ -206,9 +258,12 @@ public:
         pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
             raw_bounded, target, clamped_layers, raw_mask, target_mask,
             Syntax::SyntaxLang::Template, eff_syntax_cfg, &ext_cache));
-        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+        Syntax::SyntaxVerdict ssrf_v = Syntax::SyntaxEngine::analyzePreCanonicalized(
             raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::SsrfUrl,
-            eff_syntax_cfg, &ext_cache));
+            eff_syntax_cfg, &ext_cache);
+        suppressProseLoopbackSsrf(target, ssrf_v);
+        if (ext_cache.has_ssrf) ext_cache.ssrf = ssrf_v;
+        pickSyntax(ssrf_v);
         pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
             raw_bounded, target, clamped_layers, raw_mask, target_mask,
             Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, &ext_cache));
@@ -287,6 +342,14 @@ public:
     }
     if (rule_part >= 60 && l1_score >= 60) {
       combined = std::max<uint32_t>(combined, (rule_part + l1_score) / 2u + session_boost);
+    }
+
+    // PathTraversal (LFI) has no dedicated SyntaxEngine AST analyzer, so L1 SemanticScorer is its
+    // primary structural detector. In non-FreeText/non-CodeOrPrompt fields, promote high-confidence
+    // L1 PathTraversal (>= 80) directly so it is not suppressed to <= 20 by weight_l1_semantic.
+    if (!is_free_text && !is_code_or_prompt && out.semantic.path_traversal.score >= 80) {
+      combined = std::max<uint32_t>(
+          combined, static_cast<uint32_t>(out.semantic.path_traversal.score) + session_boost);
     }
 
     // 6. Anti-FP Suppression Invariant:
