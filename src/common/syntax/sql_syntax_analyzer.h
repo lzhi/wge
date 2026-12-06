@@ -900,7 +900,8 @@ private:
    */
   [[nodiscard]] static bool parseBooleanTautology(std::string_view input, const TokenStream& ts,
                                                   uint16_t& pos, uint8_t depth,
-                                                  uint8_t max_depth) noexcept {
+                                                  uint8_t max_depth,
+                                                  bool allow_ident_cmp = true) noexcept {
     if (pos >= ts.count || depth >= max_depth) {
       return false;
     }
@@ -922,7 +923,8 @@ private:
       if (inner < ts.count && ts.tokens[inner].kind == TokKind::KwSelect) {
         return true; // Subquery predicate: OR (SELECT ...)
       }
-      if (parseBooleanTautology(input, ts, inner, static_cast<uint8_t>(depth + 1), max_depth)) {
+      if (parseBooleanTautology(input, ts, inner, static_cast<uint8_t>(depth + 1), max_depth,
+                                allow_ident_cmp)) {
         pos = inner;
         return true;
       }
@@ -1016,10 +1018,16 @@ private:
           rhs = static_cast<uint16_t>(rhs + 1);
         }
       }
-      if (rhs < ts.count && (isLiteral(ts.tokens[rhs].kind) || lhs_is_const || lhs_is_func)) {
-        // Require at least one side to be a SQL literal or SQL function call so English
-        // `foo = bar` isn't over-eagerly flagged unless in broken-out quote context.
-        return isLiteral(ts.tokens[rhs].kind) || lhs_is_const || lhs_is_func;
+      if (rhs < ts.count) {
+        if (lhs_is_const || lhs_is_func) {
+          return true;
+        }
+        // Plain identifier compared against a literal (e.g. `y > 20` vs `' OR user='admin'`):
+        // require SQL breakout / clause / comment / leading numeric context so English/math prose
+        // like "if x < 10 and y > 20" is not falsely flagged as SQL tautology.
+        if (allow_ident_cmp && isLiteral(ts.tokens[rhs].kind)) {
+          return true;
+        }
       }
     } else if (op == TokKind::KwIs) {
       uint16_t rhs = static_cast<uint16_t>(cur + 1);
@@ -1127,7 +1135,11 @@ private:
           tok.kind == TokKind::KwXor || tok.kind == TokKind::OpConcat ||
           tok.kind == TokKind::OpLogicalAnd) {
         uint16_t pos = static_cast<uint16_t>(i + 1);
-        if (parseBooleanTautology(input, ts, pos, 0, cfg.max_recursion_depth)) {
+        const bool allow_ident_cmp =
+            quote_broken || has_eol_comment || has_sql_clause_kw || ts.evasion_depth > 0 ||
+            (i <= idx && (idx == 0 || ts.tokens[0].kind == TokKind::Number ||
+                          ts.tokens[0].kind == TokKind::HexLiteral));
+        if (parseBooleanTautology(input, ts, pos, 0, cfg.max_recursion_depth, allow_ident_cmp)) {
           verdict.addFlag(kSqlAstTautology, tok.offset, tok.length);
           uint8_t s = quote_broken ? 90 : 80;
           if (has_eol_comment || ts.evasion_depth > 0) s = std::min<uint8_t>(100, s + 8);

@@ -146,6 +146,7 @@ public:
 
     const Syntax::SyntaxConfig eff_syntax_cfg = Syntax::SyntaxEngine::normalizeConfig(cfg.syntax_cfg);
     Syntax::SyntaxExtCache ext_cache;
+    bool depth_limit_hit = false;
 
     if (!in.payload.empty()) {
       const std::string_view raw_bounded =
@@ -163,6 +164,7 @@ public:
         target = canon_holder.view();
         canon_layers = canon_holder.layers_decoded_;
         canon_flags = canon_holder.flags_;
+        depth_limit_hit = (canon_flags & kCanonicalizeFlagDepthLimitHit) != 0;
       }
 
       const uint8_t clamped_layers = static_cast<uint8_t>(std::min<uint32_t>(16u, canon_layers));
@@ -311,6 +313,13 @@ public:
     if (out.syntax.context == Syntax::ExecutionContext::SuspiciousExpr) {
       combined = std::max<uint32_t>(combined,
                                     static_cast<uint32_t>(out.syntax.confidence) + session_boost);
+    }
+
+    // Extreme recursive encoding (>5 nested layers hitting AutoCanonicalize depth cap) should never
+    // silently bypass as PassFast; escalate to Gray Zone (or promote with session boost).
+    if (depth_limit_hit) {
+      combined = std::max<uint32_t>(combined, static_cast<uint32_t>(cfg.gray_zone_low) + 15u +
+                                                  session_boost);
     }
 
     out.fused_score = static_cast<uint8_t>(std::min<uint32_t>(100u, combined));

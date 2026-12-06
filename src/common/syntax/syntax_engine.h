@@ -290,23 +290,27 @@ public:
       return attachEvasion(ProtocolAbuseSyntaxAnalyzer::analyze(target, eff_cfg));
     }
     case SyntaxLang::McpJsonRpc: {
-      SyntaxVerdict raw_v;
-      raw_v.lang = SyntaxLang::McpJsonRpc;
+      SyntaxVerdict v;
+      v.lang = SyntaxLang::McpJsonRpc;
       if (mayMatchMcp(raw_mask, raw_bounded.size())) {
-        raw_v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
+        v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
       }
-      if (ext_cache) {
-        ext_cache->has_mcp = true;
-        ext_cache->mcp = raw_v;
-      }
-      SyntaxVerdict v = raw_v;
       if (canon_layers > 0 && mayMatchMcp(target_mask, target.size())) {
         SyntaxVerdict v2 = McpSyntaxAnalyzer::analyze(target, eff_cfg);
         v2.evasion_depth =
             static_cast<uint8_t>(std::min<uint32_t>(16u, v2.evasion_depth + canon_layers));
-        if (v2.confidence > v.confidence) {
-          return v2;
+        if (v2.isBreakout() && v2.confidence < 100) {
+          v2.confidence =
+              static_cast<uint8_t>(std::min<uint32_t>(100u, v2.confidence + canon_layers * 2u));
         }
+        if (v2.confidence > v.confidence ||
+            (v2.confidence == v.confidence && v2.isBreakout() && !v.isBreakout())) {
+          v = v2;
+        }
+      }
+      if (ext_cache) {
+        ext_cache->has_mcp = true;
+        ext_cache->mcp = v;
       }
       return v;
     }
@@ -370,6 +374,22 @@ public:
         mcp_v.lang = SyntaxLang::McpJsonRpc;
         if (mayMatchMcp(raw_mask, raw_bounded.size())) {
           mcp_v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
+        }
+        if (canon_layers > 0 && mayMatchMcp(target_mask, target.size())) {
+          SyntaxVerdict decoded_mcp = McpSyntaxAnalyzer::analyze(target, eff_cfg);
+          decoded_mcp.evasion_depth = static_cast<uint8_t>(
+              std::min<uint32_t>(16u, decoded_mcp.evasion_depth + canon_layers));
+          if (decoded_mcp.isBreakout() && decoded_mcp.confidence < 100) {
+            decoded_mcp.confidence = static_cast<uint8_t>(
+                std::min<uint32_t>(100u, decoded_mcp.confidence + canon_layers * 2u));
+          }
+          if (decoded_mcp.confidence > mcp_v.confidence ||
+              (decoded_mcp.confidence == mcp_v.confidence && decoded_mcp.isBreakout() &&
+               !mcp_v.isBreakout())) {
+            mcp_v = decoded_mcp;
+          }
+        }
+        if (mcp_v.confidence > 0) {
           pick(mcp_v);
         }
         if (ext_cache) {

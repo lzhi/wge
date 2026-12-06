@@ -61,6 +61,7 @@ public:
     bool has_lt = false;
     bool has_quote = false;
     bool has_colon = false;
+    bool has_eq = false;
     bool has_js_sink_char = false;
     bool has_js_break_char = false;
     for (char c : input) {
@@ -75,6 +76,9 @@ public:
         break;
       case ':':
         has_colon = true;
+        break;
+      case '=':
+        has_eq = true;
         break;
       case '(':
       case '.':
@@ -109,12 +113,29 @@ public:
       scanAttrBreakout(input, verdict, score, confirmed);
     }
 
-    // Pass 3: Standalone dangerous URI scheme (e.g. redirect/href parameter value
-    // `java\tscript:alert(1)` or `data: text/html;base64,...`).
-    if (has_colon && checkDangerousUri(input, verdict)) {
-      verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
-      score = std::max<uint8_t>(score, 90);
-      confirmed = true;
+    // Pass 3: Standalone or query-param dangerous URI scheme (e.g. redirect/href parameter value
+    // `java\tscript:alert(1)`, `data: text/html;base64,...`, or `k=v&url=java\tscript:...`).
+    if (has_colon) {
+      bool uri_hit = checkDangerousUri(input, verdict);
+      if (!uri_hit && has_eq) {
+        size_t pos = 0;
+        for (int tries = 0; tries < 8; ++tries) {
+          const size_t eq = input.find('=', pos);
+          if (eq == std::string_view::npos || eq + 5 >= input.size()) {
+            break;
+          }
+          if (checkDangerousUri(input.substr(eq + 1), verdict)) {
+            uri_hit = true;
+            break;
+          }
+          pos = eq + 1;
+        }
+      }
+      if (uri_hit) {
+        verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
+        score = std::max<uint8_t>(score, 90);
+        confirmed = true;
+      }
     }
 
     // Pass 4: JS string/template-literal breakout + executable JS sink.

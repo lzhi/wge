@@ -43,7 +43,7 @@ enum CanonicalizeFlag : uint32_t {
 };
 
 struct CanonicalizeConfig {
-  uint32_t max_depth{3};
+  uint32_t max_depth{5};
   size_t max_output_bytes{65536};
   bool decode_plus_as_space{true};
   bool strip_null_bytes{true};
