@@ -61,6 +61,12 @@ message PayloadFingerprint {
   uint64 fnv1a_64_hash = 6;
 }
 
+message SessionRiskSnapshot {
+  uint32 probing_events_60s = 1;
+  uint32 error_oracle_count = 2;
+  uint32 id_enum_velocity = 3;
+}
+
 message EngineCrossMatrix {
   uint32 contract_verdict = 1;
   bool tier1_cve_hit = 2;
@@ -74,6 +80,17 @@ message EngineCrossMatrix {
   bool l2_called = 10;
   float l2_malicious_prob = 11;
   string l2_action = 12;
+  uint32 syntax_tokens_consumed = 13;
+  string l1_top_category = 14;
+  uint32 l1_sqli = 15;
+  uint32 l1_xss = 16;
+  uint32 l1_cmdi = 17;
+  uint32 l1_lfi = 18;
+  uint32 l1_ssti = 19;
+  uint32 l1_ssrf = 20;
+  uint32 l1_prompt = 21;
+  uint32 l1_mcp = 22;
+  string l2_model = 23;
 }
 
 message ExplainRecord {
@@ -109,4 +126,5 @@ message ExplainRecord {
   repeated string remediation_hint_codes = 27;
   repeated string redacted_categories = 28;
   uint32 total_eval_us = 29;
+  SessionRiskSnapshot session_snapshot = 30;
 }
