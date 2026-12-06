@@ -701,6 +701,10 @@ public:
         static_cast<int16_t>(static_cast<int>(d.fused_score) - static_cast<int>(tri_cfg.block_threshold));
 
     // 6. Atomic Evidence Particles (with redacted context snippets & CWE/OWASP/MITRE taxonomy)
+    // SECURITY INVARIANT: Redact the full canonical string ONCE BEFORE slicing ±24B context
+    // windows so secrets/PII straddling a window boundary can NEVER partially leak!
+    const std::string redacted_canonical = explain_detail::redactForExplain(
+        current, cfg.redact_sensitive_spans, 2048, rec.redacted, rec.redacted_categories);
     const ThreatTaxonomy tax = explain_detail::taxonomyForLang(d.syntax.lang);
     for (uint8_t i = 0; i < d.syntax.evidence_count && rec.evidence.size() < cfg.max_evidence_atoms;
          ++i) {
@@ -714,17 +718,15 @@ public:
       atom.canonical_length = ev.length;
       atom.taxonomy = tax;
 
-      // Context window: 24B before + match + 24B after, then DLP-redacted via RedactionPlan
       const size_t ctx_start = (ev.offset > 24) ? (ev.offset - 24) : 0;
-      const size_t ctx_end =
-          std::min<size_t>(current.size(), static_cast<size_t>(ev.offset) + ev.length + 24);
-      const std::string_view raw_snip =
-          (ctx_start < current.size() && ctx_end > ctx_start)
-              ? std::string_view(current).substr(ctx_start, ctx_end - ctx_start)
-              : std::string_view(current);
-      atom.snippet_redacted = explain_detail::redactForExplain(
-          raw_snip, cfg.redact_sensitive_spans, cfg.max_snippet_bytes, rec.redacted,
-          rec.redacted_categories);
+      const size_t ctx_end = std::min<size_t>(
+          redacted_canonical.size(), static_cast<size_t>(ev.offset) + ev.length + 24);
+      const std::string_view snip =
+          (ctx_start < redacted_canonical.size() && ctx_end > ctx_start)
+              ? std::string_view(redacted_canonical).substr(ctx_start, ctx_end - ctx_start)
+              : std::string_view(redacted_canonical);
+      atom.snippet_redacted =
+          std::string(snip.substr(0, std::min(snip.size(), cfg.max_snippet_bytes)));
       rec.evidence.push_back(std::move(atom));
     }
 
@@ -733,9 +735,8 @@ public:
       atom.source = LedgerSource::Tier2Rule;
       atom.rule_id = matched_rule_id;
       atom.signal_code = "rule.anomaly.hit";
-      atom.snippet_redacted = explain_detail::redactForExplain(
-          current, cfg.redact_sensitive_spans, cfg.max_snippet_bytes, rec.redacted,
-          rec.redacted_categories);
+      atom.snippet_redacted = std::string(
+          redacted_canonical.substr(0, std::min(redacted_canonical.size(), cfg.max_snippet_bytes)));
       rec.evidence.push_back(std::move(atom));
     }
 
