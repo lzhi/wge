@@ -407,6 +407,91 @@ TEST(AccuracyAuditTest, CmdiBraceGlobObfuscationAndShellSqlAntiFp) {
   }
 }
 
+// ============================================================================
+// 10. O(n) Worst-Case Adversarial Latency Bounds (8 KB Tri-Engine & 64 KB AST)
+// ============================================================================
+TEST(AccuracyAuditTest, AdversarialLinearTimePhpAndShellAstBounds) {
+  auto repeatTo = [](std::string_view unit, size_t target_bytes, std::string_view prefix = {},
+                     std::string_view suffix = {}) {
+    std::string out;
+    out.reserve(target_bytes + prefix.size() + suffix.size() + unit.size());
+    out += prefix;
+    while (out.size() + suffix.size() < target_bytes) {
+      out += unit;
+    }
+    out += suffix;
+    return out;
+  };
+
+  Syntax::SyntaxConfig cfg64;
+  cfg64.max_input_bytes = 65536;
+  cfg64.max_tokens = 65535;
+
+  struct AdvCase {
+    const char* name;
+    std::string_view unit;
+    std::string_view prefix;
+    std::string_view suffix;
+    bool is_shell;
+    bool expect_breakout;
+  };
+  const std::vector<AdvCase> cases = {
+      {"php_exec_flood", "exec(1)", "", "", false, false},
+      {"php_open_tag_flood", "<?a", "", "", false, false},
+      {"php_close_cmt_flood", "a*/(", "", ")", false, false},
+      {"php_lead_cmt_flood", "a*/(", "/*", ")", false, false},
+      {"php_lparen_flood", "(", "", ")", false, false},
+      {"php_dollar_call_flood", "$a(", "", "", false, false},
+      {"php_dollar_unclosed_cmt", "$a/*", "", "", false, false},
+      {"php_rbracket_lparen_flood", "a](", "", ")", false, false},
+      {"sh_echo_chain", ";echo a", "", "", true, false},
+      {"sh_find_chain", ";find a", "", "", true, false},
+      {"sh_type_chain", ";type a", "", "", true, false},
+      {"sh_id_chain", ";id", "", "", true, true},
+      {"sh_win_if_line", "if a ", "", "== 1", true, false},
+  };
+
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || !defined(NDEBUG)
+  constexpr int64_t kMaxTri8Us = 50000;
+  constexpr int64_t kMaxAst64Us = 80000;
+#else
+  constexpr int64_t kMaxTri8Us = 8000;
+  constexpr int64_t kMaxAst64Us = 12000;
+#endif
+
+  for (const auto& c : cases) {
+    const std::string s8 = repeatTo(c.unit, 8192, c.prefix, c.suffix);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto d8 = evalPayload(s8, FieldType::Any);
+    const auto dt8_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+    if (c.expect_breakout) {
+      EXPECT_EQ(d8.route, TriEngineRoute::BlockHighConfidence) << c.name;
+    } else {
+      EXPECT_NE(d8.route, TriEngineRoute::BlockHighConfidence) << c.name;
+    }
+    EXPECT_LT(dt8_us, kMaxTri8Us) << c.name << " 8KB Tri-Engine took " << dt8_us << " us";
+
+    const std::string s64 = repeatTo(c.unit, 65536, c.prefix, c.suffix);
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto v64 = c.is_shell ? Syntax::CmdSstiSyntaxAnalyzer::analyzeShell(s64, cfg64)
+                                : Syntax::DeserProtoSyntaxAnalyzer::analyze(s64, cfg64);
+    const auto dt64_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - t1)
+                             .count();
+    EXPECT_EQ(v64.isBreakout(), c.expect_breakout) << c.name;
+    EXPECT_LT(dt64_us, kMaxAst64Us) << c.name << " 64KB AST took " << dt64_us << " us";
+  }
+
+  // Positive sanity checks on multi-comment PHP & chained shell payloads after O(n) bounds
+  EXPECT_EQ(evalPayload("system/*a*//*b*/('id')").route, TriEngineRoute::BlockHighConfidence);
+  EXPECT_EQ(evalPayload(";echo a;echo '<?php' > drop.php").route,
+            TriEngineRoute::BlockHighConfidence);
+  EXPECT_EQ(evalPayload(";find a;find /etc -name shadow -exec cat {} \\;").route,
+            TriEngineRoute::BlockHighConfidence);
+}
+
 } // namespace
 } // namespace Common
 } // namespace Wge

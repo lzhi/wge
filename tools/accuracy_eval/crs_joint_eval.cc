@@ -36,7 +36,6 @@
 #include <thread>
 #include <vector>
 
-#include "common/explainability.h"
 #include "common/tri_engine_decision.h"
 #include "engine.h"
 #include "transaction.h"
@@ -44,6 +43,24 @@
 namespace {
 
 using namespace Wge::Common;
+
+constexpr uint8_t normalizeCrsAnomalyScore(int64_t raw_crs_score, int64_t crs_threshold = 5,
+                                           uint8_t wge_block_threshold = 70) noexcept {
+  if (raw_crs_score <= 0) {
+    return 0;
+  }
+  const int64_t eff_thresh = std::max<int64_t>(1, crs_threshold);
+  if (raw_crs_score < eff_thresh) {
+    const int64_t scaled =
+        (raw_crs_score * static_cast<int64_t>(wge_block_threshold)) / eff_thresh;
+    return static_cast<uint8_t>(
+        std::clamp<int64_t>(scaled, 1, static_cast<int64_t>(wge_block_threshold) - 1));
+  }
+  const int64_t base = std::min<int64_t>(100, static_cast<int64_t>(wge_block_threshold) + 5);
+  const int64_t extra = (raw_crs_score - eff_thresh) * 2;
+  return static_cast<uint8_t>(
+      std::clamp<int64_t>(base + extra, static_cast<int64_t>(wge_block_threshold), 100));
+}
 
 std::string unhex(std::string_view h) {
   std::string out;

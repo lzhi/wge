@@ -558,27 +558,45 @@ private:
     return false;
   }
 
-  [[nodiscard]] static size_t skipPhpWsAndComments(std::string_view s, size_t pos) noexcept {
+  struct PhpCommentMemo {
+    size_t unclosed_block_from{std::string_view::npos};
+    size_t no_nl_from{std::string_view::npos};
+  };
+
+  [[nodiscard]] static size_t skipPhpWsAndComments(std::string_view s, size_t pos,
+                                                   PhpCommentMemo& memo) noexcept {
     while (pos < s.size()) {
       if (detail::isAsciiSpace(s[pos])) {
         ++pos;
         continue;
       }
       if (pos + 1 < s.size() && s[pos] == '/' && s[pos + 1] == '*') {
+        if (pos >= memo.unclosed_block_from) return s.size();
         const size_t end = s.find("*/", pos + 2);
-        if (end == std::string_view::npos) return s.size();
+        if (end == std::string_view::npos) {
+          memo.unclosed_block_from = std::min(memo.unclosed_block_from, pos);
+          return s.size();
+        }
         pos = end + 2;
         continue;
       }
       if (pos + 1 < s.size() && s[pos] == '/' && s[pos + 1] == '/') {
+        if (pos >= memo.no_nl_from) return s.size();
         const size_t nl = s.find('\n', pos + 2);
-        if (nl == std::string_view::npos) return s.size();
+        if (nl == std::string_view::npos) {
+          memo.no_nl_from = std::min(memo.no_nl_from, pos);
+          return s.size();
+        }
         pos = nl + 1;
         continue;
       }
       if (s[pos] == '#') {
+        if (pos >= memo.no_nl_from) return s.size();
         const size_t nl = s.find('\n', pos + 1);
-        if (nl == std::string_view::npos) return s.size();
+        if (nl == std::string_view::npos) {
+          memo.no_nl_from = std::min(memo.no_nl_from, pos);
+          return s.size();
+        }
         pos = nl + 1;
         continue;
       }
@@ -594,6 +612,24 @@ private:
     // 1. PHP open tags: `<?php`, `<?=`, non-XML `<? ... ?>`, or BBCode `[/php]` / `[\php]`
     //    (Excludes `<?xml` XML declarations and Markdown `[PHP](https://...)` links!)
     if (has_lt) {
+      bool marker_init = false;
+      size_t last_php_body_marker = std::string_view::npos;
+      auto getLastPhpBodyMarker = [&]() noexcept -> size_t {
+        if (!marker_init) {
+          marker_init = true;
+          auto upd = [&](size_t idx) noexcept {
+            if (idx != std::string_view::npos &&
+                (last_php_body_marker == std::string_view::npos || idx > last_php_body_marker)) {
+              last_php_body_marker = idx;
+            }
+          };
+          upd(input.rfind("?>"));
+          upd(input.rfind('$'));
+          upd(input.rfind(';'));
+          upd(input.rfind('('));
+        }
+        return last_php_body_marker;
+      };
       size_t p = 0;
       while ((p = input.find("<?", p)) != std::string_view::npos) {
         const std::string_view rest = input.substr(p + 2);
@@ -605,10 +641,8 @@ private:
           return true;
         }
         if (!detail::istartsWith(rest, "xml")) {
-          if (rest.find("?>") != std::string_view::npos ||
-              rest.find('$') != std::string_view::npos ||
-              rest.find(';') != std::string_view::npos ||
-              rest.find('(') != std::string_view::npos) {
+          const size_t lm = getLastPhpBodyMarker();
+          if (lm != std::string_view::npos && lm >= p + 2) {
             return true;
           }
         }
@@ -636,9 +670,12 @@ private:
       }
     }
 
+    const size_t last_rparen = has_lparen ? input.rfind(')') : std::string_view::npos;
+
     // 3. PHP superglobals (`$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_SERVER`, `$_FILES`,
     //    `$_ENV`, `$_SESSION`, `$GLOBALS`, `$HTTP_RAW_POST_DATA`, `$HTTP_*_VARS`)
     if (has_dollar) {
+      PhpCommentMemo php_memo{};
       size_t dp = 0;
       while ((dp = input.find('$', dp)) != std::string_view::npos) {
         const std::string_view tail = input.substr(dp + 1);
@@ -666,27 +703,28 @@ private:
         }
         // PHP variable-function call: `$fn(...)`, `$$fn(...)`, `${'fn'}(...)`, `$a[0](...)`
         // (Excludes POSIX `$(...)` where `$` is immediately followed by `(`!)
-        if (has_lparen) {
+        if (last_rparen != std::string_view::npos && last_rparen > dp) {
           size_t vp = dp + 1;
           while (vp < input.size() && input[vp] == '$') ++vp;
           if (vp < input.size() && (detail::isAsciiAlpha(input[vp]) || input[vp] == '_')) {
             while (vp < input.size() && isIdentByte(input[vp])) ++vp;
             while (vp < input.size() && input[vp] == '[') {
-              const size_t rb = input.find(']', vp + 1);
-              if (rb == std::string_view::npos || rb - vp > 32) break;
-              vp = rb + 1;
+              const size_t win = std::min<size_t>(33, input.size() - (vp + 1));
+              const size_t rel = input.substr(vp + 1, win).find(']');
+              if (rel == std::string_view::npos) break;
+              vp = vp + 1 + rel + 1;
             }
-            const size_t after_ws = skipPhpWsAndComments(input, vp);
-            if (after_ws < input.size() && input[after_ws] == '(' &&
-                input.find(')', after_ws + 1) != std::string_view::npos) {
+            const size_t after_ws = skipPhpWsAndComments(input, vp, php_memo);
+            if (after_ws < input.size() && input[after_ws] == '(' && last_rparen > after_ws) {
               return true;
             }
           } else if (vp < input.size() && input[vp] == '{') {
-            const size_t rb = input.find('}', vp + 1);
-            if (rb != std::string_view::npos && rb - vp <= 64) {
-              const size_t after_ws = skipPhpWsAndComments(input, rb + 1);
-              if (after_ws < input.size() && input[after_ws] == '(' &&
-                  input.find(')', after_ws + 1) != std::string_view::npos) {
+            const size_t win = std::min<size_t>(65, input.size() - (vp + 1));
+            const size_t rel = input.substr(vp + 1, win).find('}');
+            if (rel != std::string_view::npos) {
+              const size_t rb = vp + 1 + rel;
+              const size_t after_ws = skipPhpWsAndComments(input, rb + 1, php_memo);
+              if (after_ws < input.size() && input[after_ws] == '(' && last_rparen > after_ws) {
                 return true;
               }
             }
@@ -698,11 +736,38 @@ private:
 
     // 4. PHP high-risk function calls & parenthesized/quoted callable evasion (`(system)('id')`,
     //    `'system'('id')`, `system/*...*/('id')`, `phpinfo()`, `base64_decode(...)`)
-    if (has_lparen) {
+    if (last_rparen != std::string_view::npos) {
+      bool semi_init = false;
+      size_t last_semi = std::string_view::npos;
+      auto hasSemiAfter = [&](size_t pos) noexcept -> bool {
+        if (!semi_init) {
+          semi_init = true;
+          last_semi = input.rfind(';');
+        }
+        return last_semi != std::string_view::npos && last_semi > pos;
+      };
+      int8_t looks_py_js = -1;
+      auto isPythonOrJs = [&]() noexcept -> bool {
+        if (looks_py_js < 0) {
+          const bool hit =
+              detail::icontains(input, "def ") || detail::icontains(input, "import ") ||
+              detail::icontains(input, "function ") || detail::icontains(input, "=>") ||
+              detail::icontains(input, "const ") || detail::icontains(input, "let ");
+          looks_py_js = hit ? 1 : 0;
+        }
+        return looks_py_js != 0;
+      };
+      size_t bc_cursor = 0;
+      size_t last_bc = std::string_view::npos;
+      size_t backtrack_budget = input.size();
+
       size_t lp = 0;
       while ((lp = input.find('(', lp)) != std::string_view::npos) {
+        if (lp >= last_rparen) {
+          break;
+        }
         // Backtrack over whitespace, PHP comments (`/*...*/`), closing quotes/parens/brackets
-        if (lp > 0 && input.find(')', lp + 1) != std::string_view::npos) {
+        if (lp > 0) {
           // Case A: Direct or comment-separated `<ident> [ws|/*...*/]* (`
           size_t fn_end = lp;
           bool had_php_comment_or_quote = false;
@@ -712,12 +777,36 @@ private:
               continue;
             }
             if (fn_end >= 4 && input[fn_end - 2] == '*' && input[fn_end - 1] == '/') {
-              const size_t cs = input.rfind("/*", fn_end - 2);
-              if (cs != std::string_view::npos) {
+              while (bc_cursor + 1 < lp) {
+                if (input[bc_cursor] == '/' && input[bc_cursor + 1] == '*') {
+                  last_bc = bc_cursor;
+                }
+                ++bc_cursor;
+              }
+              if (last_bc == std::string_view::npos) {
+                break;
+              }
+              if (last_bc <= fn_end - 2) {
+                fn_end = last_bc;
+                had_php_comment_or_quote = true;
+                continue;
+              }
+              if (backtrack_budget == 0) {
+                break;
+              }
+              const size_t win_start =
+                  (fn_end > backtrack_budget) ? (fn_end - backtrack_budget) : 0;
+              const size_t rel = input.substr(win_start, fn_end - win_start).rfind("/*");
+              if (rel != std::string_view::npos) {
+                const size_t cs = win_start + rel;
+                const size_t step = fn_end - cs;
+                backtrack_budget = (step < backtrack_budget) ? (backtrack_budget - step) : 0;
                 fn_end = cs;
                 had_php_comment_or_quote = true;
                 continue;
               }
+              backtrack_budget = 0;
+              break;
             }
             if (input[fn_end - 1] == '"' || input[fn_end - 1] == '\'' || input[fn_end - 1] == ')') {
               --fn_end;
@@ -730,37 +819,35 @@ private:
           while (fn_start > 0 && isIdentByte(input[fn_start - 1])) --fn_start;
           const std::string_view fn = input.substr(fn_start, fn_end - fn_start);
           const bool method_dot = (fn_start > 0 && input[fn_start - 1] == '.');
-          if (!fn.empty() && !method_dot) {
+          if (fn.size() >= 4 && fn.size() <= 17 && !method_dot) {
             const bool is_php_only_fn =
-                detail::iequals(fn, "phpinfo") || detail::iequals(fn, "shell_exec") ||
-                detail::iequals(fn, "passthru") || detail::iequals(fn, "proc_open") ||
-                detail::iequals(fn, "pcntl_exec") || detail::iequals(fn, "create_function") ||
-                detail::iequals(fn, "base64_decode") || detail::iequals(fn, "gzinflate") ||
-                detail::iequals(fn, "gzuncompress") || detail::iequals(fn, "gzdecode") ||
-                detail::iequals(fn, "str_rot13") || detail::iequals(fn, "file_get_contents") ||
-                detail::iequals(fn, "file_put_contents") || detail::iequals(fn, "highlight_file") ||
-                detail::iequals(fn, "show_source") || detail::iequals(fn, "readfile") ||
-                detail::iequals(fn, "assert_options") || detail::iequals(fn, "apache_setenv");
+                fn.size() >= 7 &&
+                (detail::iequals(fn, "phpinfo") || detail::iequals(fn, "shell_exec") ||
+                 detail::iequals(fn, "passthru") || detail::iequals(fn, "proc_open") ||
+                 detail::iequals(fn, "pcntl_exec") || detail::iequals(fn, "create_function") ||
+                 detail::iequals(fn, "base64_decode") || detail::iequals(fn, "gzinflate") ||
+                 detail::iequals(fn, "gzuncompress") || detail::iequals(fn, "gzdecode") ||
+                 detail::iequals(fn, "str_rot13") || detail::iequals(fn, "file_get_contents") ||
+                 detail::iequals(fn, "file_put_contents") || detail::iequals(fn, "highlight_file") ||
+                 detail::iequals(fn, "show_source") || detail::iequals(fn, "readfile") ||
+                 detail::iequals(fn, "assert_options") || detail::iequals(fn, "apache_setenv"));
             if (is_php_only_fn) {
               return true;
             }
             const bool is_exec_fn =
-                detail::iequals(fn, "system") || detail::iequals(fn, "exec") ||
-                detail::iequals(fn, "popen") || detail::iequals(fn, "eval") ||
-                detail::iequals(fn, "assert");
+                fn.size() <= 6 &&
+                (detail::iequals(fn, "system") || detail::iequals(fn, "exec") ||
+                 detail::iequals(fn, "popen") || detail::iequals(fn, "eval") ||
+                 detail::iequals(fn, "assert"));
             if (is_exec_fn) {
               // Require either PHP obfuscation (`(system)(...)`, `'system'(...)`, `system/**/(...)`)
               // or non-Python/non-JS single-expression context with `;` / `$` / string literal arg.
-              const bool looks_python_or_js =
-                  detail::icontains(input, "def ") || detail::icontains(input, "import ") ||
-                  detail::icontains(input, "function ") || detail::icontains(input, "=>") ||
-                  detail::icontains(input, "const ") || detail::icontains(input, "let ");
               if (had_php_comment_or_quote ||
-                  (!looks_python_or_js &&
-                   (has_dollar || input.find(';', lp) != std::string_view::npos ||
+                  (!isPythonOrJs() &&
+                   (has_dollar || hasSemiAfter(lp) ||
                     (lp + 1 < input.size() && (input[lp + 1] == '\'' || input[lp + 1] == '"'))))) {
                 if (!detail::iequals(fn, "eval") || had_php_comment_or_quote || has_dollar ||
-                    input.find(';', lp) != std::string_view::npos) {
+                    hasSemiAfter(lp)) {
                   return true;
                 }
               }
@@ -769,19 +856,25 @@ private:
           // Case B: PHP array/expression callable evasion `(['system'])[0]('uname')` or `['system'][0]('id')`
           // Must have `[<short_idx>](` immediately preceded by `)` or `]`, never Markdown `[text](url)`.
           if (lp >= 6 && input[lp - 1] == ']') {
-            const size_t lb = input.rfind('[', lp - 1);
-            if (lb != std::string_view::npos && lb > 0 && (lp - 1 - lb) <= 16) {
-              size_t pre = lb;
-              while (pre > 0 && detail::isAsciiSpace(input[pre - 1])) --pre;
-              if (pre > 0 && (input[pre - 1] == ')' || input[pre - 1] == ']')) {
-                const size_t win_start = pre > 64 ? pre - 64 : 0;
-                const std::string_view expr_win = input.substr(win_start, pre - win_start);
-                if ((expr_win.find('\'') != std::string_view::npos ||
-                     expr_win.find('"') != std::string_view::npos) &&
-                    (detail::icontains(expr_win, "system") || detail::icontains(expr_win, "exec") ||
-                     detail::icontains(expr_win, "passthru") ||
-                     detail::icontains(expr_win, "popen"))) {
-                  return true;
+            const size_t lb_search_start = (lp - 1 > 17) ? (lp - 1 - 17) : 0;
+            const size_t lb_rel =
+                input.substr(lb_search_start, (lp - 1) - lb_search_start).rfind('[');
+            if (lb_rel != std::string_view::npos) {
+              const size_t lb = lb_search_start + lb_rel;
+              if (lb > 0 && (lp - 1 - lb) <= 16) {
+                size_t pre = lb;
+                while (pre > 0 && detail::isAsciiSpace(input[pre - 1])) --pre;
+                if (pre > 0 && (input[pre - 1] == ')' || input[pre - 1] == ']')) {
+                  const size_t win_start = pre > 64 ? pre - 64 : 0;
+                  const std::string_view expr_win = input.substr(win_start, pre - win_start);
+                  if ((expr_win.find('\'') != std::string_view::npos ||
+                       expr_win.find('"') != std::string_view::npos) &&
+                      (detail::icontains(expr_win, "system") ||
+                       detail::icontains(expr_win, "exec") ||
+                       detail::icontains(expr_win, "passthru") ||
+                       detail::icontains(expr_win, "popen"))) {
+                    return true;
+                  }
                 }
               }
             }
