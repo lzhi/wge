@@ -726,7 +726,7 @@ public:
     const uint8_t effective_l1_score =
         (in.field_type == FieldType::FreeText)
             ? std::max({d.semantic.xss.score, d.semantic.ssrf.score, d.semantic.ssti.score,
-                        d.semantic.prompt_injection.score})
+                        d.semantic.prompt_injection.score, d.semantic.mcp_tool_abuse.score})
             : d.semantic.max_score;
     if (effective_l1_score > 0) {
       const int16_t delta =
