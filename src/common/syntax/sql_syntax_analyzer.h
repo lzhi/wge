@@ -121,7 +121,7 @@ public:
   struct TokenStream {
     std::array<Token, 256> tokens{};
     uint16_t count{0};
-    uint16_t dialect_mask{kDialectAnsiSql};
+    uint32_t dialect_mask{kDialectAnsiSql};
     uint8_t evasion_depth{0};
     uint32_t lex_flags{kSqlAstNone};
     bool truncated{false};
@@ -140,8 +140,8 @@ public:
       return best;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
     // Ultra-fast benign pre-gate: if no SQL structural/operator byte and no keyword trigger, bail.
     if (!hasSqlTrigger(input)) {
@@ -151,37 +151,55 @@ public:
     // Mode 1: Direct / unquoted numeric or identifier context.
     evaluateContext(input, 0, false, false, cfg, best);
 
-    // Mode 2: Single-quoted host string breakout.
-    // Find the first unescaped single quote that could close a host '...' literal.
-    if (const size_t sq = findBreakoutQuote(input, '\''); sq != std::string_view::npos) {
-      SyntaxVerdict v;
-      v.lang = SyntaxLang::Sql;
-      evaluateContext(input, sq + 1, true, false, cfg, v);
-      if (v.confidence > best.confidence ||
-          (v.confidence == best.confidence && v.isBreakout() && !best.isBreakout())) {
-        best = v;
+    // Mode 2: Single-quoted host string breakout (supports multiple quotes / prior contractions).
+    {
+      std::array<size_t, 4> quotes{};
+      const size_t qcount = findBreakoutQuotes(input, '\'', quotes);
+      for (size_t qi = 0; qi < qcount; ++qi) {
+        SyntaxVerdict v;
+        v.lang = SyntaxLang::Sql;
+        evaluateContext(input, quotes[qi] + 1, true, false, cfg, v);
+        if (v.confidence > best.confidence ||
+            (v.confidence == best.confidence && v.isBreakout() && !best.isBreakout())) {
+          best = v;
+          if (best.confidence >= 98 && best.isBreakout()) {
+            break;
+          }
+        }
       }
     }
 
-    // Mode 3: Double-quoted host string breakout.
-    if (const size_t dq = findBreakoutQuote(input, '"'); dq != std::string_view::npos) {
-      SyntaxVerdict v;
-      v.lang = SyntaxLang::Sql;
-      evaluateContext(input, dq + 1, true, false, cfg, v);
-      if (v.confidence > best.confidence ||
-          (v.confidence == best.confidence && v.isBreakout() && !best.isBreakout())) {
-        best = v;
+    // Mode 3: Double-quoted host string breakout (supports multiple quotes).
+    {
+      std::array<size_t, 4> quotes{};
+      const size_t qcount = findBreakoutQuotes(input, '"', quotes);
+      for (size_t qi = 0; qi < qcount; ++qi) {
+        SyntaxVerdict v;
+        v.lang = SyntaxLang::Sql;
+        evaluateContext(input, quotes[qi] + 1, true, false, cfg, v);
+        if (v.confidence > best.confidence ||
+            (v.confidence == best.confidence && v.isBreakout() && !best.isBreakout())) {
+          best = v;
+          if (best.confidence >= 98 && best.isBreakout()) {
+            break;
+          }
+        }
       }
     }
 
     // Mode 4: PostgreSQL dollar-quoted breakout ($$...$$ or $tag$...$tag$).
-    if (const size_t dd = input.find("$$"); dd != std::string_view::npos) {
-      SyntaxVerdict v;
-      v.lang = SyntaxLang::Sql;
-      v.dialect_mask |= kDialectPostgres;
-      evaluateContext(input, dd + 2, true, true, cfg, v);
-      if (v.confidence > best.confidence) {
-        best = v;
+    {
+      size_t tag_start = 0;
+      const size_t dd_end = findDollarQuoteEnd(input, tag_start);
+      if (dd_end != std::string_view::npos) {
+        SyntaxVerdict v;
+        v.lang = SyntaxLang::Sql;
+        v.dialect_mask |= kDialectPostgres;
+        evaluateContext(input, dd_end, true, true, cfg, v);
+        if (v.confidence > best.confidence ||
+            (v.confidence == best.confidence && v.isBreakout() && !best.isBreakout())) {
+          best = v;
+        }
       }
     }
 
@@ -201,8 +219,8 @@ public:
       return verdict;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
     TokenStream ts;
     tokenize(input, 0, cfg, ts);
     verdict.tokens_consumed = ts.count;
@@ -356,6 +374,7 @@ private:
   }
 
   [[nodiscard]] static bool hasSqlTrigger(std::string_view input) noexcept {
+    bool has_space = false;
     for (size_t i = 0; i < input.size(); ++i) {
       const char c = input[i];
       switch (c) {
@@ -377,9 +396,18 @@ private:
       case '/':
       case '-':
         return true;
+      case ' ':
+      case '\t':
+      case '\n':
+      case '\r':
+        has_space = true;
+        break;
       default:
         break;
       }
+    }
+    if (!has_space || input.size() < 6) {
+      return false;
     }
     // Check bare keyword attacks without punctuation (e.g. "1 union select 1")
     return detail::icontains(input, "union") || detail::icontains(input, "select") ||
@@ -387,17 +415,79 @@ private:
            detail::icontains(input, "having") || detail::icontains(input, "sleep");
   }
 
-  [[nodiscard]] static size_t findBreakoutQuote(std::string_view input, char q) noexcept {
+  [[nodiscard]] static size_t findBreakoutQuotes(std::string_view input, char q,
+                                                 std::array<size_t, 4>& out) noexcept {
+    size_t count = 0;
+    size_t first_quote = std::string_view::npos;
+    size_t last_quote = std::string_view::npos;
     for (size_t i = 0; i < input.size(); ++i) {
       if (input[i] == '\\' && i + 1 < input.size()) {
         ++i;
         continue;
       }
-      if (input[i] == q) {
-        // Check if doubled quote inside an already-escaped sequence; still a valid breakout point
-        // if followed by SQL syntax, so return first closing quote.
-        return i;
+      if (input[i] != q) {
+        continue;
       }
+      if (first_quote == std::string_view::npos) {
+        first_quote = i;
+      }
+      last_quote = i;
+      // Prioritize quotes followed by non-alpha (space/operator/comment/EOF) because
+      // contractions like O'Brien or don't have an ASCII letter immediately after the quote.
+      const bool plausible_breakout =
+          (i + 1 >= input.size()) || !detail::isAsciiAlpha(input[i + 1]);
+      if (plausible_breakout && count < out.size()) {
+        out[count++] = i;
+      }
+    }
+    if (count == 0 && first_quote != std::string_view::npos) {
+      out[count++] = first_quote;
+    }
+    if (last_quote != std::string_view::npos) {
+      bool seen = false;
+      for (size_t k = 0; k < count; ++k) {
+        if (out[k] == last_quote) {
+          seen = true;
+          break;
+        }
+      }
+      if (!seen) {
+        if (count < out.size()) {
+          out[count++] = last_quote;
+        } else {
+          out[out.size() - 1] = last_quote;
+        }
+      }
+    }
+    return count;
+  }
+
+  [[nodiscard]] static size_t findDollarQuoteEnd(std::string_view input,
+                                                 size_t& out_tag_start) noexcept {
+    size_t pos = 0;
+    while (pos < input.size()) {
+      const size_t d = input.find('$', pos);
+      if (d == std::string_view::npos) {
+        return std::string_view::npos;
+      }
+      if (d + 1 < input.size() && input[d + 1] == '$') {
+        out_tag_start = d;
+        return d + 2;
+      }
+      // PostgreSQL tagged dollar quote: $[A-Za-z_][A-Za-z_0-9]{0,31}$
+      if (d + 2 < input.size() &&
+          (detail::isAsciiAlpha(input[d + 1]) || input[d + 1] == '_')) {
+        size_t j = d + 2;
+        const size_t lim = std::min(input.size(), d + 34);
+        while (j < lim && (detail::isAsciiAlnum(input[j]) || input[j] == '_')) {
+          ++j;
+        }
+        if (j < input.size() && input[j] == '$') {
+          out_tag_start = d;
+          return j + 1;
+        }
+      }
+      pos = d + 1;
     }
     return std::string_view::npos;
   }
@@ -584,17 +674,34 @@ private:
       }
 
       // Line comment: -- (followed by space, +, -, tab, or EOF) or #
+      // Advance ONLY to end-of-line ('\n') so multiline SQLi (`1 -- ok\nUNION SELECT...`) is parsed!
       if (c == '-' && i + 1 < n && input[i + 1] == '-') {
         if (i + 2 == n || detail::isAsciiSpace(input[i + 2]) || input[i + 2] == '+' ||
             input[i + 2] == '-') {
-          push(TokKind::CommentEol, i, n - i);
-          break;
+          const size_t nl = input.find('\n', i + 2);
+          const size_t end = (nl == std::string_view::npos) ? n : (nl + 1);
+          if (!push(TokKind::CommentEol, i, end - i)) {
+            return;
+          }
+          i = end;
+          if (i >= n) {
+            break;
+          }
+          continue;
         }
       }
       if (c == '#') {
         out.dialect_mask |= kDialectMySql;
-        push(TokKind::CommentEol, i, n - i);
-        break;
+        const size_t nl = input.find('\n', i + 1);
+        const size_t end = (nl == std::string_view::npos) ? n : (nl + 1);
+        if (!push(TokKind::CommentEol, i, end - i)) {
+          return;
+        }
+        i = end;
+        if (i >= n) {
+          break;
+        }
+        continue;
       }
 
       // Single or double quoted string literal
@@ -973,10 +1080,17 @@ private:
     uint8_t score = 0;
     bool confirmed_ast = false;
     bool has_eol_comment = false;
+    bool has_sql_clause_kw = false;
 
     for (uint16_t i = 0; i < ts.count; ++i) {
-      if (ts.tokens[i].kind == TokKind::CommentEol) {
+      const TokKind k = ts.tokens[i].kind;
+      if (k == TokKind::CommentEol) {
         has_eol_comment = true;
+      } else if (k == TokKind::KwSelect || k == TokKind::KwUnion || k == TokKind::KwFrom ||
+                 k == TokKind::KwWhere || k == TokKind::KwGroup || k == TokKind::KwHaving ||
+                 k == TokKind::KwDdl || k == TokKind::KwDmlWrite || k == TokKind::KwExec ||
+                 k == TokKind::KwAs) {
+        has_sql_clause_kw = true;
       }
     }
 
@@ -1034,12 +1148,35 @@ private:
       }
 
       // 4. Time-blind / Error-based functions (SLEEP, PG_SLEEP, BENCHMARK, EXTRACTVALUE, UPDATEXML)
+      // Generic math/type functions (floor, exp, cast, convert) require SQL context and must not
+      // be method calls like `math.floor(3.7)` or `convert(usd, eur)` in benign code/text.
       if ((tok.kind == TokKind::KwFuncTime || tok.kind == TokKind::KwFuncErr) &&
           i + 1 < ts.count && ts.tokens[i + 1].kind == TokKind::LParen) {
-        verdict.addFlag(tok.kind == TokKind::KwFuncTime ? kSqlAstTimeBlind : kSqlAstErrorBased,
-                        tok.offset, tok.length);
-        score = std::max<uint8_t>(score, quote_broken ? 94 : 86);
-        confirmed_ast = true;
+        bool valid_func = true;
+        if (tok.kind == TokKind::KwFuncErr) {
+          const std::string_view fname = tokenText(input, tok);
+          const bool is_generic_fn = detail::iequals(fname, "floor") ||
+                                     detail::iequals(fname, "exp") ||
+                                     detail::iequals(fname, "cast") ||
+                                     detail::iequals(fname, "convert");
+          if (is_generic_fn) {
+            const bool is_method_call = (i > 0 && ts.tokens[i - 1].kind == TokKind::Dot);
+            const bool has_logical_prefix =
+                (i > 0 && (ts.tokens[i - 1].kind == TokKind::KwAnd ||
+                           ts.tokens[i - 1].kind == TokKind::KwOr ||
+                           ts.tokens[i - 1].kind == TokKind::OpLogicalAnd ||
+                           ts.tokens[i - 1].kind == TokKind::OpConcat));
+            valid_func = !is_method_call &&
+                         (quote_broken || has_eol_comment || has_sql_clause_kw ||
+                          has_logical_prefix || confirmed_ast);
+          }
+        }
+        if (valid_func) {
+          verdict.addFlag(tok.kind == TokKind::KwFuncTime ? kSqlAstTimeBlind : kSqlAstErrorBased,
+                          tok.offset, tok.length);
+          score = std::max<uint8_t>(score, quote_broken ? 94 : 86);
+          confirmed_ast = true;
+        }
       }
 
       // 5. WAITFOR DELAY '...' (MSSQL time-blind)
@@ -1079,9 +1216,25 @@ private:
 
       // 8. Schema metadata & File I/O
       if (tok.kind == TokKind::KwSchema) {
-        verdict.addFlag(kSqlAstSchemaProbe, tok.offset, tok.length);
-        score = std::max<uint8_t>(score, (quote_broken || confirmed_ast) ? 92 : 76);
-        if (quote_broken || has_eol_comment) confirmed_ast = true;
+        bool valid_schema = true;
+        if (tok.length == 3 && detail::iequals(tokenText(input, tok), "sys")) {
+          // Bare `sys` is common in Python (`import sys; sys.argv[1]`); require SQL context or
+          // known SQL catalog table suffix (`sys.tables`, `sys.objects`, `sys.columns`, etc.).
+          bool sql_sys_table = false;
+          if (i + 2 < ts.count && ts.tokens[i + 1].kind == TokKind::Dot) {
+            const std::string_view tbl = tokenText(input, ts.tokens[i + 2]);
+            sql_sys_table = detail::iequals(tbl, "tables") || detail::iequals(tbl, "objects") ||
+                            detail::iequals(tbl, "columns") || detail::iequals(tbl, "databases") ||
+                            detail::iequals(tbl, "users") || detail::iequals(tbl, "all_tables") ||
+                            detail::iequals(tbl, "tab") || detail::iequals(tbl, "x$schema");
+          }
+          valid_schema = quote_broken || confirmed_ast || has_sql_clause_kw || sql_sys_table;
+        }
+        if (valid_schema) {
+          verdict.addFlag(kSqlAstSchemaProbe, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, (quote_broken || confirmed_ast) ? 92 : 76);
+          if (quote_broken || has_eol_comment) confirmed_ast = true;
+        }
       }
       if (tok.kind == TokKind::KwOutfile || tok.kind == TokKind::KwDumpfile ||
           (tok.kind == TokKind::KwFuncStr && detail::iequals(tokenText(input, tok), "load_file"))) {

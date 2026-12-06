@@ -54,11 +54,44 @@ public:
       return verdict;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
-    // Fast-path pre-gate: no HTML/JS/URI trigger characters -> PureData in O(n) scan.
-    if (!hasXssTrigger(input)) {
+    // Single-pass trigger classification: enables sound pass-skipping on benign payloads.
+    bool has_lt = false;
+    bool has_quote = false;
+    bool has_colon = false;
+    bool has_js_sink_char = false;
+    bool has_js_break_char = false;
+    for (char c : input) {
+      switch (c) {
+      case '<':
+        has_lt = true;
+        break;
+      case '"':
+      case '\'':
+        has_quote = true;
+        has_js_break_char = true;
+        break;
+      case ':':
+        has_colon = true;
+        break;
+      case '(':
+      case '.':
+        has_js_sink_char = true;
+        break;
+      case '`':
+        has_js_sink_char = true;
+        has_js_break_char = true;
+        break;
+      case '$':
+        has_js_break_char = true;
+        break;
+      default:
+        break;
+      }
+    }
+    if (!has_lt && !has_quote && !has_colon && !has_js_break_char) {
       return verdict;
     }
 
@@ -66,22 +99,28 @@ public:
     bool confirmed = false;
 
     // Pass 1: Bounded HTML5 Tokenizer State Machine (tags, attributes, event handlers, URI attrs).
-    scanHtml5(input, cfg, verdict, score, confirmed);
+    if (has_lt) {
+      scanHtml5(input, cfg, verdict, score, confirmed);
+    }
 
     // Pass 2: Attribute-context breakout (payload injected inside an existing HTML attribute,
-    // e.g. `" onmouseover=alert(1)` or `' autofocus onfocus=fetch(1)`).
-    scanAttrBreakout(input, verdict, score, confirmed);
+    // e.g. `" onmouseover=alert(1)`, `"onerror=alert(1)`, `' autofocus onfocus=fetch(1)`).
+    if (has_quote) {
+      scanAttrBreakout(input, verdict, score, confirmed);
+    }
 
     // Pass 3: Standalone dangerous URI scheme (e.g. redirect/href parameter value
-    // `java\tscript:alert(1)` or `data:text/html;base64,...`).
-    if (checkDangerousUri(input, verdict)) {
+    // `java\tscript:alert(1)` or `data: text/html;base64,...`).
+    if (has_colon && checkDangerousUri(input, verdict)) {
       verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
       score = std::max<uint8_t>(score, 90);
       confirmed = true;
     }
 
     // Pass 4: JS string/template-literal breakout + executable JS sink.
-    scanJsBreakout(input, verdict, score, confirmed);
+    if (has_js_break_char && has_js_sink_char) {
+      scanJsBreakout(input, verdict, score, confirmed);
+    }
 
     verdict.confidence = score;
     if (confirmed && score >= 70) {
@@ -93,25 +132,6 @@ public:
   }
 
 private:
-  [[nodiscard]] static bool hasXssTrigger(std::string_view input) noexcept {
-    for (char c : input) {
-      switch (c) {
-      case '<':
-      case '>':
-      case '"':
-      case '\'':
-      case '=':
-      case ':':
-      case '(':
-      case '`':
-      case '$':
-        return true;
-      default:
-        break;
-      }
-    }
-    return false;
-  }
 
   [[nodiscard]] static bool isExecutableHtmlTag(std::string_view tag) noexcept {
     switch (tag.size()) {
@@ -173,7 +193,7 @@ private:
   }
 
   [[nodiscard]] static bool isEventHandlerName(std::string_view attr) noexcept {
-    if (attr.size() < 5 || attr.size() > 36) {
+    if (attr.size() < 5 || attr.size() > 40) {
       return false;
     }
     if (detail::toLowerAscii(attr[0]) != 'o' || detail::toLowerAscii(attr[1]) != 'n') {
@@ -184,15 +204,22 @@ private:
         return false;
       }
     }
-    // High-confidence DOM event handlers
-    static constexpr std::array<std::string_view, 34> kEvents = {
-        "onload",      "onerror",     "onmouseover", "onmouseenter", "onmousemove",
-        "onfocus",     "onfocusin",   "onblur",      "onclick",      "ondblclick",
-        "onauxclick",  "oncontextmenu", "oninput",   "onchange",     "onsubmit",
-        "onreset",     "onkeydown",   "onkeyup",     "onkeypress",   "ontoggle",
-        "onbeforetoggle", "onanimationstart", "onanimationend", "ontransitionend",
-        "onpointerenter", "onpointerover", "onpointerdown", "onpageshow", "onhashchange",
-        "onmessage",   "onbegin",     "onend",       "onwheel",      "onscroll",
+    // High-confidence DOM event handlers (including media, marquee, form, focus, animation, etc.)
+    static constexpr std::array<std::string_view, 67> kEvents = {
+        "onload",       "onerror",      "onmouseover",  "onmouseenter", "onmousemove",
+        "onfocus",      "onfocusin",    "onfocusout",   "onblur",       "onclick",
+        "ondblclick",   "onauxclick",   "oncontextmenu", "oninput",     "onchange",
+        "onsubmit",     "onreset",      "oninvalid",    "onsearch",     "onselect",
+        "onkeydown",    "onkeyup",      "onkeypress",   "ontoggle",     "onbeforetoggle",
+        "onanimationstart", "onanimationend", "onanimationiteration", "ontransitionend",
+        "ontransitionstart", "onpointerenter", "onpointerover", "onpointerdown",
+        "onpointermove", "onpointerup", "onpageshow",   "onpagehide",   "onhashchange",
+        "onpopstate",   "onmessage",    "onstorage",    "onbegin",      "onend",
+        "onrepeat",     "onwheel",      "onscroll",     "onresize",     "onunload",
+        "onbeforeunload", "onafterprint", "onbeforeprint", "onstart",   "onfinish",
+        "onbounce",     "oncanplay",    "oncanplaythrough", "onloadeddata", "onloadedmetadata",
+        "onplay",       "onplaying",    "oncut",        "oncopy",       "onpaste",
+        "ondrag",       "ondragstart",  "ondrop",       "oncontentvisibilityautostatechange",
     };
     for (std::string_view ev : kEvents) {
       if (detail::iequals(attr, ev)) {
@@ -220,6 +247,7 @@ private:
     size_t len = 0;
     bool had_ctrl_obfuscation = false;
     bool started = false;
+    bool after_data_colon = false;
 
     for (size_t i = 0; i < raw.size() && len < norm.size(); ++i) {
       const unsigned char u = static_cast<unsigned char>(raw[i]);
@@ -234,6 +262,11 @@ private:
         had_ctrl_obfuscation = true;
         continue;
       }
+      if (after_data_colon && u == ' ') {
+        // Browsers accept `data: text/html,...` (ASCII space after `data:` before MIME type)
+        continue;
+      }
+      after_data_colon = false;
       norm[len++] = detail::toLowerAscii(static_cast<char>(u));
       if (u == ':' && len >= 5) {
         // Keep reading a bit after `data:` to inspect MIME type.
@@ -245,6 +278,9 @@ private:
             if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
           }
           return true;
+        }
+        if (prefix == "data:") {
+          after_data_colon = true;
         }
       }
     }
@@ -294,8 +330,17 @@ private:
       }
       verdict.tokens_consumed = steps;
 
-      // Skip HTML comments <!-- ... -->
+      // Skip HTML comments <!-- ... --> including WHATWG HTML5 13.2.5.42 abrupt empty comments
+      // `<!-->` and `<!--->` so `<!--><script>alert(1)</script>` cannot swallow the following tag!
       if (i + 3 < n && input[i + 1] == '!' && input[i + 2] == '-' && input[i + 3] == '-') {
+        if (i + 4 < n && input[i + 4] == '>') {
+          i = i + 4;
+          continue;
+        }
+        if (i + 5 < n && input[i + 4] == '-' && input[i + 5] == '>') {
+          i = i + 5;
+          continue;
+        }
         const size_t end = input.find("-->", i + 4);
         i = (end == std::string_view::npos) ? n - 1 : end + 2;
         continue;
@@ -436,19 +481,20 @@ private:
           score = std::max<uint8_t>(score, 96);
           confirmed = true;
         } else if (detail::iequals(tag_name, "svg") || detail::iequals(tag_name, "math")) {
-          verdict.dialect_mask |= kDialectHtml5;
-          verdict.addFlag(kXssAstSvgMathVector, static_cast<uint32_t>(i),
-                          static_cast<uint32_t>(tag_name.size() + 2));
-          // SVG/MathML with event handler, script child, or animate/set is high confidence;
-          // bare `<svg>` without attributes is suspicious unless followed by script/onload.
-          if (has_event_handler || detail::icontains(input.substr(i), "on") ||
-              detail::icontains(input.substr(i), "<script") ||
-              detail::icontains(input.substr(i), "javascript:") ||
-              detail::icontains(input.substr(i), "animate")) {
+          // Only flag SVG/MathML when it carries an actual XSS vector (event handler, dangerous
+          // URI, <script>, <animate>/<set>/<foreignObject>). Benign icons like
+          // `<svg width="24" fill="none"><path .../></svg>` MUST remain PureData!
+          const std::string_view tail = input.substr(i);
+          const bool dangerous_svg_child =
+              detail::icontains(tail, "<script") || detail::icontains(tail, "javascript:") ||
+              detail::icontains(tail, "<animate") || detail::icontains(tail, "<set") ||
+              detail::icontains(tail, "<foreignobject");
+          if (has_event_handler || has_dangerous_uri || dangerous_svg_child) {
+            verdict.dialect_mask |= kDialectHtml5;
+            verdict.addFlag(kXssAstSvgMathVector, static_cast<uint32_t>(i),
+                            static_cast<uint32_t>(tag_name.size() + 2));
             score = std::max<uint8_t>(score, 92);
             confirmed = true;
-          } else {
-            score = std::max<uint8_t>(score, 55);
           }
         } else if (detail::iequals(tag_name, "iframe") || detail::iequals(tag_name, "object") ||
                    detail::iequals(tag_name, "embed") || detail::iequals(tag_name, "applet")) {
@@ -494,13 +540,19 @@ private:
       if (input[i] != '"' && input[i] != '\'') {
         continue;
       }
-      // Require whitespace or `/` after closing quote before injected attribute name
+      // HTML5 after-attribute-value-quoted state allows whitespace, `/`, OR immediate next
+      // attribute name (`"onerror=alert(1)`). When immediately alpha, only accept an event handler.
       size_t p = i + 1;
-      if (p >= n || (!detail::isAsciiSpace(input[p]) && input[p] != '/')) {
+      if (p >= n) {
+        continue;
+      }
+      const bool immediate_attr = detail::isAsciiAlpha(input[p]);
+      if (!immediate_attr && !detail::isAsciiSpace(input[p]) && input[p] != '/') {
         continue;
       }
       // Scan up to 4 injected attributes after the quote breakout
-      for (int attr_idx = 0; attr_idx < 4 && p < n; ++attr_idx) {
+      const int max_attrs = immediate_attr ? 1 : 4;
+      for (int attr_idx = 0; attr_idx < max_attrs && p < n; ++attr_idx) {
         while (p < n && (detail::isAsciiSpace(input[p]) || input[p] == '/')) ++p;
         if (p >= n || !detail::isAsciiAlpha(input[p])) break;
         const size_t astart = p;
@@ -521,8 +573,10 @@ private:
             if (p < n) ++p;
             if (isEventHandlerName(aname) && !aval.empty()) {
               verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
-              verdict.addFlag(kXssAstAttrBreakout | kXssAstEventHandler,
-                              static_cast<uint32_t>(i), static_cast<uint32_t>(p - i));
+              verdict.addFlag(kXssAstAttrBreakout, static_cast<uint32_t>(i),
+                              static_cast<uint32_t>(p - i));
+              verdict.addFlag(kXssAstEventHandler, static_cast<uint32_t>(astart),
+                              static_cast<uint32_t>(aname.size()));
               score = std::max<uint8_t>(score, 93);
               confirmed = true;
               return;
@@ -532,8 +586,10 @@ private:
             const std::string_view aval = input.substr(vstart, p - vstart);
             if (isEventHandlerName(aname) && !aval.empty()) {
               verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
-              verdict.addFlag(kXssAstAttrBreakout | kXssAstEventHandler,
-                              static_cast<uint32_t>(i), static_cast<uint32_t>(p - i));
+              verdict.addFlag(kXssAstAttrBreakout, static_cast<uint32_t>(i),
+                              static_cast<uint32_t>(p - i));
+              verdict.addFlag(kXssAstEventHandler, static_cast<uint32_t>(astart),
+                              static_cast<uint32_t>(aname.size()));
               score = std::max<uint8_t>(score, 93);
               confirmed = true;
               return;
@@ -554,18 +610,29 @@ private:
       return;
     }
 
-    // Template literal interpolation `${ ... sink ... }`
-    if (const size_t tpl = input.find("${"); tpl != std::string_view::npos) {
+    // Template literal interpolation `${ ... sink ... }` — scan up to 8 occurrences
+    // so benign prefix interpolations (`hello ${user} ${alert(1)}`) cannot hide a trailing sink.
+    size_t tpl_pos = 0;
+    for (int expr_idx = 0; expr_idx < 8 && tpl_pos < input.size(); ++expr_idx) {
+      const size_t tpl = input.find("${", tpl_pos);
+      if (tpl == std::string_view::npos) {
+        break;
+      }
       const size_t close = input.find('}', tpl + 2);
-      if (close != std::string_view::npos &&
-          containsJsExecutionSink(input.substr(tpl + 2, close - tpl - 2))) {
+      if (close == std::string_view::npos) {
+        break;
+      }
+      if (containsJsExecutionSink(input.substr(tpl + 2, close - tpl - 2))) {
         verdict.dialect_mask |= kDialectJs;
-        verdict.addFlag(kXssAstTemplateLiteralExec | kXssAstJsSink, static_cast<uint32_t>(tpl),
+        verdict.addFlag(kXssAstTemplateLiteralExec, static_cast<uint32_t>(tpl),
                         static_cast<uint32_t>(close - tpl + 1));
+        verdict.addFlag(kXssAstJsSink, static_cast<uint32_t>(tpl + 2),
+                        static_cast<uint32_t>(close - tpl - 2));
         score = std::max<uint8_t>(score, 92);
         confirmed = true;
         return;
       }
+      tpl_pos = close + 1;
     }
 
     // Quote + statement/operator breakout + JS sink: `';alert(1)`, `"-alert(1)-"`, `');eval(...)`
@@ -578,8 +645,10 @@ private:
              input[p] == '|' || input[p] == '&')) {
           if (containsJsExecutionSink(input.substr(p + 1))) {
             verdict.dialect_mask |= kDialectJs;
-            verdict.addFlag(kXssAstJsBreakout | kXssAstJsSink, static_cast<uint32_t>(i),
+            verdict.addFlag(kXssAstJsBreakout, static_cast<uint32_t>(i),
                             static_cast<uint32_t>(input.size() - i));
+            verdict.addFlag(kXssAstJsSink, static_cast<uint32_t>(p + 1),
+                            static_cast<uint32_t>(input.size() - (p + 1)));
             score = std::max<uint8_t>(score, 91);
             confirmed = true;
             return;

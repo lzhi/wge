@@ -54,33 +54,67 @@ public:
       return verdict;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
+
+    // Single-pass sound byte-presence pre-gate: avoids 17 naive scans on benign strings.
+    bool has_underscore = false;
+    bool has_bracket = false;
+    bool has_dot = false;
+    bool has_quote = false;
+    bool has_squote = false;
+    bool has_colon = false;
+    bool has_eq = false;
+    bool has_bang = false;
+    bool has_nl = false;
+    bool has_at = false;
+    bool has_lbrace = false;
+    bool has_r_or_a = false;
+    for (char c : input) {
+      switch (c) {
+      case '_': has_underscore = true; break;
+      case '[': has_bracket = true; break;
+      case '.': has_dot = true; break;
+      case '"': has_quote = true; break;
+      case '\'': has_squote = true; break;
+      case ':': has_colon = true; break;
+      case '=': has_eq = true; break;
+      case '!': has_bang = true; break;
+      case '\n': has_nl = true; break;
+      case '@': has_at = true; break;
+      case '{': has_lbrace = true; break;
+      case 'r':
+      case 'a':
+      case 'A': has_r_or_a = true; break;
+      default: break;
+      }
+    }
+    if (!has_underscore && !has_bracket && !has_dot && !has_quote && !has_colon && !has_bang &&
+        !has_nl && !has_r_or_a) {
+      return verdict;
+    }
 
     uint8_t score = 0;
     bool confirmed = false;
 
-    // 1. JS Prototype Pollution (`__proto__`, `constructor.prototype`, `["prototype"]`)
-    if (detail::icontains(input, "__proto__")) {
-      // Confirm structural property/key usage (JSON key, dot path, or bracket key) to avoid
-      // flagging plain prose mentioning "__proto__" without syntax context.
-      if (input.find('"') != std::string_view::npos ||
-          input.find('\'') != std::string_view::npos ||
-          input.find('[') != std::string_view::npos ||
-          input.find('.') != std::string_view::npos ||
-          input.find(':') != std::string_view::npos ||
-          input.find('=') != std::string_view::npos) {
-        verdict.dialect_mask |= kDialectJs;
-        verdict.addFlag(kDeserAstProtoPollution, 0, static_cast<uint32_t>(input.size()));
-        score = std::max<uint8_t>(score, 94);
-        confirmed = true;
-      }
+    // 1. JS Prototype Pollution (`__proto__`, `constructor.prototype`, `[constructor][prototype]`)
+    if (has_underscore && (has_quote || has_squote || has_bracket || has_dot || has_colon || has_eq) &&
+        detail::icontains(input, "__proto__")) {
+      verdict.dialect_mask |= kDialectJs;
+      verdict.addFlag(kDeserAstProtoPollution, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 94);
+      confirmed = true;
     }
-    if (detail::icontains(input, "constructor.prototype") ||
-        detail::icontains(input, "constructor[\"prototype\"]") ||
-        detail::icontains(input, "constructor['prototype']") ||
-        detail::icontains(input, "constructor[prototype]") ||
-        (detail::icontains(input, "\"constructor\"") && detail::icontains(input, "\"prototype\""))) {
+    if ((has_dot || has_bracket || has_quote) &&
+        (detail::icontains(input, "constructor.prototype") ||
+         detail::icontains(input, "constructor[\"prototype\"]") ||
+         detail::icontains(input, "constructor['prototype']") ||
+         detail::icontains(input, "constructor[prototype]") ||
+         detail::icontains(input, "[constructor][prototype]") ||
+         detail::icontains(input, "[\"constructor\"][\"prototype\"]") ||
+         detail::icontains(input, "['constructor']['prototype']") ||
+         (has_quote && detail::icontains(input, "\"constructor\"") &&
+          detail::icontains(input, "\"prototype\"")))) {
       verdict.dialect_mask |= kDialectJs;
       verdict.addFlag(kDeserAstProtoPollution, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 93);
@@ -88,14 +122,18 @@ public:
     }
 
     // 2. Java Serialization magic & Fastjson/Jackson polymorphic @type gadget chains
-    if (input.find("rO0AB") != std::string_view::npos ||
-        detail::icontains(input, "aced0005") ||
-        detail::icontains(input, "org.apache.commons.collections") ||
-        detail::icontains(input, "com.sun.rowset.jdbcrowsetimpl") ||
-        detail::icontains(input, "javax.naming.initialcontext") ||
-        (detail::icontains(input, "\"@type\"") &&
-         (detail::icontains(input, "java.") || detail::icontains(input, "javax.") ||
-          detail::icontains(input, "com.sun.") || detail::icontains(input, "org.apache.")))) {
+    const bool has_java_magic =
+        has_r_or_a && (input.find("rO0AB") != std::string_view::npos ||
+                       detail::icontains(input, "aced0005"));
+    const bool has_java_class =
+        has_dot && (detail::icontains(input, "org.apache.commons.collections") ||
+                    detail::icontains(input, "com.sun.rowset.jdbcrowsetimpl") ||
+                    detail::icontains(input, "javax.naming.initialcontext") ||
+                    (has_at && has_quote && detail::icontains(input, "\"@type\"") &&
+                     (detail::icontains(input, "java.") || detail::icontains(input, "javax.") ||
+                      detail::icontains(input, "com.sun.") ||
+                      detail::icontains(input, "org.apache."))));
+    if (has_java_magic || has_java_class) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstJavaGadget, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 95);
@@ -103,7 +141,7 @@ public:
     }
 
     // 3. PHP Object Serialization grammar: `O:<digits>:"<class>":<digits>:{` or `C:<digits>:"`
-    if (matchesPhpSerializedObject(input)) {
+    if (has_colon && has_quote && has_lbrace && matchesPhpSerializedObject(input)) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstPhpObject, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 94);
@@ -111,12 +149,13 @@ public:
     }
 
     // 4. PyYAML / Python Pickle unsafe instantiation
-    if (detail::icontains(input, "!!python/object/apply") ||
-        detail::icontains(input, "!!python/object/new") ||
-        detail::icontains(input, "!!python/name:") ||
-        detail::icontains(input, "cos\nsystem") ||
-        detail::icontains(input, "cposix\nsystem") ||
-        detail::icontains(input, "csubprocess\npopen")) {
+    const bool has_yaml = has_bang && (detail::icontains(input, "!!python/object/apply") ||
+                                       detail::icontains(input, "!!python/object/new") ||
+                                       detail::icontains(input, "!!python/name:"));
+    const bool has_pickle = has_nl && (detail::icontains(input, "cos\nsystem") ||
+                                       detail::icontains(input, "cposix\nsystem") ||
+                                       detail::icontains(input, "csubprocess\npopen"));
+    if (has_yaml || has_pickle) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstYamlPickle, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 96);
@@ -178,23 +217,44 @@ public:
       return verdict;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
+
+    // Single-pass sound byte-presence pre-gate
+    bool has_crlf = false;
+    bool has_lbrace = false;
+    bool has_rbrace = false;
+    bool has_quote = false;
+    bool has_dot = false;
+    for (char c : input) {
+      if (c == '\r' || c == '\n') has_crlf = true;
+      else if (c == '{') has_lbrace = true;
+      else if (c == '}') has_rbrace = true;
+      else if (c == '"') has_quote = true;
+      else if (c == '.') has_dot = true;
+    }
+    if (!has_crlf && !(has_lbrace && has_rbrace) && !has_quote && !has_dot) {
+      return verdict;
+    }
 
     uint8_t score = 0;
     bool confirmed = false;
 
-    // 1. CRLF / HTTP Header Injection & Response Splitting
-    if (const size_t crlf = findCrlfHeaderInjection(input); crlf != std::string_view::npos) {
-      verdict.dialect_mask |= kDialectHttpProto;
-      verdict.addFlag(kProtoAstCrlfSplitting, static_cast<uint32_t>(crlf),
-                      static_cast<uint32_t>(std::min<size_t>(32, input.size() - crlf)));
-      score = std::max<uint8_t>(score, 94);
-      confirmed = true;
+    // 1. CRLF / HTTP Header Injection & Response Splitting (strictly O(N))
+    if (has_crlf) {
+      if (const size_t crlf = findCrlfHeaderInjection(input); crlf != std::string_view::npos) {
+        verdict.dialect_mask |= kDialectHttpProto;
+        verdict.addFlag(kProtoAstCrlfSplitting, static_cast<uint32_t>(crlf),
+                        static_cast<uint32_t>(std::min<size_t>(32, input.size() - crlf)));
+        score = std::max<uint8_t>(score, 94);
+        confirmed = true;
+      }
     }
 
     // 2. GraphQL Introspection / Deep Nesting / Alias Batching DoS
-    if (looksLikeGraphQl(input)) {
+    //    Supports BOTH explicit (`query { ... }`) and shorthand (`{ a1:login ... }`,
+    //    `{a{b{c{...}}}}`) GraphQL while excluding JSON objects (`{"query":{"a":...}}`).
+    if (has_lbrace && has_rbrace && looksLikeGraphQl(input)) {
       if (detail::icontains(input, "__schema") || detail::icontains(input, "__type(")) {
         verdict.dialect_mask |= kDialectGraphQl;
         verdict.addFlag(kProtoAstGraphqlIntrospection, 0, static_cast<uint32_t>(input.size()));
@@ -209,7 +269,7 @@ public:
         confirmed = true;
       }
       const uint32_t alias_count = countGraphQlAliases(input);
-      if (alias_count >= 8) {
+      if (alias_count >= 7) {
         verdict.dialect_mask |= kDialectGraphQl;
         verdict.addFlag(kProtoAstGraphqlAliasBatch, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 88);
@@ -217,33 +277,32 @@ public:
       }
     }
 
-    // 3. JWT Abuse (alg:none in Base64URL header or decoded JSON; jku/x5u/kid attacks)
-    // Base64URL prefixes for `{"alg":"none"` / `{"alg": "none"` / `{"typ":"JWT","alg":"none"`
-    if (input.find("eyJhbGciOiJub25l") != std::string_view::npos ||
-        input.find("eyJhbGciOiAiTm9uZSI") != std::string_view::npos ||
-        input.find("eyJhbGciOiJOb25l") != std::string_view::npos ||
-        input.find("eyJhbGciOiAiTk9ORS") != std::string_view::npos ||
-        (detail::icontains(input, "\"alg\"") &&
-         (detail::icontains(input, "\"none\"") || detail::icontains(input, "'none'")))) {
-      verdict.dialect_mask |= kDialectJwt;
-      verdict.addFlag(kProtoAstJwtAlgNone, 0, static_cast<uint32_t>(input.size()));
-      score = std::max<uint8_t>(score, 95);
-      confirmed = true;
+    // 3. JWT Abuse: inspect BOTH raw JSON headers and stack-decoded Base64URL JWT headers (`eyJ*.`)
+    //    Requires adjacent `"alg":"none"` key-value (preventing FP on `{"alg":"RS256","compression":"none"}`).
+    if (has_quote) {
+      inspectJwtHeaderJson(input, verdict, score, confirmed);
     }
-    if ((detail::icontains(input, "\"jku\"") || detail::icontains(input, "\"x5u\"")) &&
-        detail::icontains(input, "http")) {
-      verdict.dialect_mask |= kDialectJwt;
-      verdict.addFlag(kProtoAstJwtHeaderAbuse, 0, static_cast<uint32_t>(input.size()));
-      score = std::max<uint8_t>(score, 92);
-      confirmed = true;
-    }
-    if (detail::icontains(input, "\"kid\"") &&
-        (detail::icontains(input, "../") || detail::icontains(input, "' union ") ||
-         detail::icontains(input, "/dev/null"))) {
-      verdict.dialect_mask |= kDialectJwt;
-      verdict.addFlag(kProtoAstJwtHeaderAbuse, 0, static_cast<uint32_t>(input.size()));
-      score = std::max<uint8_t>(score, 94);
-      confirmed = true;
+    if (has_dot) {
+      size_t search = 0;
+      for (int jwt_idx = 0; jwt_idx < 4 && search < input.size(); ++jwt_idx) {
+        const size_t eyj = input.find("eyJ", search);
+        if (eyj == std::string_view::npos) {
+          break;
+        }
+        const size_t dot1 = input.find('.', eyj + 3);
+        if (dot1 == std::string_view::npos) {
+          break;
+        }
+        const size_t seg_len = dot1 - eyj;
+        if (seg_len >= 8 && seg_len <= 344) {
+          std::array<char, 260> decoded{};
+          const size_t dlen = decodeBase64Url(input.substr(eyj, seg_len), decoded);
+          if (dlen >= 6 && decoded[0] == '{') {
+            inspectJwtHeaderJson(std::string_view(decoded.data(), dlen), verdict, score, confirmed);
+          }
+        }
+        search = dot1 + 1;
+      }
     }
 
     verdict.tokens_consumed = static_cast<uint16_t>(std::min<size_t>(input.size() / 4 + 1, 65535u));
@@ -275,16 +334,122 @@ private:
             }
           }
         }
+        // Advance past the entire CRLF run so repeated `\r\n\r\n...` stays strictly O(N).
+        i = p - 1;
       }
     }
     return std::string_view::npos;
   }
 
+  /**
+   * Matches `"alg" : "none"` (or `'none'`) as an ADJACENT JSON key-value pair so benign JSON
+   * like `{"alg":"RS256","compression":"none"}` never false-positives.
+   */
+  [[nodiscard]] static bool hasJsonAlgNone(std::string_view s) noexcept {
+    size_t pos = 0;
+    while (pos + 11 <= s.size()) {
+      const size_t q = s.find('"', pos);
+      if (q == std::string_view::npos || q + 5 > s.size()) {
+        break;
+      }
+      if (detail::iequals(s.substr(q, 5), "\"alg\"")) {
+        size_t p = q + 5;
+        while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+        if (p < s.size() && s[p] == ':') {
+          ++p;
+          while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+          if (p + 6 <= s.size() && (s[p] == '"' || s[p] == '\'')) {
+            const char vq = s[p];
+            if (detail::iequals(s.substr(p + 1, 4), "none") && s[p + 5] == vq) {
+              return true;
+            }
+          }
+        }
+      }
+      pos = q + 1;
+    }
+    return false;
+  }
+
+  static void inspectJwtHeaderJson(std::string_view json, SyntaxVerdict& verdict, uint8_t& score,
+                                   bool& confirmed) noexcept {
+    if (hasJsonAlgNone(json)) {
+      verdict.dialect_mask |= kDialectJwt;
+      verdict.addFlag(kProtoAstJwtAlgNone, 0, static_cast<uint32_t>(json.size()));
+      score = std::max<uint8_t>(score, 95);
+      confirmed = true;
+    }
+    if ((detail::icontains(json, "\"jku\"") || detail::icontains(json, "\"x5u\"")) &&
+        detail::icontains(json, "http")) {
+      verdict.dialect_mask |= kDialectJwt;
+      verdict.addFlag(kProtoAstJwtHeaderAbuse, 0, static_cast<uint32_t>(json.size()));
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
+    }
+    if (detail::icontains(json, "\"kid\"") &&
+        (detail::icontains(json, "../") || detail::icontains(json, "' union ") ||
+         detail::icontains(json, "/dev/null"))) {
+      verdict.dialect_mask |= kDialectJwt;
+      verdict.addFlag(kProtoAstJwtHeaderAbuse, 0, static_cast<uint32_t>(json.size()));
+      score = std::max<uint8_t>(score, 94);
+      confirmed = true;
+    }
+  }
+
+  [[nodiscard]] static int base64UrlVal(char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-' || c == '+') return 62;
+    if (c == '_' || c == '/') return 63;
+    return -1;
+  }
+
+  [[nodiscard]] static size_t decodeBase64Url(std::string_view in,
+                                              std::array<char, 260>& out) noexcept {
+    uint32_t buf = 0;
+    int bits = 0;
+    size_t out_len = 0;
+    for (char c : in) {
+      if (c == '=') break;
+      const int v = base64UrlVal(c);
+      if (v < 0) return 0;
+      buf = (buf << 6) | static_cast<uint32_t>(v);
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        if (out_len >= out.size()) return out_len;
+        out[out_len++] = static_cast<char>((buf >> bits) & 0xFFu);
+      }
+    }
+    return out_len;
+  }
+
   [[nodiscard]] static bool looksLikeGraphQl(std::string_view s) noexcept {
-    return (s.find('{') != std::string_view::npos && s.find('}') != std::string_view::npos) &&
-           (detail::icontains(s, "query") || detail::icontains(s, "mutation") ||
-            detail::icontains(s, "__schema") || detail::icontains(s, "__type") ||
-            detail::icontains(s, "fragment "));
+    // Distinguish GraphQL (including shorthand `{ a1:login ... }` and `{a{b{c...}}}`) from
+    // pure JSON objects (`{"query":{"a":{"b":...}}}`): GraphQL selection sets contain `{`
+    // immediately followed (after optional whitespace) by an UNQUOTED identifier `[A-Za-z_]`.
+    bool has_unquoted_selection = false;
+    bool in_str = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (s[i] == '\\' && in_str && i + 1 < s.size()) {
+        ++i;
+        continue;
+      }
+      if (s[i] == '"') {
+        in_str = !in_str;
+        continue;
+      }
+      if (!in_str && s[i] == '{') {
+        size_t p = i + 1;
+        while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+        if (p < s.size() && (detail::isAsciiAlpha(s[p]) || s[p] == '_')) {
+          has_unquoted_selection = true;
+          break;
+        }
+      }
+    }
+    return has_unquoted_selection;
   }
 
   [[nodiscard]] static uint32_t measureBraceDepth(std::string_view s) noexcept {

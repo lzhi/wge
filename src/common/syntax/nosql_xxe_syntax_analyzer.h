@@ -52,51 +52,59 @@ public:
       return verdict;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
     // Fast-path pre-gate: NoSQL operator injection requires `$` or `"script"` (ES painless)
     const bool has_dollar = (input.find('$') != std::string_view::npos);
-    const bool has_script_key = detail::icontains(input, "\"script\"");
+    const bool has_quote = (input.find('"') != std::string_view::npos);
+    const bool has_script_key = has_quote && detail::icontains(input, "\"script\"");
     if (!has_dollar && !has_script_key) {
       return verdict;
     }
 
+    const bool has_braces =
+        (input.find('{') != std::string_view::npos && input.find('}') != std::string_view::npos);
     uint8_t score = 0;
     bool confirmed = false;
 
     // 1. High-risk MongoDB server-side JS execution operators ($where, $function, $accumulator)
-    static constexpr std::array<std::string_view, 3> kExecOps = {"$where", "$function",
-                                                                  "$accumulator"};
-    for (std::string_view op : kExecOps) {
-      if (const size_t pos = findNoSqlOperatorKey(input, op); pos != std::string_view::npos) {
-        verdict.dialect_mask |= kDialectMongoNoSql;
-        verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(pos),
-                        static_cast<uint32_t>(op.size()));
-        score = std::max<uint8_t>(score, 95);
+    if (has_dollar) {
+      static constexpr std::array<std::string_view, 3> kExecOps = {"$where", "$function",
+                                                                    "$accumulator"};
+      for (std::string_view op : kExecOps) {
+        if (const size_t pos = findNoSqlOperatorKey(input, op, has_braces);
+            pos != std::string_view::npos) {
+          verdict.dialect_mask |= kDialectMongoNoSql;
+          verdict.addFlag(kNoSqlAstJsExec, static_cast<uint32_t>(pos),
+                          static_cast<uint32_t>(op.size()));
+          score = std::max<uint8_t>(score, 95);
+          confirmed = true;
+        }
+      }
+
+      // 2. MongoDB comparison/logical/evaluation/pipeline/mutation operators strictly in JSON key
+      //    `"$op":`, bracket query syntax `[$op]`, or unquoted JS object `{ $op: ... }`
+      static constexpr std::array<std::string_view, 21> kQueryOps = {
+          "$ne",       "$gt",     "$gte",    "$lt",     "$lte",   "$in",     "$nin",
+          "$regex",    "$exists", "$expr",   "$or",     "$and",   "$nor",    "$not",
+          "$lookup",   "$merge",  "$out",    "$set",    "$unset", "$elemMatch", "$type",
+      };
+      uint8_t op_hits = 0;
+      for (std::string_view op : kQueryOps) {
+        if (const size_t pos = findNoSqlOperatorKey(input, op, has_braces);
+            pos != std::string_view::npos) {
+          ++op_hits;
+          verdict.dialect_mask |= kDialectMongoNoSql;
+          const bool is_bracket = (pos > 0 && input[pos - 1] == '[');
+          verdict.addFlag(is_bracket ? kNoSqlAstBracketOperator : kNoSqlAstJsonOperator,
+                          static_cast<uint32_t>(pos), static_cast<uint32_t>(op.size()));
+        }
+      }
+      if (op_hits > 0) {
+        score = std::max<uint8_t>(score, op_hits >= 2 ? 92 : 86);
         confirmed = true;
       }
-    }
-
-    // 2. MongoDB comparison/logical/evaluation operators strictly in JSON key `"$op":` or
-    //    bracket query syntax `[$op]` (never matching prose like `"$100"` or `"$ne"` alone)
-    static constexpr std::array<std::string_view, 14> kQueryOps = {
-        "$ne",     "$gt",    "$gte", "$lt",     "$lte",   "$in",     "$nin",
-        "$regex",  "$exists","$expr","$or",     "$and",   "$nor",    "$not",
-    };
-    uint8_t op_hits = 0;
-    for (std::string_view op : kQueryOps) {
-      if (const size_t pos = findNoSqlOperatorKey(input, op); pos != std::string_view::npos) {
-        ++op_hits;
-        verdict.dialect_mask |= kDialectMongoNoSql;
-        const bool is_bracket = (pos > 0 && input[pos - 1] == '[');
-        verdict.addFlag(is_bracket ? kNoSqlAstBracketOperator : kNoSqlAstJsonOperator,
-                        static_cast<uint32_t>(pos), static_cast<uint32_t>(op.size()));
-      }
-    }
-    if (op_hits > 0) {
-      score = std::max<uint8_t>(score, op_hits >= 2 ? 92 : 86);
-      confirmed = true;
     }
 
     // 3. Elasticsearch script injection (`"script"` + dangerous runtime/exec primitives)
@@ -122,11 +130,13 @@ public:
 
 private:
   /**
-   * Matches `$op` ONLY when it appears as a structural JSON object key (`"$op" :`) or
-   * HTTP query bracket key (`[$op]`), preventing false positives on currency or prose.
+   * Matches `$op` ONLY when it appears as a structural JSON object key (`"$op" :`),
+   * HTTP query bracket key (`[$op]`), or unquoted JS object key (`{ $op: ... }`),
+   * preventing false positives on currency or prose.
    */
   [[nodiscard]] static size_t findNoSqlOperatorKey(std::string_view input,
-                                                   std::string_view op) noexcept {
+                                                   std::string_view op,
+                                                   bool has_braces) noexcept {
     size_t pos = 0;
     while ((pos = input.find(op, pos)) != std::string_view::npos) {
       const size_t after = pos + op.size();
@@ -143,6 +153,17 @@ private:
       // Form B: Query bracket notation `field[$ne]=1` or `[$ne]`
       if (pos > 0 && after < input.size() && input[pos - 1] == '[' && input[after] == ']') {
         return pos;
+      }
+      // Form C: Unquoted JS object literal `{ $ne: null, $gt: '' }`
+      if (has_braces && pos > 0 && after < input.size()) {
+        const char prev = input[pos - 1];
+        if (prev == '{' || prev == ',' || detail::isAsciiSpace(prev)) {
+          size_t p = after;
+          while (p < input.size() && detail::isAsciiSpace(input[p])) ++p;
+          if (p < input.size() && input[p] == ':') {
+            return pos;
+          }
+        }
       }
       pos = after;
     }
@@ -170,8 +191,8 @@ public:
       return verdict;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
     const bool has_xml_angle = (input.find('<') != std::string_view::npos);
     const bool has_xpath_char = (input.find('\'') != std::string_view::npos) ||
@@ -185,14 +206,14 @@ public:
     bool confirmed = false;
 
     if (has_xml_angle) {
-      const bool has_doctype = detail::icontains(input, "<!doctype");
-      const bool has_entity = detail::icontains(input, "<!entity");
+      const bool has_bang = (input.find("<!") != std::string_view::npos);
+      const bool has_doctype = has_bang && detail::icontains(input, "<!doctype");
+      const bool has_entity = has_bang && detail::icontains(input, "<!entity");
       const bool has_system_or_public =
-          detail::icontains(input, " system ") || detail::icontains(input, " system\"") ||
-          detail::icontains(input, " system'") || detail::icontains(input, " public ") ||
-          detail::icontains(input, " public\"") || detail::icontains(input, " public'");
+          (has_doctype || has_entity) &&
+          (hasXmlKeywordWithWs(input, "system") || hasXmlKeywordWithWs(input, "public"));
 
-      // 1. Classic & Blind XXE: <!ENTITY ... SYSTEM / PUBLIC ...>
+      // 1. Classic & Blind XXE: <!ENTITY ... SYSTEM / PUBLIC ...> (tab/newline whitespace safe)
       if (has_entity && has_system_or_public) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstExternalEntity, 0, static_cast<uint32_t>(input.size()));
@@ -200,9 +221,8 @@ public:
         confirmed = true;
       }
 
-      // 2. Parameter entity XXE: <!ENTITY % name ...>
-      if (has_entity && (detail::icontains(input, "<!entity %") ||
-                         detail::icontains(input, "<!entity\t%"))) {
+      // 2. Parameter entity XXE: <!ENTITY [ws] % name ...>
+      if (has_entity && hasParamEntityDecl(input)) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstParamEntity, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 96);
@@ -237,8 +257,11 @@ public:
         }
       }
 
-      // 5. XInclude / XSLT external document read
-      if (detail::icontains(input, "<xi:include") && detail::icontains(input, "href=")) {
+      // 5. XInclude (any namespace prefix bound to 2001/XInclude or `<xi:include`) & XSLT
+      if (detail::icontains(input, "href=") &&
+          (detail::icontains(input, "<xi:include") ||
+           (detail::icontains(input, ":include") &&
+            detail::icontains(input, "2001/xinclude")))) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstXinclude, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 92);
@@ -282,6 +305,40 @@ public:
       verdict.context = ExecutionContext::SuspiciousExpr;
     }
     return verdict;
+  }
+
+private:
+  [[nodiscard]] static bool hasXmlKeywordWithWs(std::string_view s,
+                                                std::string_view kw) noexcept {
+    if (s.size() < kw.size() + 2) {
+      return false;
+    }
+    const char first = detail::toLowerAscii(kw[0]);
+    for (size_t i = 1; i + kw.size() < s.size(); ++i) {
+      if (detail::toLowerAscii(s[i]) == first && detail::isAsciiSpace(s[i - 1]) &&
+          detail::iequals(s.substr(i, kw.size()), kw)) {
+        const char after = s[i + kw.size()];
+        if (detail::isAsciiSpace(after) || after == '"' || after == '\'') {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] static bool hasParamEntityDecl(std::string_view s) noexcept {
+    for (size_t i = 0; i + 9 < s.size(); ++i) {
+      if (s[i] == '<' && s[i + 1] == '!' && detail::istartsWith(s.substr(i), "<!entity")) {
+        size_t p = i + 8;
+        if (p < s.size() && detail::isAsciiSpace(s[p])) {
+          while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+          if (p < s.size() && s[p] == '%') {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 };
 

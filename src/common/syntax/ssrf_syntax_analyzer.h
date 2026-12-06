@@ -63,31 +63,106 @@ public:
       return verdict;
     }
 
-    const std::string_view input =
-        raw.size() > cfg.max_input_bytes ? raw.substr(0, cfg.max_input_bytes) : raw;
+    const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
+    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
-    // Fast-path pre-gate: SSRF requires `://` or `file:/` or IP/metadata indicator.
-    const size_t scheme_sep = input.find("://");
-    if (scheme_sep == std::string_view::npos) {
-      // Check scheme-less `file:/etc/...` or bare IMDS IP `169.254.169.254` / `100.100.100.200`
-      if (detail::istartsWith(input, "file:/")) {
-        verdict.dialect_mask = kDialectRfc3986Url;
-        verdict.addFlag(kSsrfAstDangerousScheme, 0, 6);
-        verdict.confidence = 95;
-        verdict.context = ExecutionContext::ConfirmedBreakout;
-      } else if (detail::icontains(input, "169.254.169.254") ||
-                 detail::icontains(input, "metadata.google.internal") ||
-                 detail::icontains(input, "100.100.100.200")) {
-        verdict.dialect_mask = kDialectRfc3986Url;
-        verdict.addFlag(kSsrfAstCloudMetadata, 0, static_cast<uint32_t>(input.size()));
-        verdict.confidence = 94;
-        verdict.context = ExecutionContext::ConfirmedBreakout;
-      }
+    // Single-pass trigger check: SSRF requires `:` (scheme), `//` (scheme-relative), or `.` (IMDS)
+    bool has_colon = false;
+    bool has_slash = false;
+    bool has_dot = false;
+    for (char c : input) {
+      if (c == ':') has_colon = true;
+      else if (c == '/') has_slash = true;
+      else if (c == '.') has_dot = true;
+    }
+    if (!has_colon && !has_slash && !has_dot) {
       return verdict;
     }
 
-    verdict.dialect_mask = kDialectRfc3986Url;
+    uint8_t score = 0;
+    bool confirmed = false;
+    bool found_url = false;
 
+    // 1. Scan ALL `://` URLs (capped at 8) so a benign first URL in JSON/text cannot hide a
+    //    malicious second URL (`{"ok":"https://example.com","ssrf":"http://169.254.169.254/"}`).
+    if (has_colon && has_slash) {
+      size_t search_pos = 0;
+      for (int url_idx = 0; url_idx < 8 && search_pos < input.size(); ++url_idx) {
+        const size_t scheme_sep = input.find("://", search_pos);
+        if (scheme_sep == std::string_view::npos) {
+          break;
+        }
+        found_url = true;
+        verdict.dialect_mask = kDialectRfc3986Url;
+        evaluateUrlAt(input, scheme_sep, verdict, score, confirmed);
+        search_pos = scheme_sep + 3;
+      }
+    }
+
+    // 2. Scan scheme-relative URLs (`//127.0.0.1/admin`, `//localhost/admin`, `//[::1]/`)
+    if (has_slash) {
+      size_t search_pos = 0;
+      for (int sr_idx = 0; sr_idx < 4 && search_pos < input.size(); ++sr_idx) {
+        const size_t sl = input.find("//", search_pos);
+        if (sl == std::string_view::npos) {
+          break;
+        }
+        search_pos = sl + 2;
+        if (sl > 0 && input[sl - 1] == ':') {
+          continue; // Already inspected as `://`
+        }
+        if (sl > 0) {
+          const char prev = input[sl - 1];
+          if (detail::isAsciiAlnum(prev) || prev == '/' || prev == '.') {
+            continue;
+          }
+        }
+        if (sl + 2 >= input.size() || detail::isAsciiSpace(input[sl + 2])) {
+          continue; // Ignore C++/JS `// comment`
+        }
+        verdict.dialect_mask = kDialectRfc3986Url;
+        evaluateAuthorityAt(input, sl + 2, verdict, score, confirmed);
+      }
+    }
+
+    // 3. Scheme-less fallback: `file:/etc/...` or bare IMDS IPs/hostnames
+    if (!confirmed) {
+      if (has_colon && has_slash && detail::istartsWith(input, "file:/")) {
+        verdict.dialect_mask = kDialectRfc3986Url;
+        verdict.addFlag(kSsrfAstDangerousScheme, 0, 6);
+        score = std::max<uint8_t>(score, 95);
+        confirmed = true;
+      } else if (has_dot && (detail::icontains(input, "169.254.169.254") ||
+                             detail::icontains(input, "metadata.google.internal") ||
+                             detail::icontains(input, "100.100.100.200"))) {
+        verdict.dialect_mask = kDialectRfc3986Url;
+        verdict.addFlag(kSsrfAstCloudMetadata, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 94);
+        confirmed = true;
+      }
+    }
+
+    // Boost score if userinfo confusion combined with internal/metadata host
+    if (confirmed && (verdict.ast_flags & kSsrfAstUserinfoConfusion) != 0) {
+      score = std::min<uint8_t>(100, static_cast<uint8_t>(score + 5));
+    }
+
+    if (found_url || confirmed) {
+      verdict.tokens_consumed =
+          static_cast<uint16_t>(std::min<size_t>(input.size() / 4 + 1, 65535u));
+    }
+    verdict.confidence = score;
+    if (confirmed && score >= 70) {
+      verdict.context = ExecutionContext::ConfirmedBreakout;
+    } else if (score >= 40) {
+      verdict.context = ExecutionContext::SuspiciousExpr;
+    }
+    return verdict;
+  }
+
+private:
+  static void evaluateUrlAt(std::string_view input, size_t scheme_sep, SyntaxVerdict& verdict,
+                            uint8_t& score, bool& confirmed) noexcept {
     // Locate scheme token immediately preceding `://`
     size_t scheme_start = scheme_sep;
     while (scheme_start > 0 &&
@@ -96,9 +171,6 @@ public:
       --scheme_start;
     }
     const std::string_view scheme = input.substr(scheme_start, scheme_sep - scheme_start);
-
-    uint8_t score = 0;
-    bool confirmed = false;
 
     // 1. Dangerous non-HTTP network/file schemes (php:// & expect:// belong to LFI PathTraversal)
     if (detail::iequals(scheme, "file") || detail::iequals(scheme, "gopher") ||
@@ -111,19 +183,22 @@ public:
       confirmed = true;
     }
 
-    // 2. Extract authority: everything between `://` and first `/`, `?`, `#`, or whitespace
-    const size_t auth_start = scheme_sep + 3;
+    evaluateAuthorityAt(input, scheme_sep + 3, verdict, score, confirmed);
+  }
+
+  static void evaluateAuthorityAt(std::string_view input, size_t auth_start, SyntaxVerdict& verdict,
+                                  uint8_t& score, bool& confirmed) noexcept {
+    // 2. Extract authority: everything between `://` (or `//`) and first delimiter
     size_t auth_end = auth_start;
     while (auth_end < input.size() && input[auth_end] != '/' && input[auth_end] != '?' &&
            input[auth_end] != '#' && !detail::isAsciiSpace(input[auth_end]) &&
-           input[auth_end] != '"' && input[auth_end] != '\'') {
+           input[auth_end] != '"' && input[auth_end] != '\'' && input[auth_end] != ',' &&
+           input[auth_end] != '}' && input[auth_end] != ')') {
       ++auth_end;
     }
-    std::string_view authority = input.substr(auth_start, auth_end - auth_start);
+    const std::string_view authority = input.substr(auth_start, auth_end - auth_start);
     if (authority.empty()) {
-      verdict.confidence = score;
-      if (confirmed) verdict.context = ExecutionContext::ConfirmedBreakout;
-      return verdict;
+      return;
     }
 
     // 3. Detect userinfo / backslash authority confusion: `http://good.com@127.0.0.1` or
@@ -162,23 +237,7 @@ public:
     }
 
     evaluateHost(host, auth_start, verdict, score, confirmed);
-
-    // Boost score if userinfo confusion combined with internal/metadata host
-    if (confirmed && (verdict.ast_flags & kSsrfAstUserinfoConfusion) != 0) {
-      score = std::min<uint8_t>(100, static_cast<uint8_t>(score + 5));
-    }
-
-    verdict.tokens_consumed = static_cast<uint16_t>(std::min<size_t>(input.size() / 4 + 1, 65535u));
-    verdict.confidence = score;
-    if (confirmed && score >= 70) {
-      verdict.context = ExecutionContext::ConfirmedBreakout;
-    } else if (score >= 40) {
-      verdict.context = ExecutionContext::SuspiciousExpr;
-    }
-    return verdict;
   }
-
-private:
   static void evaluateHost(std::string_view host, size_t offset, SyntaxVerdict& verdict,
                            uint8_t& score, bool& confirmed) noexcept {
     if (host.empty()) {
@@ -355,6 +414,108 @@ private:
     }
   }
 
+  /**
+   * Full RFC 4291 128-bit IPv6 parser (zero heap allocation) supporting:
+   *  - Zero compression `::` anywhere (`::1`, `::0001`, `0::1`, `::0:1`, `::`)
+   *  - Embedded IPv4 tail (`::ffff:127.0.0.1`, `64:ff9b::127.0.0.1`, `::127.0.0.1`)
+   */
+  [[nodiscard]] static bool parseIpv6(std::string_view inner,
+                                      std::array<uint16_t, 8>& out) noexcept {
+    out.fill(0);
+    if (inner.empty() || inner.size() > 64) {
+      return false;
+    }
+    std::array<uint16_t, 8> left{};
+    std::array<uint16_t, 8> right{};
+    size_t left_count = 0;
+    size_t right_count = 0;
+    bool seen_double_colon = false;
+
+    size_t pos = 0;
+    if (inner.starts_with("::")) {
+      seen_double_colon = true;
+      pos = 2;
+      if (pos == inner.size()) {
+        return true; // "::" -> all zeros
+      }
+    }
+
+    while (pos < inner.size()) {
+      const size_t colon = inner.find(':', pos);
+      const std::string_view seg =
+          (colon == std::string_view::npos) ? inner.substr(pos) : inner.substr(pos, colon - pos);
+      if (seg.empty()) {
+        return false;
+      }
+
+      // Check embedded dotted IPv4 tail (only valid as final segment)
+      if (colon == std::string_view::npos && seg.find('.') != std::string_view::npos) {
+        uint32_t v4 = 0;
+        bool obf = false;
+        if (!parseFlexibleIpv4(seg, v4, obf)) {
+          return false;
+        }
+        auto& dst = seen_double_colon ? right : left;
+        auto& cnt = seen_double_colon ? right_count : left_count;
+        if (cnt + 2 > 8) {
+          return false;
+        }
+        dst[cnt++] = static_cast<uint16_t>((v4 >> 16) & 0xFFFFu);
+        dst[cnt++] = static_cast<uint16_t>(v4 & 0xFFFFu);
+        break;
+      }
+
+      uint32_t val = 0;
+      if (!parseHex16(seg, val)) {
+        return false;
+      }
+      auto& dst = seen_double_colon ? right : left;
+      auto& cnt = seen_double_colon ? right_count : left_count;
+      if (cnt >= 8) {
+        return false;
+      }
+      dst[cnt++] = static_cast<uint16_t>(val);
+
+      if (colon == std::string_view::npos) {
+        break;
+      }
+      if (colon + 1 < inner.size() && inner[colon + 1] == ':') {
+        if (seen_double_colon) {
+          return false; // At most one `::` allowed
+        }
+        seen_double_colon = true;
+        pos = colon + 2;
+        if (pos == inner.size()) {
+          break;
+        }
+      } else {
+        pos = colon + 1;
+        if (pos == inner.size()) {
+          return false; // Trailing single ':'
+        }
+      }
+    }
+
+    if (!seen_double_colon) {
+      if (left_count != 8) {
+        return false;
+      }
+      out = left;
+      return true;
+    }
+    if (left_count + right_count > 7) {
+      return false;
+    }
+    for (size_t i = 0; i < left_count; ++i) {
+      out[i] = left[i];
+    }
+    const size_t right_start = 8 - right_count;
+    for (size_t i = 0; i < right_count; ++i) {
+      out[right_start + i] = right[i];
+    }
+    return true;
+  }
+
   static void evaluateIpv6(std::string_view inner, size_t offset, SyntaxVerdict& verdict,
                            uint8_t& score, bool& confirmed) noexcept {
     // Strip zone ID e.g. `fe80::1%25eth0`
@@ -362,61 +523,68 @@ private:
       inner = inner.substr(0, pct);
     }
 
-    // Loopback / unspecified: ::1, ::, 0:0:0:0:0:0:0:1, 0:0:0:0:0:0:0:0, ::0001
-    if (inner == "::1" || inner == "::" || inner == "::0" ||
-        detail::iequals(inner, "0:0:0:0:0:0:0:1") ||
-        detail::iequals(inner, "0:0:0:0:0:0:0:0") ||
-        detail::iequals(inner, "0000:0000:0000:0000:0000:0000:0000:0001")) {
-      verdict.addFlag(kSsrfAstIpv6Internal | kSsrfAstPrivateOrLoopbackIp,
-                      static_cast<uint32_t>(offset), static_cast<uint32_t>(inner.size()));
+    std::array<uint16_t, 8> g{};
+    if (!parseIpv6(inner, g)) {
+      return;
+    }
+
+    const bool prefix_zero_5 = (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0);
+    const bool prefix_zero_6 = prefix_zero_5 && (g[5] == 0);
+
+    // 1. Unspecified (::/128) or Loopback (::1/128) in ANY canonical/compressed/zero-padded form
+    if (prefix_zero_6 && g[6] == 0 && (g[7] == 0 || g[7] == 1)) {
+      verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(inner.size()));
+      verdict.addFlag(kSsrfAstPrivateOrLoopbackIp, static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(inner.size()));
       score = std::max<uint8_t>(score, 94);
       confirmed = true;
       return;
     }
 
-    // Link-local fe80::/10 or ULA fc00::/7 (fc.. / fd..)
-    if (detail::istartsWith(inner, "fe80:") || detail::istartsWith(inner, "fe9") ||
-        detail::istartsWith(inner, "fea") || detail::istartsWith(inner, "feb") ||
-        detail::istartsWith(inner, "fc") || detail::istartsWith(inner, "fd")) {
-      verdict.addFlag(kSsrfAstIpv6Internal | kSsrfAstPrivateOrLoopbackIp,
-                      static_cast<uint32_t>(offset), static_cast<uint32_t>(inner.size()));
+    // 2. Link-local fe80::/10 (fe80..febf) or ULA fc00::/7 (fc00..fdff)
+    if ((g[0] & 0xFFC0u) == 0xFE80u || (g[0] & 0xFE00u) == 0xFC00u) {
+      verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(inner.size()));
+      verdict.addFlag(kSsrfAstPrivateOrLoopbackIp, static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(inner.size()));
       score = std::max<uint8_t>(score, 90);
       confirmed = true;
       return;
     }
 
-    // IPv4-mapped IPv6: `::ffff:127.0.0.1`, `::ffff:169.254.169.254`, `::ffff:7f00:1`,
-    // `0:0:0:0:0:ffff:127.0.0.1`
-    size_t ffff_pos = std::string_view::npos;
-    for (size_t i = 0; i + 5 <= inner.size(); ++i) {
-      if (detail::istartsWith(inner.substr(i), "ffff:")) {
-        ffff_pos = i + 5;
-        break;
+    // 3. Embedded IPv4 prefixes:
+    //    - IPv4-mapped `::ffff:0:0/96`
+    //    - IPv4-translated `::ffff:0:0:0/96` (RFC 2765)
+    //    - NAT64 `64:ff9b::/96` (RFC 6052)
+    //    - IPv4-compatible `::/96` (deprecated, still accepted by many stacks)
+    const bool is_v4_mapped = prefix_zero_5 && (g[5] == 0xFFFFu);
+    const bool is_v4_translated =
+        (g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0xFFFFu && g[5] == 0);
+    const bool is_nat64 =
+        (g[0] == 0x0064u && g[1] == 0xFF9Bu && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0);
+    const bool is_v4_compat = prefix_zero_6 && (g[6] != 0 || g[7] > 1);
+    if (is_v4_mapped || is_v4_translated || is_nat64 || is_v4_compat) {
+      const uint32_t mapped_ip =
+          (static_cast<uint32_t>(g[6]) << 16) | static_cast<uint32_t>(g[7]);
+      const bool prev_confirmed = confirmed;
+      classifyIpv4(mapped_ip, true, offset, inner.size(), verdict, score, confirmed);
+      if (confirmed && !prev_confirmed) {
+        verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
+                        static_cast<uint32_t>(inner.size()));
       }
+      return;
     }
-    if (ffff_pos != std::string_view::npos && ffff_pos < inner.size()) {
-      const std::string_view tail = inner.substr(ffff_pos);
-      uint32_t mapped_ip = 0;
-      bool obf = false;
-      if (parseFlexibleIpv4(tail, mapped_ip, obf)) {
-        verdict.addFlag(kSsrfAstIpv6Internal | kSsrfAstObfuscatedIp,
-                        static_cast<uint32_t>(offset), static_cast<uint32_t>(inner.size()));
-        if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
-        classifyIpv4(mapped_ip, true, offset, inner.size(), verdict, score, confirmed);
-        return;
-      }
-      // Hex pair form: `::ffff:7f00:1` or `::ffff:a9fe:a9fe`
-      if (const size_t colon = tail.find(':'); colon != std::string_view::npos) {
-        const std::string_view hi_s = tail.substr(0, colon);
-        const std::string_view lo_s = tail.substr(colon + 1);
-        uint32_t hi = 0;
-        uint32_t lo = 0;
-        if (parseHex16(hi_s, hi) && parseHex16(lo_s, lo)) {
-          verdict.addFlag(kSsrfAstIpv6Internal | kSsrfAstObfuscatedIp,
-                          static_cast<uint32_t>(offset), static_cast<uint32_t>(inner.size()));
-          if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
-          classifyIpv4((hi << 16) | lo, true, offset, inner.size(), verdict, score, confirmed);
-        }
+
+    // 4. 6to4 `2002:<ipv4>::/16`
+    if (g[0] == 0x2002u) {
+      const uint32_t embedded_ip =
+          (static_cast<uint32_t>(g[1]) << 16) | static_cast<uint32_t>(g[2]);
+      const bool prev_confirmed = confirmed;
+      classifyIpv4(embedded_ip, true, offset, inner.size(), verdict, score, confirmed);
+      if (confirmed && !prev_confirmed) {
+        verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
+                        static_cast<uint32_t>(inner.size()));
       }
     }
   }
