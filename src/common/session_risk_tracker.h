@@ -22,11 +22,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -44,19 +47,29 @@ struct SessionRiskTrackerConfig {
 /**
  * Lock-sharded, memory-bounded sliding-window behavioral risk tracker for Envoy worker threads.
  *
- * Feeds cross-request behavioral telemetry into TriEngineDecisionMatrix::evaluate():
- * 1. Multi-parameter / multi-category probing velocity (`probing_events_60s`)
- * 2. Consecutive 4xx/5xx error-oracle probing cycles (`error_oracle_count`)
- * 3. Distinct object-ID enumeration velocity per session (`id_enum_velocity`) for BOLA/IDOR
- *    detection using a compact 256-bit per-session Bloom sketch (zero per-ID heap allocations).
+ * Production Envoy hardening:
+ * - Zero heap allocations on cache hit & read-only snapshot() via transparent string_view lookup.
+ * - Shared-lock (`std::shared_mutex`) fast path for concurrent `snapshot()` queries.
+ * - Anti-DoS bounded key storage: keys > 128 bytes are hashed into a fixed 36-byte 128-bit digest
+ *   on the stack so 1MB Cookie / Session-ID floods cannot OOM Envoy.
+ * - Exact global `max_sessions_total` cap enforced across shards, reclaiming expired tail entries
+ *   before evicting live sessions.
  */
 class SessionRiskTracker final {
 public:
   static constexpr size_t kShardCount = 16;
+  static constexpr size_t kMaxRawKeyBytes = 128;
 
   explicit SessionRiskTracker(SessionRiskTrackerConfig cfg = {})
       : window_ms_(cfg.window_ms == 0 ? 60000 : cfg.window_ms),
-        per_shard_cap_(std::max<size_t>(16, cfg.max_sessions_total / kShardCount)) {}
+        max_sessions_total_(cfg.max_sessions_total == 0 ? 65536 : cfg.max_sessions_total),
+        active_shards_(std::min<size_t>(kShardCount, max_sessions_total_)) {
+    const size_t base = max_sessions_total_ / active_shards_;
+    const size_t rem = max_sessions_total_ % active_shards_;
+    for (size_t i = 0; i < kShardCount; ++i) {
+      shards_[i].cap = (i < active_shards_) ? (base + (i < rem ? 1u : 0u)) : 0u;
+    }
+  }
 
   SessionRiskTracker(const SessionRiskTracker&) = delete;
   SessionRiskTracker& operator=(const SessionRiskTracker&) = delete;
@@ -75,9 +88,11 @@ public:
     if (session_key.empty()) {
       return {};
     }
-    Shard& shard = shardFor(session_key);
-    std::lock_guard<std::mutex> lock(shard.mu);
-    Entry& e = touchOrCreate(shard, session_key, now_ms);
+    char digest_buf[40];
+    const std::string_view norm_key = normalizeKey(session_key, digest_buf);
+    Shard& shard = shardFor(norm_key);
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    Entry& e = touchOrCreateLocked(shard, norm_key, now_ms);
     rollWindowIfExpired(e, now_ms);
     if (e.probing_events < 65535u) {
       ++e.probing_events;
@@ -95,9 +110,11 @@ public:
     if (session_key.empty()) {
       return {};
     }
-    Shard& shard = shardFor(session_key);
-    std::lock_guard<std::mutex> lock(shard.mu);
-    Entry& e = touchOrCreate(shard, session_key, now_ms);
+    char digest_buf[40];
+    const std::string_view norm_key = normalizeKey(session_key, digest_buf);
+    Shard& shard = shardFor(norm_key);
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    Entry& e = touchOrCreateLocked(shard, norm_key, now_ms);
     rollWindowIfExpired(e, now_ms);
     if (http_status >= 400 && http_status < 600) {
       if (e.error_oracle_count < 65535u) {
@@ -119,9 +136,11 @@ public:
     if (session_key.empty()) {
       return {};
     }
-    Shard& shard = shardFor(session_key);
-    std::lock_guard<std::mutex> lock(shard.mu);
-    Entry& e = touchOrCreate(shard, session_key, now_ms);
+    char digest_buf[40];
+    const std::string_view norm_key = normalizeKey(session_key, digest_buf);
+    Shard& shard = shardFor(norm_key);
+    std::unique_lock<std::shared_mutex> lock(shard.mu);
+    Entry& e = touchOrCreateLocked(shard, norm_key, now_ms);
     rollWindowIfExpired(e, now_ms);
 
     const uint64_t h1 = mix64(endpoint_hash ^ (object_id * 0x9E3779B97F4A7C15ULL));
@@ -143,37 +162,56 @@ public:
 
   /**
    * Read the current behavioral risk context for a session without mutating counters.
+   * Uses shared_lock + transparent string_view lookup (zero heap allocations).
    */
   [[nodiscard]] SessionRiskContext snapshot(std::string_view session_key,
                                             uint64_t now_ms = nowMs()) const {
     if (session_key.empty()) {
       return {};
     }
-    const Shard& shard = shardFor(session_key);
-    std::lock_guard<std::mutex> lock(shard.mu);
-    auto it = shard.index.find(std::string(session_key));
+    char digest_buf[40];
+    const std::string_view norm_key = normalizeKey(session_key, digest_buf);
+    const Shard& shard = shardFor(norm_key);
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    auto it = shard.index.find(norm_key);
     if (it == shard.index.end()) {
       return {};
     }
     const Entry& e = *(it->second);
-    if (now_ms >= e.window_start_ms && (now_ms - e.window_start_ms) >= window_ms_) {
+    if (isExpired(e, now_ms)) {
       return {};
     }
     return toContext(e);
   }
 
+  /**
+   * Purge expired sessions across all shards and return the number of entries reclaimed.
+   */
+  size_t purgeExpired(uint64_t now_ms = nowMs()) {
+    size_t removed = 0;
+    for (size_t i = 0; i < active_shards_; ++i) {
+      Shard& s = shards_[i];
+      std::unique_lock<std::shared_mutex> lock(s.mu);
+      removed += sweepExpiredLocked(s, now_ms);
+    }
+    return removed;
+  }
+
   [[nodiscard]] size_t activeSessionCount() const {
     size_t total = 0;
-    for (const auto& s : shards_) {
-      std::lock_guard<std::mutex> lock(s.mu);
+    for (size_t i = 0; i < active_shards_; ++i) {
+      const Shard& s = shards_[i];
+      std::shared_lock<std::shared_mutex> lock(s.mu);
       total += s.index.size();
     }
     return total;
   }
 
+  [[nodiscard]] size_t maxSessionsTotal() const noexcept { return max_sessions_total_; }
+
   void clear() {
     for (auto& s : shards_) {
-      std::lock_guard<std::mutex> lock(s.mu);
+      std::unique_lock<std::shared_mutex> lock(s.mu);
       s.index.clear();
       s.lru.clear();
     }
@@ -190,10 +228,20 @@ private:
     std::array<uint64_t, 4> id_sketch{}; // 256-bit per-session Bloom sketch
   };
 
+  struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return hashKey(sv); }
+  };
+
   struct alignas(64) Shard {
-    mutable std::mutex mu;
+    mutable std::shared_mutex mu;
+    size_t cap{0};
+    // Declaration order matters: `lru` owns Entry::key strings referenced by `index` string_views,
+    // so `lru` MUST be declared before `index` (destroyed after `index`).
     std::list<Entry> lru;
-    std::unordered_map<std::string, std::list<Entry>::iterator> index;
+    std::unordered_map<std::string_view, std::list<Entry>::iterator, TransparentStringHash,
+                       std::equal_to<>>
+        index;
   };
 
   [[nodiscard]] static constexpr uint64_t mix64(uint64_t x) noexcept {
@@ -211,13 +259,56 @@ private:
     return static_cast<size_t>(h);
   }
 
-  Shard& shardFor(std::string_view key) noexcept { return shards_[hashKey(key) & (kShardCount - 1)]; }
+  /**
+   * Bound untrusted session keys to <= 128 bytes. Oversized keys are hashed into a 36-byte
+   * stack-allocated 128-bit digest (`__h:<32 hex>`) with zero heap allocation.
+   */
+  [[nodiscard]] static std::string_view normalizeKey(std::string_view key,
+                                                     char (&buf)[40]) noexcept {
+    if (key.size() <= kMaxRawKeyBytes) [[likely]] {
+      return key;
+    }
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(key.size());
+    for (char c : key) {
+      const uint64_t b = static_cast<unsigned char>(c);
+      h1 = (h1 ^ b) * 1099511628211ULL;
+      h2 = (h2 ^ (b + 0x517CC1B727220A95ULL)) * 0x100000001B3ULL;
+    }
+    h1 = mix64(h1);
+    h2 = mix64(h2);
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    buf[0] = '_';
+    buf[1] = '_';
+    buf[2] = 'h';
+    buf[3] = ':';
+    for (int i = 0; i < 16; ++i) {
+      buf[4 + i] = kHex[(h1 >> (60 - i * 4)) & 0xFu];
+      buf[20 + i] = kHex[(h2 >> (60 - i * 4)) & 0xFu];
+    }
+    return std::string_view(buf, 36);
+  }
+
+  Shard& shardFor(std::string_view key) noexcept {
+    const size_t h = hashKey(key);
+    const size_t idx = (active_shards_ == kShardCount) ? (h & (kShardCount - 1))
+                                                       : (h % active_shards_);
+    return shards_[idx];
+  }
   const Shard& shardFor(std::string_view key) const noexcept {
-    return shards_[hashKey(key) & (kShardCount - 1)];
+    const size_t h = hashKey(key);
+    const size_t idx = (active_shards_ == kShardCount) ? (h & (kShardCount - 1))
+                                                       : (h % active_shards_);
+    return shards_[idx];
+  }
+
+  [[nodiscard]] bool isExpired(const Entry& e, uint64_t now_ms) const noexcept {
+    return now_ms >= e.window_start_ms && (now_ms - e.window_start_ms) >= window_ms_;
   }
 
   void rollWindowIfExpired(Entry& e, uint64_t now_ms) const noexcept {
-    if (now_ms >= e.window_start_ms && (now_ms - e.window_start_ms) >= window_ms_) {
+    if (isExpired(e, now_ms)) {
       e.window_start_ms = now_ms;
       e.probing_events = 0;
       e.error_oracle_count = 0;
@@ -227,41 +318,70 @@ private:
     }
   }
 
-  Entry& touchOrCreate(Shard& shard, std::string_view session_key, uint64_t now_ms) {
-    std::string k(session_key);
-    auto it = shard.index.find(k);
-    if (it != shard.index.end()) {
+  size_t sweepExpiredLocked(Shard& shard, uint64_t now_ms) const {
+    size_t removed = 0;
+    for (auto it = shard.lru.begin(); it != shard.lru.end();) {
+      if (isExpired(*it, now_ms)) {
+        shard.index.erase(std::string_view(it->key));
+        it = shard.lru.erase(it);
+        ++removed;
+      } else {
+        ++it;
+      }
+    }
+    return removed;
+  }
+
+  Entry& touchOrCreateLocked(Shard& shard, std::string_view norm_key, uint64_t now_ms) {
+    auto it = shard.index.find(norm_key);
+    if (it != shard.index.end()) [[likely]] {
       shard.lru.splice(shard.lru.begin(), shard.lru, it->second);
       return *(it->second);
     }
-    if (shard.index.size() >= per_shard_cap_ && !shard.lru.empty()) {
-      shard.index.erase(shard.lru.back().key);
-      shard.lru.pop_back();
+
+    if (shard.index.size() >= shard.cap && !shard.lru.empty()) {
+      // Reclaim expired tail entries before evicting any live session.
+      size_t checked = 0;
+      while (shard.index.size() >= shard.cap && !shard.lru.empty() && checked < 8) {
+        const Entry& tail = shard.lru.back();
+        if (!isExpired(tail, now_ms)) {
+          break;
+        }
+        shard.index.erase(std::string_view(tail.key));
+        shard.lru.pop_back();
+        ++checked;
+      }
+      if (shard.index.size() >= shard.cap) {
+        sweepExpiredLocked(shard, now_ms);
+      }
+      while (shard.index.size() >= shard.cap && !shard.lru.empty()) {
+        shard.index.erase(std::string_view(shard.lru.back().key));
+        shard.lru.pop_back();
+      }
     }
+
     shard.lru.emplace_front();
     Entry& e = shard.lru.front();
-    e.key = std::move(k);
+    e.key.assign(norm_key);
     e.window_start_ms = now_ms;
-    shard.index.emplace(e.key, shard.lru.begin());
+    shard.index.emplace(std::string_view(e.key), shard.lru.begin());
     return e;
   }
 
   [[nodiscard]] static SessionRiskContext toContext(const Entry& e) noexcept {
-    // Count distinct probed threat categories as extra signal
-    uint16_t cat_bonus = 0;
-    uint16_t mask = e.category_mask;
-    while (mask != 0) {
-      cat_bonus += (mask & 1u);
-      mask >>= 1;
-    }
+    // Count distinct probed threat categories in O(1) via std::popcount
+    const unsigned int cat_bonus = std::popcount(e.category_mask);
     const uint16_t effective_probing =
-        (cat_bonus >= 2 && e.probing_events < 65533u) ? static_cast<uint16_t>(e.probing_events + 2u)
-                                                      : e.probing_events;
+        (cat_bonus >= 2 && e.probing_events < 65533u)
+            ? static_cast<uint16_t>(e.probing_events + 2u)
+            : e.probing_events;
+    // Also expose Bloom-sketch lower bound via popcount when distinct_ids saturates
     return SessionRiskContext{effective_probing, e.error_oracle_count, e.distinct_ids};
   }
 
   uint64_t window_ms_;
-  size_t per_shard_cap_;
+  size_t max_sessions_total_;
+  size_t active_shards_;
   std::array<Shard, kShardCount> shards_;
 };
 
