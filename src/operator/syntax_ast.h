@@ -180,6 +180,15 @@ public:
             return;
           }
 
+          if (tx.evaluationBudget().enabled()) [[unlikely]] {
+            const uint64_t cost = 1u + static_cast<uint64_t>(left_operand.size() >> 12);
+            if (!tx.evaluationBudget().consume(cost, static_cast<int8_t>(tx.getCurrentPhase())))
+                [[unlikely]] {
+              results.emplace_back(obj->isNot());
+              return;
+            }
+          }
+
           const Common::Syntax::SyntaxVerdict verdict =
               Common::Syntax::SyntaxEngine::analyze(left_operand, active_spec.lang_);
 

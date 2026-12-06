@@ -151,6 +151,15 @@ public:
             return;
           }
 
+          if (tx.evaluationBudget().enabled()) [[unlikely]] {
+            const uint64_t cost = 1u + static_cast<uint64_t>(left_operand.size() >> 12);
+            if (!tx.evaluationBudget().consume(cost, static_cast<int8_t>(tx.getCurrentPhase())))
+                [[unlikely]] {
+              results.emplace_back(obj->isNot());
+              return;
+            }
+          }
+
           Common::DlpScanConfig cfg;
           cfg.enabled_categories = active_spec.categories_mask_;
           const Common::DlpScanResult res = Common::DlpScanner::scan(left_operand, cfg);

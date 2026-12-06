@@ -65,12 +65,15 @@ public:
 public:
   SemanticScore(std::string&& literal_value, bool is_not, std::string_view curr_rule_file_path)
       : OperatorBase(std::move(literal_value), is_not) {
+    (void)curr_rule_file_path;
     spec_ = parseSpec(literal_value_);
   }
 
   SemanticScore(std::unique_ptr<Macro::MacroBase>&& macro, bool is_not,
                 std::string_view curr_rule_file_path)
-      : OperatorBase(std::move(macro), is_not) {}
+      : OperatorBase(std::move(macro), is_not) {
+    (void)curr_rule_file_path;
+  }
 
 public:
   static ParsedSpec parseSpec(std::string_view raw) {
@@ -210,6 +213,15 @@ public:
           if (!active_spec.valid_ || left_operand.empty()) {
             results.emplace_back(false);
             return;
+          }
+
+          if (tx.evaluationBudget().enabled()) [[unlikely]] {
+            const uint64_t cost = 1u + static_cast<uint64_t>(left_operand.size() >> 12);
+            if (!tx.evaluationBudget().consume(cost, static_cast<int8_t>(tx.getCurrentPhase())))
+                [[unlikely]] {
+              results.emplace_back(obj->isNot());
+              return;
+            }
           }
 
           const Common::SemanticResult res = Common::SemanticScorer::score(left_operand);
