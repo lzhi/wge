@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 #include "operator_base.h"
@@ -53,6 +54,14 @@ public:
     size_t i = 0;
 
     while (i < len) {
+      if (i + 8 <= len) {
+        uint64_t chunk;
+        ::memcpy(&chunk, data + i, sizeof(chunk));
+        if ((chunk & 0x8080808080808080ULL) == 0) [[likely]] {
+          i += 8;
+          continue;
+        }
+      }
       const uint8_t c0 = data[i];
       if (c0 <= 0x7F) {
         ++i;

@@ -21,6 +21,7 @@
 #include "scanner.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include "../assert.h"
 #include "../string.h"
@@ -70,18 +71,58 @@ inline bool endsWithIgnoreCase(std::string_view subject, std::string_view lower_
 }
 
 inline size_t findIgnoreCase(std::string_view subject, std::string_view lower_pattern) {
-  if (lower_pattern.empty()) {
+  const size_t nlen = lower_pattern.size();
+  if (nlen == 0) {
     return 0;
   }
-  if (subject.size() < lower_pattern.size()) {
+  const size_t hlen = subject.size();
+  if (hlen < nlen) {
     return std::string_view::npos;
   }
-  auto it = std::search(subject.begin(), subject.end(), lower_pattern.begin(), lower_pattern.end(),
-                        [](char a, char b) {
-                          return asciiToLower(static_cast<unsigned char>(a)) ==
-                                 static_cast<unsigned char>(b);
-                        });
-  return it != subject.end() ? static_cast<size_t>(it - subject.begin()) : std::string_view::npos;
+
+  const unsigned char first = static_cast<unsigned char>(lower_pattern[0]);
+  const char* const h = subject.data();
+  const char* const p = lower_pattern.data();
+  const size_t limit = hlen - nlen;
+
+  if (first < 'a' || first > 'z') {
+    size_t pos = 0;
+    while (pos <= limit) {
+      const void* hit = ::memchr(h + pos, first, limit - pos + 1);
+      if (!hit) {
+        return std::string_view::npos;
+      }
+      pos = static_cast<size_t>(static_cast<const char*>(hit) - h);
+      size_t j = 1;
+      for (; j < nlen; ++j) {
+        if (asciiToLower(static_cast<unsigned char>(h[pos + j])) !=
+            static_cast<unsigned char>(p[j])) {
+          break;
+        }
+      }
+      if (j == nlen) {
+        return pos;
+      }
+      ++pos;
+    }
+    return std::string_view::npos;
+  }
+
+  for (size_t i = 0; i <= limit; ++i) {
+    if ((static_cast<unsigned char>(h[i]) | 0x20U) == first) {
+      size_t j = 1;
+      for (; j < nlen; ++j) {
+        if (asciiToLower(static_cast<unsigned char>(h[i + j])) !=
+            static_cast<unsigned char>(p[j])) {
+          break;
+        }
+      }
+      if (j == nlen) {
+        return i;
+      }
+    }
+  }
+  return std::string_view::npos;
 }
 } // namespace
 

@@ -20,9 +20,9 @@
  */
 #pragma once
 
-#include <bitset>
 #include <charconv>
 
+#include "../common/regex_prefilter.h"
 #include "operator_base.h"
 
 namespace Wge {
@@ -33,10 +33,12 @@ class ValidateByteRange final : public OperatorBase {
 public:
   ValidateByteRange(std::string&& literal_value, bool is_not, std::string_view curr_rule_file_path)
       : OperatorBase(std::move(literal_value), is_not) {
+    forbidden_mask_.setAll();
+
     // Split the literal value into tokens.
     std::vector<std::string_view> tokens = Common::SplitTokens(literal_value_, ',');
 
-    // Fill the byte range.
+    // Fill the allowed byte range by clearing allowed bytes from forbidden_mask_.
     for (auto& token : tokens) {
       auto trimSpaces = [](std::string_view sv) {
         while (!sv.empty() && sv.front() == ' ') {
@@ -60,17 +62,15 @@ public:
         auto [p1, ec1] = std::from_chars(start.data(), start.data() + start.size(), start_value);
         auto [p2, ec2] = std::from_chars(end.data(), end.data() + end.size(), end_value);
         if (ec1 == std::errc{} && p1 == start.data() + start.size() && ec2 == std::errc{} &&
-            p2 == end.data() + end.size() && start_value <= end_value &&
-            end_value < byte_range_.size()) {
-          for (uint32_t i = start_value; i <= end_value; ++i) {
-            byte_range_.set(i);
-          }
+            p2 == end.data() + end.size() && start_value <= end_value && end_value < 256) {
+          forbidden_mask_.clearRange(static_cast<uint8_t>(start_value),
+                                     static_cast<uint8_t>(end_value));
         }
       } else {
         uint32_t value = 0;
         auto [p1, ec1] = std::from_chars(token.data(), token.data() + token.size(), value);
-        if (ec1 == std::errc{} && p1 == token.data() + token.size() && value < byte_range_.size()) {
-          byte_range_.set(value);
+        if (ec1 == std::errc{} && p1 == token.data() + token.size() && value < 256) {
+          forbidden_mask_.clear(static_cast<uint8_t>(value));
         }
       }
     }
@@ -84,26 +84,25 @@ public:
   }
 
 public:
+  const Common::ByteMask256& forbiddenMask() const noexcept { return forbidden_mask_; }
+
   void evaluate(Transaction& t, const Common::Variant& operand, Results& results) const override {
     performComparison<std::string_view, std::string_view>(
         t, operand, "", results,
-        [](Transaction& t, std::string_view left_operand, std::string_view right_operand,
+        [](Transaction& t, std::string_view left_operand, std::string_view /*right_operand*/,
            Results& results, void* user_data) {
           const ValidateByteRange* obj = reinterpret_cast<const ValidateByteRange*>(user_data);
-          for (auto& c : left_operand) {
-            if (!obj->byte_range_.test(static_cast<uint8_t>(c))) {
-              results.emplace_back(true);
-              return;
-            }
+          if (left_operand.empty()) {
+            results.emplace_back(false);
+            return;
           }
-
-          results.emplace_back(false);
+          results.emplace_back(t.getByteMask(left_operand).intersects(obj->forbidden_mask_));
         },
         const_cast<ValidateByteRange*>(this));
   }
 
 private:
-  std::bitset<256> byte_range_;
+  Common::ByteMask256 forbidden_mask_;
 };
 } // namespace Operator
 } // namespace Wge

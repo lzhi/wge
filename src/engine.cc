@@ -43,6 +43,9 @@
 #include "operator/pm_from_file.h"
 #include "operator/rx.h"
 #include "operator/streq.h"
+#include "operator/validate_byte_range.h"
+#include "operator/validate_url_encoding.h"
+#include "operator/validate_utf8_encoding.h"
 #include "operator/within.h"
 #include "variable/collection_base.h"
 #include "variable/tx.h"
@@ -534,6 +537,31 @@ bool extractOperatorPrefilter(const Operator::OperatorBase* op, uint16_t& out_mi
     out_min_len = 2;
     constexpr uint64_t kAlphaUnder1 = 0x07FFFFFE87FFFFFEULL; // 'A'-'Z', '_', 'a'-'z'
     out_masks[0] = Common::ByteMask256{{~0ULL, ~kAlphaUnder1, ~0ULL, ~0ULL}};
+    out_mask_count = 1;
+    return true;
+  }
+
+  if (const auto* vbr = dynamic_cast<const Operator::ValidateByteRange*>(op)) {
+    // Exact necessary & sufficient condition: at least one byte outside the allowed range.
+    out_min_len = 1;
+    out_masks[0] = vbr->forbiddenMask();
+    out_mask_count = 1;
+    return true;
+  }
+
+  if (dynamic_cast<const Operator::ValidateUrlEncoding*>(op)) {
+    // Proven necessary condition: invalid %XX encoding requires at least one '%' byte.
+    out_min_len = 1;
+    out_masks[0] = Common::ByteMask256{{(1ULL << '%'), 0ULL, 0ULL, 0ULL}};
+    out_mask_count = 1;
+    return true;
+  }
+
+  if (dynamic_cast<const Operator::ValidateUtf8Encoding*>(op)) {
+    // Proven necessary condition: all ASCII bytes (0x00..0x7F) are valid UTF-8, so invalid
+    // UTF-8 requires at least one non-ASCII byte (>= 0x80).
+    out_min_len = 1;
+    out_masks[0].setNonAscii();
     out_mask_count = 1;
     return true;
   }

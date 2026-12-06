@@ -41,13 +41,25 @@ public:
   [[nodiscard]] bool isParamLimitExceeded() const noexcept { return param_limit_exceeded_; }
 
   void clear() {
-    query_param_map_.clear();
+    if (map_built_) {
+      query_param_map_.clear();
+      map_built_ = false;
+    }
     query_param_linked_.clear();
     param_limit_exceeded_ = false;
   }
 
 public:
   const std::unordered_multimap<std::string_view, std::string_view>& get() const {
+    if (!map_built_) [[unlikely]] {
+      map_built_ = true;
+      if (!query_param_linked_.empty()) {
+        query_param_map_.reserve(query_param_linked_.size());
+        for (const auto& [k, v] : query_param_linked_) {
+          query_param_map_.emplace(k, v);
+        }
+      }
+    }
     return query_param_map_;
   }
 
@@ -63,6 +75,9 @@ public:
    * html_decode_buffer parameter to ensure the lifetime of the key and value.
    */
   void merge(const std::vector<std::pair<std::string_view, std::string_view>>& query_params) {
+    if (query_params.empty()) {
+      return;
+    }
     query_param_linked_.reserve(query_param_linked_.size() + query_params.size());
     for (const auto& [key, value] : query_params) {
       // Skip empty values
@@ -75,12 +90,15 @@ public:
       }
 
       query_param_linked_.emplace_back(key, value);
-      query_param_map_.emplace(key, value);
+      if (map_built_) {
+        query_param_map_.emplace(key, value);
+      }
     }
   }
 
 private:
-  std::unordered_multimap<std::string_view, std::string_view> query_param_map_;
+  mutable std::unordered_multimap<std::string_view, std::string_view> query_param_map_;
+  mutable bool map_built_{false};
   std::vector<std::pair<std::string_view, std::string_view>> query_param_linked_;
   size_t max_params_{0};
   bool param_limit_exceeded_{false};

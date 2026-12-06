@@ -22,8 +22,8 @@
 
 #include <cstring>
 #include <forward_list>
+#include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include <url_decode.h>
@@ -56,22 +56,22 @@
         }
         return;
       }
-      std::string_view raw_key =
+      std::string_view final_key =
           key_len != 0 ? std::string_view(p_start_key, key_len) : std::string_view{};
-      std::string_view raw_value =
+      std::string_view final_value =
           value_len != 0 ? std::string_view(p_start_value, value_len) : std::string_view{};
-      std::string decoded_key_str, decoded_value_str;
-      std::string_view final_key = raw_key;
-      std::string_view final_value = raw_value;
-      if (!raw_key.empty() && urlDecode(raw_key, decoded_key_str)) {
-        urldecoded_storage.emplace_front(std::move(decoded_key_str));
-        final_key = urldecoded_storage.front();
+      if (may_need_decode) {
+        std::string decoded_str;
+        if (!final_key.empty() && urlDecode(final_key, decoded_str)) {
+          urldecoded_storage.emplace_front(std::move(decoded_str));
+          final_key = urldecoded_storage.front();
+          decoded_str.clear();
+        }
+        if (!final_value.empty() && urlDecode(final_value, decoded_str)) {
+          urldecoded_storage.emplace_front(std::move(decoded_str));
+          final_value = urldecoded_storage.front();
+        }
       }
-      if (!raw_value.empty() && urlDecode(raw_value, decoded_value_str)) {
-        urldecoded_storage.emplace_front(std::move(decoded_value_str));
-        final_value = urldecoded_storage.front();
-      }
-      query_params.insert({final_key, final_value});
       query_params_linked.emplace_back(final_key, final_value);
 
       p_start_key = nullptr;
@@ -93,11 +93,9 @@
 
 static void
 parseQueryParam(std::string_view input,
-                std::unordered_multimap<std::string_view, std::string_view>& query_params,
                 std::vector<std::pair<std::string_view, std::string_view>>& query_params_linked,
                 std::forward_list<std::string>& urldecoded_storage, size_t max_params = 0,
                 bool* param_limit_exceeded = nullptr) {
-  query_params.clear();
   query_params_linked.clear();
   if (param_limit_exceeded) {
     *param_limit_exceeded = false;
@@ -105,6 +103,9 @@ parseQueryParam(std::string_view input,
   if (input.empty()) {
     return;
   }
+
+  const bool may_need_decode = (::memchr(input.data(), '%', input.size()) != nullptr ||
+                                ::memchr(input.data(), '+', input.size()) != nullptr);
 
   const char* p = input.data();
   const char* pe = p + input.size();

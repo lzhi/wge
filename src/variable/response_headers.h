@@ -37,6 +37,19 @@ public:
         is_names_(is_names) {}
 
 protected:
+  static inline bool headerNameEquals(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (Common::asciiToLower(static_cast<unsigned char>(a[i])) !=
+          Common::asciiToLower(static_cast<unsigned char>(b[i]))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   inline void addResultItem(Common::EvaluateResults& result, std::string_view key,
                             std::string_view value) const {
     result.emplace_back(is_names_ ? key : value, key);
@@ -51,7 +64,15 @@ protected:
     int64_t count = 0;
     switch (subNameType()) {
       [[likely]] case SubNameType::Literal : {
-        count += t.httpExtractor().response_header_find_(sub_name_).size();
+        if (t.httpExtractor().response_header_traversal_) [[likely]] {
+          for (const auto& [key, value] : t.getResponseHeadersList()) {
+            if (headerNameEquals(key, sub_name_)) {
+              ++count;
+            }
+          }
+        } else if (t.httpExtractor().response_header_find_) {
+          count += t.httpExtractor().response_header_find_(sub_name_).size();
+        }
       }
       break;
     case SubNameType::Regex:
@@ -69,14 +90,21 @@ protected:
     case SubNameType::Macro: {
       Common::EvaluateResults macro_result;
       evaluateMacro(t, macro_result);
+      const bool use_list = static_cast<bool>(t.httpExtractor().response_header_traversal_);
       for (auto& r : macro_result) {
         assert(IS_STRING_VIEW_VARIANT(r.variant_));
         if (IS_STRING_VIEW_VARIANT(r.variant_)) {
           std::string_view sub_name = std::get<std::string_view>(r.variant_);
-          std::vector<std::string_view> values = t.httpExtractor().response_header_find_(
-              std::string(sub_name.data(), sub_name.size()));
-          for (auto& value : values) {
-            ++count;
+          if (use_list) [[likely]] {
+            for (const auto& [key, value] : t.getResponseHeadersList()) {
+              if (headerNameEquals(key, sub_name)) {
+                ++count;
+              }
+            }
+          } else if (t.httpExtractor().response_header_find_) {
+            std::vector<std::string_view> values = t.httpExtractor().response_header_find_(
+                std::string(sub_name.data(), sub_name.size()));
+            count += static_cast<int64_t>(values.size());
           }
         }
       }
@@ -112,9 +140,17 @@ protected:
   void evaluateSpecify(Transaction& t, Common::EvaluateResults& result) const override {
     switch (subNameType()) {
       [[likely]] case SubNameType::Literal : {
-        std::vector<std::string_view> values = t.httpExtractor().response_header_find_(sub_name_);
-        for (auto& value : values) {
-          addResultItem(result, sub_name_, value);
+        if (t.httpExtractor().response_header_traversal_) [[likely]] {
+          for (const auto& [key, value] : t.getResponseHeadersList()) {
+            if (headerNameEquals(key, sub_name_)) {
+              addResultItem(result, sub_name_, value);
+            }
+          }
+        } else if (t.httpExtractor().response_header_find_) {
+          std::vector<std::string_view> values = t.httpExtractor().response_header_find_(sub_name_);
+          for (auto& value : values) {
+            addResultItem(result, sub_name_, value);
+          }
         }
       }
       break;
@@ -133,14 +169,23 @@ protected:
     case SubNameType::Macro: {
       Common::EvaluateResults macro_result;
       evaluateMacro(t, macro_result);
+      const bool use_list = static_cast<bool>(t.httpExtractor().response_header_traversal_);
       for (auto& r : macro_result) {
         assert(IS_STRING_VIEW_VARIANT(r.variant_));
         if (IS_STRING_VIEW_VARIANT(r.variant_)) {
           std::string_view sub_name = std::get<std::string_view>(r.variant_);
-          std::vector<std::string_view> values = t.httpExtractor().response_header_find_(
-              std::string(sub_name.data(), sub_name.size()));
-          for (auto& value : values) {
-            addResultItem(result, sub_name, value);
+          if (use_list) [[likely]] {
+            for (const auto& [key, value] : t.getResponseHeadersList()) {
+              if (headerNameEquals(key, sub_name)) {
+                addResultItem(result, sub_name, value);
+              }
+            }
+          } else if (t.httpExtractor().response_header_find_) {
+            std::vector<std::string_view> values = t.httpExtractor().response_header_find_(
+                std::string(sub_name.data(), sub_name.size()));
+            for (auto& value : values) {
+              addResultItem(result, sub_name, value);
+            }
           }
         }
       }

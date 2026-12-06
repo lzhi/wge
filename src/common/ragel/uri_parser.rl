@@ -124,14 +124,22 @@ static void uriParser(std::string_view input, std::string_view& uri, std::string
     base_name = {};
   }
 
-  std::string base_name_buffer;
-  std::string relative_uri_buffer;
-  std::string uri_buffer;
-  if (!base_name.empty() && urlDecode(base_name, base_name_buffer, false))
-    [[unlikely]] { base_name = parser_buffer.emplace_front(std::move(base_name_buffer)); }
-  if (!relative_uri.empty() && urlDecode(relative_uri, relative_uri_buffer, false))
-    [[unlikely]] { relative_uri = parser_buffer.emplace_front(std::move(relative_uri_buffer)); }
-  if (!uri.empty() && urlDecode(uri, uri_buffer, false)) {
-    uri = parser_buffer.emplace_front(std::move(uri_buffer));
+  if (::memchr(input.data(), '%', input.size()) != nullptr) [[unlikely]] {
+    std::string decode_buffer;
+    if (!base_name.empty() && ::memchr(base_name.data(), '%', base_name.size()) != nullptr &&
+        urlDecode(base_name, decode_buffer, false)) [[unlikely]] {
+      base_name = parser_buffer.emplace_front(std::move(decode_buffer));
+      decode_buffer.clear();
+    }
+    if (!relative_uri.empty() &&
+        ::memchr(relative_uri.data(), '%', relative_uri.size()) != nullptr &&
+        urlDecode(relative_uri, decode_buffer, false)) [[unlikely]] {
+      relative_uri = parser_buffer.emplace_front(std::move(decode_buffer));
+      decode_buffer.clear();
+    }
+    if (!uri.empty() && ::memchr(uri.data(), '%', uri.size()) != nullptr &&
+        urlDecode(uri, decode_buffer, false)) {
+      uri = parser_buffer.emplace_front(std::move(decode_buffer));
+    }
   }
 }

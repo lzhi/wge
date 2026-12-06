@@ -45,28 +45,26 @@ public:
   void evaluate(Transaction& t, const Common::Variant& operand, Results& results) const override {
     performComparison<std::string_view, std::string_view>(
         t, operand, "", results,
-        [](Transaction& t, std::string_view left_operand, std::string_view right_operand,
+        [](Transaction& /*t*/, std::string_view left_operand, std::string_view /*right_operand*/,
            Results& results, void*) {
           // Check that after percent character must be two hexadecimal characters.
-          size_t len = left_operand.size();
-          for (size_t i = 0; i < len; ++i) {
-            if (left_operand[i] == '%') {
-
-              // If there are less than two characters after '%', it is not a valid URL encoding
-              // (for example, it ends with "%2" or "%") and is considered illegal.
-              if (i + 2 >= len) {
-                results.emplace_back(true);
-                return;
-              }
-
-              if (!std::isxdigit(static_cast<unsigned char>(left_operand[i + 1])) ||
-                  !std::isxdigit(static_cast<unsigned char>(left_operand[i + 2]))) {
-                results.emplace_back(true);
-                return;
-              }
-
-              i += 2;
+          const size_t len = left_operand.size();
+          size_t pos = 0;
+          while ((pos = left_operand.find('%', pos)) != std::string_view::npos) {
+            // If there are less than two characters after '%', it is not a valid URL encoding
+            // (for example, it ends with "%2" or "%") and is considered illegal.
+            if (pos + 2 >= len) {
+              results.emplace_back(true);
+              return;
             }
+
+            if (!std::isxdigit(static_cast<unsigned char>(left_operand[pos + 1])) ||
+                !std::isxdigit(static_cast<unsigned char>(left_operand[pos + 2]))) {
+              results.emplace_back(true);
+              return;
+            }
+
+            pos += 3;
           }
 
           results.emplace_back(false);
