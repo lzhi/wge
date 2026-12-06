@@ -104,8 +104,9 @@ public:
     }
 
     // 1c. Unix shell glob-obfuscated critical system paths (`/etc/pa[s]swd`, `/[?]tc/pa[?]swd`,
-    //     `/bi[n]/bash`, `/usr/bin/[u]name`) — zero alloc, zero FP.
-    if (tf.has_slash && tf.has_bracket && tf.has_rbracket && matchesShellGlobSystemPath(input)) {
+    //     `/bin/c?t`, `/etc/pass*`, `/???/??t /???/??sswd`) — zero alloc, zero FP.
+    if (tf.has_slash && ((tf.has_bracket && tf.has_rbracket) || tf.has_qmark || tf.has_star) &&
+        matchesShellGlobSystemPath(input)) {
       verdict.dialect_mask |= kDialectPosixShell;
       verdict.addFlag(kCmdAstSensitiveTarget, 0, static_cast<uint32_t>(input.size()));
       if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
@@ -113,8 +114,19 @@ public:
       confirmed = true;
     }
 
-    // 1d. Windows cmd.exe batch FOR loop & IF conditional command injection AST
-    if (!confirmed && tf.has_space &&
+    // 1d. POSIX brace expansion command execution (`{cat,/etc/passwd}`, `{/bin/cat,/etc/passwd}`,
+    //     `{ls,-la}`, `{uname,-a}`) — zero alloc, zero FP on JSON/C.
+    if (!confirmed && tf.has_lbrace && tf.has_rbrace && tf.has_comma &&
+        matchesShellBraceExpansion(input)) {
+      verdict.dialect_mask |= kDialectPosixShell;
+      verdict.addFlag(kCmdAstChainedExec, 0, static_cast<uint32_t>(input.size()));
+      if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
+    }
+
+    // 1e. Windows cmd.exe batch FOR loop & IF conditional command injection AST
+    if (!confirmed && (tf.has_space || tf.has_slash) &&
         ((tf.has_pct && tf.has_paren && matchesWinBatchFor(input)) ||
          (tf.has_i_f && (tf.has_pct || tf.has_slash || tf.has_eq || tf.has_paren) &&
           matchesWinBatchIf(input)))) {
@@ -133,12 +145,26 @@ public:
       if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
     }
 
-    // 3. Command substitution $(...) or `...` (strict O(n) bounded against unclosed `$(` floods)
+    // 3. Command substitution $(...) or `...` & 4. Separators (only reachable if tf.has_sep_or_sub)
     const size_t n = input.size();
     uint32_t rem_rparen = tf.rparen_count;
     size_t paren_scan_budget = std::max<size_t>(256, n * 2);
     uint16_t steps = 0;
-    for (size_t i = 0; i < n; ++i) {
+    bool line_only_ws = true;
+    for (size_t i = 0; tf.has_sep_or_sub && i < n; ++i) {
+      if (line_only_ws && input[i] == '#') {
+        // POSIX shell comment line (`# ...` to end of line) is non-executable; skip to `\n`/`\r`.
+        while (i < n && input[i] != '\n' && input[i] != '\r') {
+          if (input[i] == ')' && rem_rparen > 0) --rem_rparen;
+          ++i;
+        }
+        if (i >= n) break;
+      }
+      if (input[i] == '\n' || input[i] == '\r') {
+        line_only_ws = true;
+      } else if (input[i] != ' ' && input[i] != '\t') {
+        line_only_ws = false;
+      }
       if (input[i] == ')' && rem_rparen > 0) {
         --rem_rparen;
       }
@@ -166,6 +192,17 @@ public:
           }
         }
       } else if (input[i] == '`') {
+        // Skip Markdown triple-backtick fenced code blocks (```` ```lang\n...\n``` ````) so the 3rd
+        // backtick of ```` ```sh ```` is never mis-parsed as a POSIX `` `sh ...` `` subshell!
+        if (i + 2 < n && input[i + 1] == '`' && input[i + 2] == '`') {
+          const size_t fence_close = input.find("```", i + 3);
+          if (fence_close != std::string_view::npos) {
+            i = fence_close + 2;
+          } else {
+            i += 2;
+          }
+          continue;
+        }
         const size_t close = input.find('`', i + 1);
         if (close != std::string_view::npos && close > i + 1) {
           const std::string_view inner = input.substr(i + 1, close - i - 1);
@@ -237,12 +274,68 @@ public:
       }
     }
 
-    // Standalone $IFS + command (e.g. `cat$IFS/etc/passwd`, `echo${IFS}test`, `id$IFS`)
-    if (has_ifs &&
-        (startsWithShellCommand(input, nullptr, false, /*allow_subshell_cmds=*/true) ||
-         containsSensitiveShellTarget(input))) {
-      score = std::max<uint8_t>(score, 92);
-      confirmed = true;
+    // 5. Standalone / parameter-value shell execution without `;`/`|` prefix:
+    //    - `$IFS` + command (`cat$IFS/etc/passwd`, `id$IFS`)
+    //    - Inline quote/backslash/empty-var obfuscated command (`c'a't /etc/passwd`, `w$@hoami`)
+    //    - Explicit `/bin/...` or `/usr/bin/...` path execution (`foo=/bin/cat /etc/passwd`)
+    //    - Redirection-attached command (`cat</etc/passwd`, `head</etc/shadow`)
+    //    - Single-line high-signal standalone OS command (`nohup <cmd>`, `strace <cmd>`, `perl -e`,
+    //      `ipconfig /all`, `net user`, `reg query`, `wmic process`, `schtasks /`)
+    if (!confirmed) {
+      std::string_view val = input;
+      const size_t eq = val.find('=');
+      if (eq != std::string_view::npos && eq > 0 && eq <= 32) {
+        bool clean_key = true;
+        for (size_t k = 0; k < eq; ++k) {
+          if (!detail::isAsciiAlnum(val[k]) && val[k] != '_' && val[k] != '-' && val[k] != '.') {
+            clean_key = false;
+            break;
+          }
+        }
+        if (clean_key) {
+          val = val.substr(eq + 1);
+        }
+      }
+      const std::string_view trimmed_val = trimLeadingShellSep(val);
+      bool was_obf = false;
+      const bool starts_cmd =
+          startsWithShellCommand(trimmed_val, &was_obf, false, /*allow_subshell_cmds=*/has_ifs);
+      if (has_ifs && (starts_cmd || containsSensitiveShellTarget(trimmed_val))) {
+        verdict.dialect_mask |= kDialectPosixShell;
+        score = std::max<uint8_t>(score, 92);
+        confirmed = true;
+      } else if (starts_cmd && was_obf &&
+                 (trimmed_val.find(' ') != std::string_view::npos ||
+                  trimmed_val.find('/') != std::string_view::npos ||
+                  trimmed_val.find('<') != std::string_view::npos || trimmed_val.size() <= 24)) {
+        verdict.dialect_mask |= kDialectPosixShell;
+        verdict.addFlag(kCmdAstChainedExec, 0, static_cast<uint32_t>(input.size()));
+        if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+        score = std::max<uint8_t>(score, 90);
+        confirmed = true;
+      } else if (starts_cmd &&
+                 (detail::istartsWith(trimmed_val, "/bin/") ||
+                  detail::istartsWith(trimmed_val, "/usr/bin/") ||
+                  detail::istartsWith(trimmed_val, "/sbin/") ||
+                  detail::istartsWith(trimmed_val, "/usr/sbin/"))) {
+        verdict.dialect_mask |= kDialectPosixShell;
+        verdict.addFlag(kCmdAstChainedExec, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 88);
+        confirmed = true;
+      } else if (starts_cmd &&
+                 (trimmed_val.find('<') != std::string_view::npos ||
+                  trimmed_val.find('>') != std::string_view::npos) &&
+                 containsSensitiveShellTarget(trimmed_val)) {
+        verdict.dialect_mask |= kDialectPosixShell;
+        verdict.addFlag(kCmdAstSensitiveTarget, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 90);
+        confirmed = true;
+      } else if (matchesStandaloneSingleLineCmd(trimmed_val)) {
+        verdict.dialect_mask |= kDialectPosixShell;
+        verdict.addFlag(kCmdAstChainedExec, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 86);
+        confirmed = true;
+      }
     }
 
     verdict.tokens_consumed = static_cast<uint16_t>(std::min<uint32_t>(steps, 65535u));
@@ -273,20 +366,47 @@ public:
     uint8_t score = 0;
     bool confirmed = false;
 
+    // 0. Unbraced Struts OGNL context/memberAccess execution (`#_memberAccess`, `#context[`,
+    //    `@ognl.OgnlContext@`) & unclosed / HTML-entity Log4Shell JNDI (`${jndi:...`,
+    //    `&dollar;&lbrace;jndi:...`)
+    if (input.find('#') != std::string_view::npos &&
+        (detail::icontains(input, "#_memberaccess") || detail::icontains(input, "#context[") ||
+         detail::icontains(input, "#context.") || detail::icontains(input, "@ognl.ognlcontext@"))) {
+      verdict.dialect_mask |= kDialectSpelOgnl;
+      verdict.addFlag(kSstiAstJavaRuntime, 0, static_cast<uint32_t>(input.size()));
+      verdict.addFlag(kSstiAstCodeExec, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 96);
+      confirmed = true;
+    }
+    if ((detail::icontains(input, "${jndi:") || detail::icontains(input, "${ctx:") ||
+         ((detail::icontains(input, "&dollar;") || input.find('$') != std::string_view::npos) &&
+          (detail::icontains(input, "&lbrace;") || detail::icontains(input, "&lcub;") ||
+           input.find('{') != std::string_view::npos) &&
+          (detail::icontains(input, "jndi") || detail::icontains(input, "lower:") ||
+           detail::icontains(input, "::-"))))) {
+      verdict.dialect_mask |= kDialectSpelOgnl;
+      verdict.addFlag(kSstiAstJavaRuntime, 0, static_cast<uint32_t>(input.size()));
+      verdict.addFlag(kSstiAstCodeExec, 0, static_cast<uint32_t>(input.size()));
+      if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+      score = std::max<uint8_t>(score, 96);
+      confirmed = true;
+    }
+
     // Extract expressions inside template delimiters: {{...}}, {%...%}, ${...}, #{...}, %{...},
-    // <%=...%>, <#...>
+    // *{...}, <%=...%>, <#...>
     struct Delim {
       std::string_view open;
       std::string_view close;
       uint32_t dialect;
       bool brace_nested;
     };
-    static constexpr std::array<Delim, 7> kDelims = {{
+    static constexpr std::array<Delim, 8> kDelims = {{
         {"{{", "}}", kDialectJinja2, false},
         {"{%", "%}", kDialectJinja2, false},
         {"${", "}", kDialectSpelOgnl, true},
         {"#{", "}", kDialectSpelOgnl, true},
         {"%{", "}", kDialectSpelOgnl, true},
+        {"*{", "}", kDialectSpelOgnl, true},
         {"<%=", "%>", kDialectSpelOgnl, false},
         {"<#", ">", kDialectSpelOgnl, false},
     }};
@@ -351,11 +471,21 @@ public:
 
         // 2. Java SpEL / OGNL / EL / Freemarker / JNDI / PHP complex-syntax / Ruby ERB
         const bool is_nested_jndi_obf =
-            d.brace_nested && expr.find("${") != std::string_view::npos &&
-            (detail::icontains(expr, "ldap:") || detail::icontains(expr, "rmi:") ||
-             detail::icontains(expr, "dns:") || detail::icontains(expr, "ndi:") ||
-             detail::icontains(expr, "lower:") || detail::icontains(expr, "upper:") ||
-             detail::icontains(expr, "::-") || detail::icontains(expr, "jndi:"));
+            d.brace_nested &&
+            ((expr.find("${") != std::string_view::npos &&
+              (detail::icontains(expr, "ldap") || detail::icontains(expr, "rmi:") ||
+               detail::icontains(expr, "dns:") || detail::icontains(expr, "iiop:") ||
+               detail::icontains(expr, "corba:") || detail::icontains(expr, "ndi:") ||
+               detail::icontains(expr, "lower:") || detail::icontains(expr, "upper:") ||
+               detail::icontains(expr, "::-") || detail::icontains(expr, "jndi:") ||
+               detail::icontains(expr, "env:") || detail::icontains(expr, "sys:"))) ||
+             detail::istartsWith(expr, "lower:") || detail::istartsWith(expr, "upper:") ||
+             detail::istartsWith(expr, "::-") || detail::istartsWith(expr, "jndi:"));
+        const bool is_ognl_ctx =
+            d.brace_nested &&
+            (detail::icontains(expr, "#context") || detail::icontains(expr, "#_memberaccess") ||
+             detail::icontains(expr, "#request") || detail::icontains(expr, "#response") ||
+             detail::icontains(expr, "ognlcontext"));
         const bool is_php_complex_exec =
             d.open == "${" &&
             (detail::icontains(expr, "@print(") || detail::icontains(expr, "system(") ||
@@ -368,13 +498,15 @@ public:
         if (detail::icontains(expr, "runtime.getruntime") ||
             detail::icontains(expr, "processbuilder") ||
             detail::icontains(expr, "t(java.lang.") ||
+            detail::icontains(expr, "t(org.springframework.") ||
             detail::icontains(expr, "@java.lang.") ||
             detail::icontains(expr, "freemarker.template.utility.execute") ||
             detail::icontains(expr, "jndi:ldap") || detail::icontains(expr, "jndi:rmi") ||
-            detail::icontains(expr, "jndi:dns") || detail::icontains(expr, "getclass().forname") ||
+            detail::icontains(expr, "jndi:dns") || detail::icontains(expr, "jndi:iiop") ||
+            detail::icontains(expr, "getclass().forname") ||
             detail::icontains(expr, "system.exec") || detail::icontains(expr, "popen(") ||
             detail::icontains(expr, "eval(") || detail::icontains(expr, "exec(") ||
-            is_nested_jndi_obf || is_php_complex_exec || is_erb_exec) {
+            is_nested_jndi_obf || is_ognl_ctx || is_php_complex_exec || is_erb_exec) {
           verdict.addFlag(kSstiAstJavaRuntime, static_cast<uint32_t>(pos),
                           static_cast<uint32_t>(end + d.close.size() - pos));
           verdict.addFlag(kSstiAstCodeExec, static_cast<uint32_t>(pos),
@@ -417,6 +549,12 @@ private:
     bool has_space{false};
     bool has_bracket{false};
     bool has_rbracket{false};
+    bool has_qmark{false};
+    bool has_star{false};
+    bool has_lbrace{false};
+    bool has_rbrace{false};
+    bool has_comma{false};
+    bool has_quote{false};
     bool has_pct{false};
     bool has_paren{false};
     bool has_dollar{false};
@@ -450,6 +588,10 @@ private:
       case '\\':
         tf.has_backslash = true;
         break;
+      case '\'':
+      case '"':
+        tf.has_quote = true;
+        break;
       case '-':
         tf.has_dash = true;
         break;
@@ -462,6 +604,21 @@ private:
         break;
       case ']':
         tf.has_rbracket = true;
+        break;
+      case '?':
+        tf.has_qmark = true;
+        break;
+      case '*':
+        tf.has_star = true;
+        break;
+      case '{':
+        tf.has_lbrace = true;
+        break;
+      case '}':
+        tf.has_rbrace = true;
+        break;
+      case ',':
+        tf.has_comma = true;
         break;
       case '%':
         tf.has_pct = true;
@@ -500,45 +657,49 @@ private:
     if (tf.has_sep_or_sub) {
       return true;
     }
-    if (tf.has_slash && ((tf.has_bracket && tf.has_rbracket) || detail::icontains(s, "/dev/tcp/"))) {
+    if (tf.has_slash &&
+        ((tf.has_bracket && tf.has_rbracket) || tf.has_qmark || tf.has_star ||
+         tf.has_quote || tf.has_backslash || tf.has_eq || tf.has_space)) {
       return true;
     }
-    if (tf.has_space && ((tf.has_pct && tf.has_paren) ||
-                         (tf.has_i_f && (tf.has_slash || tf.has_pct || tf.has_eq || tf.has_paren)))) {
-      if (detail::icontains(s, "for ") || detail::icontains(s, "if ")) {
+    if (tf.has_lbrace && tf.has_rbrace && tf.has_comma) {
+      return true;
+    }
+    if ((tf.has_quote || tf.has_backslash) && (tf.has_space || tf.has_eq || s.size() <= 24)) {
+      return true;
+    }
+    if ((tf.has_space || tf.has_slash) &&
+        ((tf.has_pct && tf.has_paren) ||
+         (tf.has_i_f && (tf.has_slash || tf.has_pct || tf.has_eq || tf.has_paren)))) {
+      if (detail::icontains(s, "for ") || detail::icontains(s, "if ") ||
+          detail::icontains(s, "if/i")) {
         return true;
       }
     }
-    if (tf.has_space && (tf.has_backslash || tf.has_dash) &&
-        detail::icontains(s, "powershell")) {
+    if (tf.has_space || tf.has_eq) {
       return true;
-    }
-    if (tf.has_dash && tf.has_space) {
-      return detail::icontains(s, "bash -i") || detail::icontains(s, "nc -e ") ||
-             detail::icontains(s, "python -c ") || detail::icontains(s, "python3 -c ") ||
-             (tf.has_v_k && detail::icontains(s, "invoke-")) ||
-             detail::icontains(s, "start-process ") ||
-             detail::icontains(s, "-encodedcommand ");
     }
     return false;
   }
 
   /**
-   * Matches shell glob pattern (with `[c]`, `[?]`, `[!c]`, `[a-z]` bracket classes) against a
-   * concrete lowercase target string like `etc/passwd` or `bin/bash`. Zero heap allocation.
+   * Matches shell glob pattern (with `[c]`, `[?]`, `[!c]`, `[a-z]`, `?`, `*` wildcards) against a
+   * concrete lowercase target string like `etc/passwd` or `bin/bash`. Requires at least 3 literal
+   * characters so pure wildcards or URL query `?` never false-positive. Zero heap allocation.
    */
   [[nodiscard]] static bool matchGlobSegment(std::string_view pat,
                                              std::string_view target) noexcept {
     size_t pi = 0;
     size_t ti = 0;
-    bool used_bracket = false;
+    bool used_glob = false;
+    uint8_t literal_matches = 0;
     while (pi < pat.size() && ti < target.size()) {
       if (pat[pi] == '[') {
         const size_t rb = pat.find(']', pi + 1);
         if (rb == std::string_view::npos || rb == pi + 1 || (rb - pi) > 8) {
           return false;
         }
-        used_bracket = true;
+        used_glob = true;
         const std::string_view cls = pat.substr(pi + 1, rb - pi - 1);
         const char tc = target[ti];
         bool ok = false;
@@ -567,35 +728,181 @@ private:
         if (!ok) return false;
         pi = rb + 1;
         ++ti;
+      } else if (pat[pi] == '?') {
+        if (target[ti] == '/') return false;
+        used_glob = true;
+        ++pi;
+        ++ti;
+      } else if (pat[pi] == '*') {
+        used_glob = true;
+        ++pi;
+        // Consume up to end of current path segment in `target` (never crossing `/`)
+        if (pi < pat.size() && pat[pi] == '/') {
+          while (ti < target.size() && target[ti] != '/') ++ti;
+        } else {
+          // Match remaining suffix of current segment if empty or terminal
+          while (ti < target.size() && target[ti] != '/') {
+            if (pi < pat.size() && detail::toLowerAscii(pat[pi]) == target[ti]) break;
+            ++ti;
+          }
+        }
       } else {
         if (detail::toLowerAscii(pat[pi]) != target[ti]) {
           return false;
         }
+        if (target[ti] != '/') ++literal_matches;
         ++pi;
         ++ti;
       }
     }
-    return used_bracket && ti == target.size() &&
+    return used_glob && literal_matches >= 3 && ti == target.size() &&
            (pi == pat.size() || detail::isAsciiSpace(pat[pi]) || pat[pi] == ';' || pat[pi] == '|' ||
-            pat[pi] == '&' || pat[pi] == '"' || pat[pi] == '\'');
+            pat[pi] == '&' || pat[pi] == '"' || pat[pi] == '\'' || pat[pi] == ')' ||
+            pat[pi] == '`');
   }
 
   [[nodiscard]] static bool matchesShellGlobSystemPath(std::string_view input) noexcept {
-    static constexpr std::array<std::string_view, 14> kTargets = {
-        "etc/passwd",   "etc/shadow",    "bin/sh",        "bin/bash",
-        "bin/cat",      "bin/nc",        "usr/bin/uname", "usr/bin/id",
-        "usr/bin/curl", "usr/bin/wget",  "usr/bin/python","usr/bin/perl",
-        "usr/bin/env",  "proc/self",
+    static constexpr std::array<std::string_view, 18> kTargets = {
+        "etc/passwd",   "etc/shadow",    "etc/hosts",     "etc/issue",
+        "bin/sh",       "bin/bash",      "bin/cat",       "bin/nc",
+        "bin/id",       "bin/ls",        "usr/bin/uname", "usr/bin/id",
+        "usr/bin/whoami","usr/bin/curl", "usr/bin/wget",  "usr/bin/python",
+        "usr/bin/perl", "usr/bin/env",
     };
     size_t pos = 0;
     while ((pos = input.find('/', pos)) != std::string_view::npos) {
+      // Avoid matching `http://...` URL query strings (`http://host/bin/sh?a=1`)
+      if (pos > 0 && input[pos - 1] == ':') {
+        pos += 2;
+        continue;
+      }
       const std::string_view tail = input.substr(pos + 1);
       for (std::string_view tgt : kTargets) {
         if (matchGlobSegment(tail, tgt)) {
           return true;
         }
       }
+      // Pure `/???/??t` or `/???/????` 2-level `?`-wildcard binary invocation
+      if (tail.starts_with("??" "?/") && tail.size() >= 6) {
+        size_t j = 4;
+        bool has_q = false;
+        while (j < tail.size() && (tail[j] == '?' || detail::isAsciiAlpha(tail[j]))) {
+          if (tail[j] == '?') has_q = true;
+          ++j;
+        }
+        if (has_q && j >= 6 && j <= 12 &&
+            (j == tail.size() || detail::isAsciiSpace(tail[j]) || tail[j] == ';' ||
+             tail[j] == '|')) {
+          return true;
+        }
+      }
       ++pos;
+    }
+    return false;
+  }
+
+  /**
+   * Matches POSIX brace-expansion command execution (`{cat,/etc/passwd}`, `{/bin/cat,/etc/passwd}`,
+   * `{ls,-la}`, `{uname,-a}`). Rejects JSON (`"key":`) and spaces before `,`.
+   */
+  [[nodiscard]] static bool matchesShellBraceExpansion(std::string_view s) noexcept {
+    size_t pos = 0;
+    while ((pos = s.find('{', pos)) != std::string_view::npos) {
+      const size_t close = s.find('}', pos + 1);
+      if (close == std::string_view::npos || close - pos > 128) {
+        ++pos;
+        continue;
+      }
+      const std::string_view inner = s.substr(pos + 1, close - pos - 1);
+      const size_t comma = inner.find(',');
+      if (comma != std::string_view::npos && comma >= 2 &&
+          inner.find(':') == std::string_view::npos &&
+          inner.find(' ') > comma) {
+        const std::string_view first = inner.substr(0, comma);
+        const std::string_view second = inner.substr(comma + 1);
+        if (!second.empty() &&
+            (second[0] == '/' || second[0] == '-' || second[0] == '.' || second[0] == '$') &&
+            startsWithShellCommand(first, nullptr, false, /*allow_subshell_cmds=*/true)) {
+          return true;
+        }
+      }
+      pos = close + 1;
+    }
+    return false;
+  }
+
+  [[nodiscard]] static bool matchesStandaloneSingleLineCmd(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 256 || s.find('\n') != std::string_view::npos ||
+        s.find('\r') != std::string_view::npos) {
+      return false;
+    }
+    std::array<char, 64> buf{};
+    size_t after = 0;
+    bool obf = false;
+    const std::string_view cmd = extractNormalizedToken(s, buf, after, obf);
+    if (cmd.empty() || after >= s.size() || !detail::isAsciiSpace(s[after])) {
+      return false;
+    }
+    size_t arg_pos = after;
+    while (arg_pos < s.size() && detail::isAsciiSpace(s[arg_pos])) ++arg_pos;
+    if (arg_pos >= s.size()) return false;
+    const std::string_view arg = s.substr(arg_pos);
+
+    if ((detail::iequals(cmd, "nohup") || detail::iequals(cmd, "strace") ||
+         detail::iequals(cmd, "ltrace") || detail::iequals(cmd, "time")) &&
+        (startsWithShellCommand(arg, nullptr, false, true) || arg[0] == '/' || arg[0] == '-')) {
+      return true;
+    }
+    if ((detail::iequals(cmd, "perl") || detail::iequals(cmd, "ruby") ||
+         detail::iequals(cmd, "php")) &&
+        arg.starts_with("-") &&
+        (arg.find(';') != std::string_view::npos || arg.find('(') != std::string_view::npos ||
+         arg.find('`') != std::string_view::npos || arg.find('$') != std::string_view::npos)) {
+      return true;
+    }
+    if ((detail::iequals(cmd, "ipconfig") || detail::iequals(cmd, "ifconfig") ||
+         detail::iequals(cmd, "netstat") || detail::iequals(cmd, "systeminfo") ||
+         detail::iequals(cmd, "tasklist")) &&
+        (arg[0] == '/' || arg[0] == '-')) {
+      return true;
+    }
+    if (detail::iequals(cmd, "net") &&
+        (detail::istartsWith(arg, "user") || detail::istartsWith(arg, "localgroup") ||
+         detail::istartsWith(arg, "share") || detail::istartsWith(arg, "view"))) {
+      return true;
+    }
+    if (detail::iequals(cmd, "reg") &&
+        (detail::istartsWith(arg, "query") || detail::istartsWith(arg, "save") ||
+         detail::istartsWith(arg, "add") || detail::istartsWith(arg, "export"))) {
+      return true;
+    }
+    if (detail::iequals(cmd, "wmic") &&
+        (detail::istartsWith(arg, "process") || detail::istartsWith(arg, "os") ||
+         detail::istartsWith(arg, "useraccount") || arg[0] == '/')) {
+      return true;
+    }
+    if (detail::iequals(cmd, "schtasks") && arg[0] == '/') {
+      return true;
+    }
+    if (detail::iequals(cmd, "find") &&
+        (detail::icontains(arg, "-exec") || detail::icontains(arg, "-ok ") ||
+         arg.starts_with("/etc") || containsSensitiveShellTarget(arg))) {
+      return true;
+    }
+    if (detail::iequals(cmd, "which") &&
+        startsWithShellCommand(arg, nullptr, false, false) &&
+        arg.find(' ') == std::string_view::npos) {
+      return true;
+    }
+    if (detail::iequals(cmd, "sleep") && detail::isAsciiDigit(arg[0]) && arg.size() <= 8) {
+      bool all_num = true;
+      for (char c : arg) {
+        if (!detail::isAsciiDigit(c) && c != '.') {
+          all_num = false;
+          break;
+        }
+      }
+      return all_num;
     }
     return false;
   }
@@ -617,7 +924,7 @@ private:
       if (i > 0 && (detail::isAsciiAlnum(s[i - 1]) || s[i - 1] == '_')) {
         continue;
       }
-      if (i + 3 >= n || !detail::isAsciiSpace(s[i + 3])) {
+      if (i + 3 >= n || (!detail::isAsciiSpace(s[i + 3]) && s[i + 3] != '/')) {
         continue;
       }
       size_t p = i + 3;
@@ -681,36 +988,69 @@ private:
     return false;
   }
 
+  [[nodiscard]] static bool hasWinBatchPercentVar(std::string_view line) noexcept {
+    for (size_t i = 0; i + 1 < line.size(); ++i) {
+      if (line[i] != '%') continue;
+      if (detail::isAsciiDigit(line[i + 1])) return true;
+      if (detail::isAsciiAlpha(line[i + 1]) || line[i + 1] == '_') {
+        size_t j = i + 2;
+        while (j < line.size() && (detail::isAsciiAlnum(line[j]) || line[j] == '_')) ++j;
+        if (j < line.size() && line[j] == '%') return true;
+      }
+    }
+    return false;
+  }
+
   /**
-   * High-precision structural matcher for Windows cmd.exe `IF` batch conditionals:
+   * High-precision single-line structural matcher for Windows cmd.exe `IF` batch conditionals:
    *   `IF [/I] [NOT] (EXIST|DEFINED|ERRORLEVEL|CMDEXTVERSION <arg> | <lhs> (EQU|NEQ|LSS|LEQ|GTR|GEQ|==) <rhs>) <batch-action>`
+   * Bounded to the current line (`\n`/`\r`) and rejects Python (`if ...:`), C/JS (`if (...) {`),
+   * and POSIX test (`if [ ... ]`) conditionals.
    */
   [[nodiscard]] static bool matchesWinBatchIf(std::string_view s) noexcept {
     const size_t n = s.size();
-    for (size_t i = 0; i + 8 < n; ++i) {
+    for (size_t i = 0; i + 6 < n; ++i) {
       if ((s[i] != 'i' && s[i] != 'I') || !detail::istartsWith(s.substr(i), "if")) {
         continue;
       }
       if (i > 0 && (detail::isAsciiAlnum(s[i - 1]) || s[i - 1] == '_')) {
         continue;
       }
-      if (i + 2 >= n || !detail::isAsciiSpace(s[i + 2])) {
+      if (i + 2 >= n || (!detail::isAsciiSpace(s[i + 2]) && s[i + 2] != '/')) {
         continue;
       }
+      // Bound the entire cmd.exe `IF` statement to the current line!
+      size_t line_end = i + 2;
+      while (line_end < n && s[line_end] != '\n' && s[line_end] != '\r') ++line_end;
+      size_t trim_end = line_end;
+      while (trim_end > i && detail::isAsciiSpace(s[trim_end - 1])) --trim_end;
+      if (trim_end > i && (s[trim_end - 1] == ':' || s[trim_end - 1] == '{')) {
+        // Python `if cond:` or C/JS `if (cond) {`
+        continue;
+      }
+
       size_t p = i + 2;
-      while (p < n && detail::isAsciiSpace(s[p])) ++p;
+      while (p < line_end && detail::isAsciiSpace(s[p])) ++p;
+      if (p < line_end && s[p] == '[') {
+        // POSIX shell `if [ ... ]; then` or `if [[ ... ]]; then`
+        continue;
+      }
       bool has_slash_i = false;
-      if (p + 2 <= n && s[p] == '/' && detail::toLowerAscii(s[p + 1]) == 'i' &&
-          (p + 2 == n || detail::isAsciiSpace(s[p + 2]))) {
+      if (p + 2 <= line_end && s[p] == '/' && detail::toLowerAscii(s[p + 1]) == 'i' &&
+          (p + 2 == line_end || detail::isAsciiSpace(s[p + 2]))) {
         has_slash_i = true;
         p += 2;
-        while (p < n && detail::isAsciiSpace(s[p])) ++p;
+        while (p < line_end && detail::isAsciiSpace(s[p])) ++p;
       }
-      if (p + 3 < n && detail::istartsWith(s.substr(p), "not") && detail::isAsciiSpace(s[p + 3])) {
+      if (p + 3 < line_end && detail::istartsWith(s.substr(p, line_end - p), "not") &&
+          detail::isAsciiSpace(s[p + 3])) {
         p += 3;
-        while (p < n && detail::isAsciiSpace(s[p])) ++p;
+        while (p < line_end && detail::isAsciiSpace(s[p])) ++p;
       }
-      const std::string_view rest = s.substr(p);
+      const std::string_view rest = s.substr(p, trim_end - p);
+      if (detail::icontains(rest, "; then")) {
+        continue;
+      }
       // Form A: `IF [/I] [NOT] (EXIST|DEFINED|ERRORLEVEL|CMDEXTVERSION) <arg> <action>`
       size_t kw_len = 0;
       if (detail::istartsWith(rest, "exist") && rest.size() > 5 && detail::isAsciiSpace(rest[5])) {
@@ -727,43 +1067,43 @@ private:
       }
       if (kw_len > 0) {
         size_t q = p + kw_len;
-        while (q < n && detail::isAsciiSpace(s[q])) ++q;
-        // Skip target filename/varname/number
-        if (q < n && s[q] == '"') {
+        while (q < trim_end && detail::isAsciiSpace(s[q])) ++q;
+        if (q < trim_end && s[q] == '"') {
           ++q;
-          while (q < n && s[q] != '"') ++q;
-          if (q < n) ++q;
+          while (q < trim_end && s[q] != '"') ++q;
+          if (q < trim_end) ++q;
         } else {
-          while (q < n && !detail::isAsciiSpace(s[q])) ++q;
+          while (q < trim_end && !detail::isAsciiSpace(s[q])) ++q;
         }
-        while (q < n && detail::isAsciiSpace(s[q])) ++q;
-        if (q < n && isWinBatchAction(s.substr(q))) {
+        while (q < trim_end && detail::isAsciiSpace(s[q])) ++q;
+        if (q < trim_end && isWinBatchAction(s.substr(q, trim_end - q))) {
           return true;
         }
       }
 
       // Form B: `IF [/I] [NOT] <lhs> (EQU|NEQ|LSS|LEQ|GTR|GEQ|==) <rhs> <action>`
-      const bool has_batch_cmp =
-          has_slash_i || detail::icontains(rest, " equ ") || detail::icontains(rest, " neq ") ||
+      const bool has_batch_op_word =
+          detail::icontains(rest, " equ ") || detail::icontains(rest, " neq ") ||
           detail::icontains(rest, " lss ") || detail::icontains(rest, " leq ") ||
-          detail::icontains(rest, " gtr ") || detail::icontains(rest, " geq ") ||
-          rest.find("==") != std::string_view::npos;
-      if (has_batch_cmp) {
-        // Require a Windows batch action or batch `%var%` / `==` + `/i` to guarantee 0 FP on C/JS/English
-        const bool has_batch_op_word =
-            detail::icontains(rest, " equ ") || detail::icontains(rest, " neq ") ||
-            detail::icontains(rest, " lss ") || detail::icontains(rest, " leq ") ||
-            detail::icontains(rest, " gtr ") || detail::icontains(rest, " geq ");
+          detail::icontains(rest, " gtr ") || detail::icontains(rest, " geq ");
+      const size_t eqeq = rest.find("==");
+      if (has_batch_op_word) {
+        return true;
+      }
+      if (eqeq != std::string_view::npos) {
+        // Only inspect the action tail AFTER `==` (and outside `#` comments)
+        const std::string_view after_eq = rest.substr(eqeq + 2);
+        const size_t hash_pos = after_eq.find('#');
+        const std::string_view clean_after =
+            (hash_pos == std::string_view::npos) ? after_eq : after_eq.substr(0, hash_pos);
         const bool has_batch_action_tail =
-            detail::icontains(rest, " echo") || detail::icontains(rest, " @echo") ||
-            detail::icontains(rest, "(echo") || detail::icontains(rest, " goto ") ||
-            detail::icontains(rest, " cmd") || detail::icontains(rest, "(cmd)") ||
-            detail::icontains(rest, " exit ") || detail::icontains(rest, "(exit ") ||
-            detail::icontains(rest, " set ") || detail::icontains(rest, "(set ") ||
-            detail::icontains(rest, " cd ");
-        if (has_batch_op_word || (has_slash_i && rest.find("==") != std::string_view::npos) ||
-            (rest.find("==") != std::string_view::npos &&
-             (has_batch_action_tail || rest.find('%') != std::string_view::npos))) {
+            detail::icontains(clean_after, " echo") || detail::icontains(clean_after, " @echo") ||
+            detail::icontains(clean_after, "(echo") || detail::icontains(clean_after, " goto ") ||
+            detail::icontains(clean_after, " cmd") || detail::icontains(clean_after, "(cmd)") ||
+            detail::icontains(clean_after, " exit") || detail::icontains(clean_after, "(exit") ||
+            detail::icontains(clean_after, " set ") || detail::icontains(clean_after, "(set ") ||
+            detail::icontains(clean_after, " call ") || detail::icontains(clean_after, " dir");
+        if (has_slash_i || has_batch_action_tail || hasWinBatchPercentVar(rest)) {
           return true;
         }
       }
@@ -776,7 +1116,8 @@ private:
            detail::istartsWith(tail, "echo") || detail::istartsWith(tail, "@echo") ||
            detail::istartsWith(tail, "goto ") || detail::istartsWith(tail, "set ") ||
            detail::istartsWith(tail, "call ") || detail::istartsWith(tail, "exit") ||
-           detail::istartsWith(tail, "if ");
+           detail::istartsWith(tail, "if ") || detail::istartsWith(tail, "dir") ||
+           detail::istartsWith(tail, "type ") || detail::istartsWith(tail, "powershell");
   }
 
   [[nodiscard]] static size_t findMatchingBrace(std::string_view s, size_t start) noexcept {
@@ -796,8 +1137,11 @@ private:
       const char a = s[i];
       const char b = s[i + 1];
       if ((a == '{' && (b == '{' || b == '%')) ||
-          ((a == '$' || a == '#' || a == '%') && b == '{') ||
-          (a == '<' && (b == '%' || b == '#'))) {
+          ((a == '$' || a == '#' || a == '%' || a == '*') && b == '{') ||
+          (a == '<' && (b == '%' || b == '#')) ||
+          (a == '#' && (b == '_' || b == 'c' || b == 'C')) ||
+          (a == '@' && (b == 'o' || b == 'O')) ||
+          (a == '&' && (b == 'd' || b == 'D' || b == 'l' || b == 'L'))) {
         return true;
       }
     }
@@ -836,16 +1180,18 @@ private:
 
   [[nodiscard]] static std::string_view trimLeadingShellSep(std::string_view s) noexcept {
     size_t i = 0;
-    while (i < s.size() && (detail::isAsciiSpace(s[i]) || s[i] == '\'' || s[i] == '"')) {
+    while (i < s.size() &&
+           (detail::isAsciiSpace(s[i]) || s[i] == '\'' || s[i] == '"' || s[i] == '(')) {
       ++i;
     }
     return s.substr(i);
   }
 
   /**
-   * Extract the first command token from `s`, stripping inline shell quote/backslash obfuscation
-   * (e.g. `c'a't` -> `cat`, `w"h"oami` -> `whoami`, `/bin/c\at` -> `cat`) into a zero-alloc stack
-   * buffer and returning the basename. Stops cleanly at JSON/structured closing quotes (`"}` / `",`).
+   * Extract the first command token from `s`, stripping inline shell quote/backslash/empty-var
+   * obfuscation (`c'a't`, `w"h"oami`, `/bin/c\at`, `w$@hoami`, `c$*at`, `u$()name`, `c${}at`) into
+   * a zero-alloc stack buffer and returning the basename. Stops cleanly at `=` (`VAR=/path/socat`
+   * env assignments) and JSON/structured closing quotes (`"}` / `",`).
    */
   [[nodiscard]] static std::string_view extractNormalizedToken(std::string_view s,
                                                                std::array<char, 64>& buf,
@@ -858,10 +1204,38 @@ private:
     size_t end = start;
     size_t out_len = 0;
     out_was_obfuscated = false;
-    while (end < s.size() && !detail::isAsciiSpace(s[end]) && s[end] != '$' && s[end] != ';' &&
-           s[end] != '|' && s[end] != '&' && s[end] != '>' && s[end] != '<' && s[end] != ')' &&
-           s[end] != '`' && s[end] != ',' && s[end] != '}' && s[end] != ']') {
+    while (end < s.size() && !detail::isAsciiSpace(s[end]) && s[end] != ';' && s[end] != '|' &&
+           s[end] != '&' && s[end] != '>' && s[end] != '<' && s[end] != ')' && s[end] != '`' &&
+           s[end] != ',' && s[end] != '}' && s[end] != ']' && s[end] != '=') {
       const char c = s[end];
+      if (c == '$') {
+        // Inline POSIX empty parameter/subshell splice inside command token (`w$@hoami`, `c$*at`,
+        // `u$()name`, `c${}at`, `c${u}at` when followed immediately by letters of the command!)
+        if (end + 1 < s.size() && (s[end + 1] == '@' || s[end + 1] == '*' ||
+                                   (detail::isAsciiDigit(s[end + 1]) && s[end + 1] != '0'))) {
+          out_was_obfuscated = true;
+          end += 2;
+          continue;
+        }
+        if (end + 2 < s.size() && s[end + 1] == '(' && s[end + 2] == ')') {
+          out_was_obfuscated = true;
+          end += 3;
+          continue;
+        }
+        if (end + 2 < s.size() && s[end + 1] == '{') {
+          const size_t rb = s.find('}', end + 2);
+          if (rb != std::string_view::npos && rb - end <= 16) {
+            const std::string_view vname = s.substr(end + 2, rb - (end + 2));
+            if (!detail::iequals(vname, "ifs") && rb + 1 < s.size() &&
+                detail::isAsciiAlpha(s[rb + 1])) {
+              out_was_obfuscated = true;
+              end = rb + 1;
+              continue;
+            }
+          }
+        }
+        break;
+      }
       if (c == '\'' || c == '"') {
         // Closing JSON/wrapper quote (followed by EOF, space, or structured delimiter) terminates
         // the command token rather than being treated as inline shell quote obfuscation.
@@ -920,6 +1294,11 @@ private:
     if (cmd.empty()) {
       return false;
     }
+    // Reject `VAR=value` environment/query assignments (`after < s.size() && s[after] == '='`)
+    // so `SOCAT=/usr/local/bin/socat` or `a=1&id=2` never triggers as a command execution!
+    if (after < s.size() && s[after] == '=') {
+      return false;
+    }
     const bool has_valid_delim =
         (after >= s.size()) || detail::isAsciiSpace(s[after]) || s[after] == '$' ||
         s[after] == ';' || s[after] == '|' || s[after] == '&' || s[after] == '>' ||
@@ -931,8 +1310,50 @@ private:
     if (isShellInterpreter(cmd)) {
       return true;
     }
-    if (allow_subshell_cmds && detail::iequals(cmd, "echo") && after < s.size()) {
-      return true;
+    if (detail::iequals(cmd, "echo") && after < s.size()) {
+      if (allow_subshell_cmds) {
+        return true;
+      }
+      // After `;`/`|`/`&&`, accept `echo` only when followed by an UNQUOTED `>` file redirection
+      // (`echo "..." > shell.php`), never quoted `echo ">>>>>"` or Makefile `>> $tout`.
+      const std::string_view rest = s.substr(after);
+      char q = 0;
+      for (size_t k = 0; k < rest.size(); ++k) {
+        if (rest[k] == '\\' && k + 1 < rest.size()) {
+          ++k;
+          continue;
+        }
+        if (q == 0 && (rest[k] == '\'' || rest[k] == '"')) {
+          q = rest[k];
+        } else if (q != 0 && rest[k] == q) {
+          q = 0;
+        } else if (q == 0 && rest[k] == '>') {
+          size_t fp = k + 1;
+          if (fp < rest.size() && rest[fp] == '>') ++fp;
+          while (fp < rest.size() && detail::isAsciiSpace(rest[fp])) ++fp;
+          if (fp < rest.size() && rest[fp] != '$' && rest[fp] != '&') {
+            return true;
+          }
+        } else if (q == 0 && (rest[k] == '\n' || rest[k] == '\r')) {
+          break;
+        }
+      }
+      return false;
+    }
+    if (detail::iequals(cmd, "find") && after < s.size()) {
+      const std::string_view rest = s.substr(after);
+      return detail::icontains(rest, "-exec") || detail::icontains(rest, "-ok ") ||
+             detail::icontains(rest, " /etc") || containsSensitiveShellTarget(rest);
+    }
+    // Time-blind `; sleep 5` (require digit/`$`/`'`/`"` argument so English `; sleep on Wednesday` never FPs!)
+    if (detail::iequals(cmd, "sleep") && after < s.size()) {
+      size_t ap = after;
+      while (ap < s.size() && detail::isAsciiSpace(s[ap])) ++ap;
+      if (ap < s.size() &&
+          (detail::isAsciiDigit(s[ap]) || s[ap] == '$' || s[ap] == '\'' || s[ap] == '"')) {
+        return true;
+      }
+      return false;
     }
     // Windows `type %SystemDrive%\...` or `type C:\...`
     if (detail::iequals(cmd, "type") && after < s.size()) {
@@ -941,28 +1362,73 @@ private:
         return true;
       }
     }
-    static constexpr std::array<std::string_view, 38> kCmds = {
-        "id",       "whoami",  "uname",   "cat",     "head",     "tail",   "less",    "more",
-        "ls",       "pwd",     "env",     "printenv","curl",     "wget",   "nc",      "ncat",
-        "netcat",   "socat",   "python",  "python3", "perl",     "ruby",   "php",     "node",
-        "awk",      "sed",     "base64",  "chmod",   "chown",    "rm",     "cp",      "mv",
-        "iwr",      "iwmi",    "iex",     "certutil","ping",     "dir",
-    };
-    for (std::string_view c : kCmds) {
-      if (detail::iequals(cmd, c)) {
-        if (after >= s.size()) {
-          if (require_strict_single_amp) {
-            return detail::iequals(cmd, "whoami") || detail::iequals(cmd, "uname") ||
-                   detail::iequals(cmd, "printenv") || was_obf;
-          }
-          // Single-word recon commands like `id`, `whoami`, `uname`, `env`, `pwd`, `ls`, `dir`
-          return detail::iequals(cmd, "id") || detail::iequals(cmd, "whoami") ||
-                 detail::iequals(cmd, "uname") || detail::iequals(cmd, "env") ||
-                 detail::iequals(cmd, "pwd") || detail::iequals(cmd, "ls") ||
-                 detail::iequals(cmd, "dir");
-        }
+    // Windows `net user` / `net localgroup` / `net share` & `reg query` / `reg save`
+    if (detail::iequals(cmd, "net") && after < s.size()) {
+      size_t ap = after;
+      while (ap < s.size() && detail::isAsciiSpace(s[ap])) ++ap;
+      const std::string_view arg = s.substr(ap);
+      if (detail::istartsWith(arg, "user") || detail::istartsWith(arg, "localgroup") ||
+          detail::istartsWith(arg, "share") || detail::istartsWith(arg, "view") ||
+          detail::istartsWith(arg, "start") || detail::istartsWith(arg, "stop")) {
         return true;
       }
+    }
+    if (detail::iequals(cmd, "reg") && after < s.size()) {
+      size_t ap = after;
+      while (ap < s.size() && detail::isAsciiSpace(s[ap])) ++ap;
+      const std::string_view arg = s.substr(ap);
+      if (detail::istartsWith(arg, "query") || detail::istartsWith(arg, "save") ||
+          detail::istartsWith(arg, "add") || detail::istartsWith(arg, "export")) {
+        return true;
+      }
+    }
+    static constexpr std::array<std::string_view, 55> kCmds = {
+        "id",         "whoami",     "uname",      "cat",        "tac",        "nl",
+        "od",         "xxd",        "strings",    "head",       "tail",       "less",
+        "more",       "ls",         "pwd",        "env",        "printenv",   "curl",
+        "wget",       "nc",         "ncat",       "netcat",     "socat",      "telnet",
+        "python",     "python3",    "perl",       "ruby",       "php",        "node",
+        "awk",        "sed",        "tar",        "base64",     "chmod",      "chown",
+        "rm",         "cp",         "mv",         "which",      "nohup",      "strace",
+        "ltrace",     "ifconfig",   "ipconfig",   "netstat",    "nslookup",   "dig",
+        "traceroute", "tracert",    "systeminfo", "sysinfo",    "tasklist",   "wmic",
+        "schtasks",
+    };
+    static constexpr std::array<std::string_view, 7> kWinPsShort = {
+        "iwr", "iwmi", "iex", "certutil", "ping", "dir", "netsh",
+    };
+    bool matched_cmd = false;
+    for (std::string_view c : kCmds) {
+      if (detail::iequals(cmd, c)) {
+        matched_cmd = true;
+        break;
+      }
+    }
+    if (!matched_cmd) {
+      for (std::string_view c : kWinPsShort) {
+        if (detail::iequals(cmd, c)) {
+          matched_cmd = true;
+          break;
+        }
+      }
+    }
+    if (matched_cmd) {
+      if (after >= s.size()) {
+        if (require_strict_single_amp) {
+          return detail::iequals(cmd, "whoami") || detail::iequals(cmd, "uname") ||
+                 detail::iequals(cmd, "printenv") || detail::iequals(cmd, "ifconfig") ||
+                 detail::iequals(cmd, "ipconfig") || detail::iequals(cmd, "netstat") ||
+                 detail::iequals(cmd, "systeminfo") || was_obf;
+        }
+        return detail::iequals(cmd, "id") || detail::iequals(cmd, "whoami") ||
+               detail::iequals(cmd, "uname") || detail::iequals(cmd, "env") ||
+               detail::iequals(cmd, "printenv") || detail::iequals(cmd, "pwd") ||
+               detail::iequals(cmd, "ls") || detail::iequals(cmd, "dir") ||
+               detail::iequals(cmd, "ifconfig") || detail::iequals(cmd, "ipconfig") ||
+               detail::iequals(cmd, "netstat") || detail::iequals(cmd, "systeminfo") ||
+               detail::iequals(cmd, "sysinfo") || detail::iequals(cmd, "tasklist") || was_obf;
+      }
+      return true;
     }
     // Check explicit system binary path `/bin/...`, `/usr/bin/...`
     const std::string_view trimmed = trimLeadingShellSep(s);
@@ -972,9 +1438,9 @@ private:
 
   [[nodiscard]] static bool containsSensitiveShellTarget(std::string_view s) noexcept {
     return detail::icontains(s, "/etc/passwd") || detail::icontains(s, "/etc/shadow") ||
-           detail::icontains(s, "/proc/self/") || detail::icontains(s, "/.ssh/") ||
-           detail::icontains(s, "id_rsa") || detail::icontains(s, "win.ini") ||
-           detail::icontains(s, "system32");
+           detail::icontains(s, "/etc/hosts") || detail::icontains(s, "/proc/self/") ||
+           detail::icontains(s, "/.ssh/") || detail::icontains(s, "id_rsa") ||
+           detail::icontains(s, "win.ini") || detail::icontains(s, "system32");
   }
 
   [[nodiscard]] static bool isArithmeticProbe(std::string_view expr) noexcept {

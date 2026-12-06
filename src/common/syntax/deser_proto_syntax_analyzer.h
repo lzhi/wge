@@ -79,18 +79,29 @@ public:
     bool has_nl = false;
     bool has_at = false;
     bool has_lbrace = false;
-    bool has_r_or_a = false;
+    bool has_lt = false;
+    bool has_dollar = false;
+    bool has_lparen = false;
+    bool has_slash = false;
+    bool has_non_ascii = false;
+    bool has_magic_lead = false;
     uint32_t alpha_mask = 0;
     for (char c : input) {
       const unsigned char u = static_cast<unsigned char>(c);
+      if (u >= 0x80u) {
+        has_non_ascii = true;
+        continue;
+      }
       if (u >= 'a' && u <= 'z') {
         alpha_mask |= (1u << (u - 'a'));
-        if (c == 'r' || c == 'a') has_r_or_a = true;
+        if (c == 'r' || c == 'a' || c == 'c') has_magic_lead = true;
         continue;
       }
       if (u >= 'A' && u <= 'Z') {
         alpha_mask |= (1u << (u - 'A'));
-        if (c == 'A') has_r_or_a = true;
+        if (c == 'A' || c == 'K' || c == 'C' || c == 'H' || c == 'B' || c == 'G' || c == 'Y') {
+          has_magic_lead = true;
+        }
         continue;
       }
       switch (c) {
@@ -105,11 +116,16 @@ public:
       case '\n': has_nl = true; break;
       case '@': has_at = true; break;
       case '{': has_lbrace = true; break;
+      case '<': has_lt = true; break;
+      case '$': has_dollar = true; break;
+      case '(': has_lparen = true; break;
+      case '/': has_slash = true; break;
       default: break;
       }
     }
-    if (!has_underscore && !has_bracket && !has_dot && !has_quote && !has_colon && !has_bang &&
-        !has_nl && !has_r_or_a) {
+    if (!has_underscore && !has_bracket && !has_dot && !has_quote && !has_squote && !has_colon &&
+        !has_eq && !has_bang && !has_nl && !has_lt && !has_dollar && !has_lparen && !has_non_ascii &&
+        !has_magic_lead && input.size() < 10) {
       return verdict;
     }
 
@@ -156,63 +172,91 @@ public:
       }
     }
 
-    // 2. Java Serialization magic & Fastjson/Jackson/SnakeYAML gadget chains
+    // 2. Java Serialization magic, Spring/Struts ClassLoader binding, Reflection/Runtime & Gadgets
     static constexpr uint32_t kMaskAced = alphaMaskOf("aced");
     static constexpr uint32_t kMaskRoab = alphaMaskOf("roab");
+    static constexpr uint32_t kMaskKztaau = alphaMaskOf("kztaau");
+    static constexpr uint32_t kMaskCs7qaf = alphaMaskOf("csqaf");
+    const bool has_raw_aced =
+        has_non_ascii && input.find(std::string_view("\xac\xed\x00\x05", 4)) != std::string_view::npos;
     const bool has_java_magic =
-        has_r_or_a &&
-        (((alpha_mask & kMaskRoab) == kMaskRoab && input.find("rO0AB") != std::string_view::npos) ||
-         ((alpha_mask & kMaskAced) == kMaskAced && detail::icontains(input, "aced0005")));
+        has_raw_aced ||
+        (has_magic_lead &&
+         (((alpha_mask & kMaskRoab) == kMaskRoab && input.find("rO0AB") != std::string_view::npos) ||
+          ((alpha_mask & kMaskKztaau) == kMaskKztaau &&
+           input.find("KztAAU") != std::string_view::npos) ||
+          ((alpha_mask & kMaskCs7qaf) == kMaskCs7qaf &&
+           input.find("Cs7QAF") != std::string_view::npos) ||
+          ((alpha_mask & kMaskAced) == kMaskAced && detail::icontains(input, "aced0005"))));
 
-    static constexpr uint32_t kMaskApacheColl = alphaMaskOf("orgapachecommonscollections");
-    static constexpr uint32_t kMaskJdbcRowSet = alphaMaskOf("comsunrowsetjdbcrowsetimpl");
-    static constexpr uint32_t kMaskInitialCtx = alphaMaskOf("javaxnaminginitialcontext");
-    static constexpr uint32_t kMaskXalan = alphaMaskOf("comsunorgapachexalan");
-    static constexpr uint32_t kMaskBcel = alphaMaskOf("orgapachebcelinternal");
-    static constexpr uint32_t kMaskC3p0 = alphaMaskOf("commchangevcp");
-    static constexpr uint32_t kMaskType = alphaMaskOf("type");
-    static constexpr uint32_t kMaskJava = alphaMaskOf("java");
+    // 2a. Spring4Shell / Struts ClassLoader property binding (`class.module.classLoader`,
+    //     `class.classLoader`, `class['classLoader']`, `class["classLoader"]`)
+    static constexpr uint32_t kMaskClassLoader = alphaMaskOf("classloader");
+    const bool has_classloader_bind =
+        (has_dot || has_bracket) && (alpha_mask & kMaskClassLoader) == kMaskClassLoader &&
+        (detail::icontains(input, "class.module.classloader") ||
+         detail::icontains(input, "class.classloader") ||
+         detail::icontains(input, "class[classloader]") ||
+         detail::icontains(input, "class['classloader']") ||
+         detail::icontains(input, "class[\"classloader\"]") ||
+         detail::icontains(input, "class.protectiondomain"));
+
+    // 2b. Java RCE / Reflection / Gadget packages & classes
     const bool has_java_class =
-        has_dot &&
-        (((alpha_mask & kMaskApacheColl) == kMaskApacheColl &&
-          detail::icontains(input, "org.apache.commons.collections")) ||
-         ((alpha_mask & kMaskJdbcRowSet) == kMaskJdbcRowSet &&
-          detail::icontains(input, "com.sun.rowset.jdbcrowsetimpl")) ||
-         ((alpha_mask & kMaskInitialCtx) == kMaskInitialCtx &&
-          detail::icontains(input, "javax.naming.initialcontext")) ||
-         ((alpha_mask & kMaskXalan) == kMaskXalan &&
-          detail::icontains(input, "com.sun.org.apache.xalan")) ||
-         ((alpha_mask & kMaskBcel) == kMaskBcel &&
-          detail::icontains(input, "org.apache.bcel.internal")) ||
-         ((alpha_mask & kMaskC3p0) == kMaskC3p0 &&
-          detail::icontains(input, "com.mchange.v2.c3p0")) ||
-         (has_bang && (alpha_mask & kMaskJava) == kMaskJava &&
-          (detail::icontains(input, "!!javax.script.") ||
-           detail::icontains(input, "!!java.net.urlclassloader") ||
-           detail::icontains(input, "!!java.lang.processbuilder") ||
-           detail::icontains(input, "!!java.lang.runtime"))) ||
-         (has_at && has_quote && (alpha_mask & kMaskType) == kMaskType &&
-          detail::icontains(input, "\"@type\"") &&
-          (detail::icontains(input, "java.") || detail::icontains(input, "javax.") ||
-           detail::icontains(input, "com.sun.") || detail::icontains(input, "org.apache.") ||
-           detail::icontains(input, "org.springframework.") ||
-           detail::icontains(input, "ch.qos.logback."))));
-    if (has_java_magic || has_java_class) {
+        has_classloader_bind || matchesJavaDangerousPackageOrGadget(input, alpha_mask, has_dot,
+                                                                    has_bang, has_at, has_quote,
+                                                                    has_lt);
+
+    // 2c. Multi-alignment stack Base64 Java/Node/PHP gadget stream inspector (catches Base64-encoded
+    //     serialized streams & gadget chains inside XML `<string>`, JSON, cookies, or bare tokens)
+    const bool has_b64_gadget =
+        !has_java_magic && !has_java_class && input.size() >= 10 &&
+        matchesBase64EncodedGadget(input);
+
+    if (has_java_magic || has_java_class || has_b64_gadget) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstJavaGadget, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 95);
       confirmed = true;
     }
 
-    // 3. PHP Object Serialization grammar: `O:[+]<digits>:"<class>":[+]<digits>:{` or `C:...`
-    if (has_colon && has_quote && has_lbrace && matchesPhpSerializedObject(input)) {
+    // 3. PHP Object Serialization, Stream Wrappers, Open Tags, Superglobals, Variable Functions & INI
+    const bool has_php_serial =
+        has_colon && has_quote && has_lbrace && matchesPhpSerializedObject(input);
+    const bool has_php_code =
+        !has_php_serial &&
+        matchesPhpInjectionAst(input, alpha_mask, has_lt, has_bracket, has_colon, has_slash,
+                               has_dollar, has_lparen, has_eq, has_underscore);
+    if (has_php_serial || has_php_code) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstPhpObject, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 94);
       confirmed = true;
     }
 
-    // 4. PyYAML / Ruby YAML / Python Pickle unsafe instantiation
+    // 4. Node.js (`_$$ND_FUNC$$_`, `__js_function`, `child_process`) & Ruby (`Process.spawn(`) RCE
+    static constexpr uint32_t kMaskNodeDeser = alphaMaskOf("ndfunc");
+    static constexpr uint32_t kMaskChildProc = alphaMaskOf("childprocess");
+    static constexpr uint32_t kMaskProcSpawn = alphaMaskOf("processspawn");
+    const bool has_node_or_ruby =
+        (has_underscore &&
+         (((alpha_mask & kMaskNodeDeser) == kMaskNodeDeser &&
+           detail::icontains(input, "_$$nd_func$$_")) ||
+          detail::icontains(input, "__js_function") ||
+          ((alpha_mask & kMaskChildProc) == kMaskChildProc &&
+           detail::icontains(input, "child_process") &&
+           (has_lparen || has_quote || has_squote)))) ||
+        (has_dot && has_lparen && (alpha_mask & kMaskProcSpawn) == kMaskProcSpawn &&
+         (detail::icontains(input, "process.spawn(") ||
+          detail::icontains(input, "process.mainmodule.require")));
+    if (has_node_or_ruby) {
+      verdict.dialect_mask |= kDialectJs | kDialectDeser;
+      verdict.addFlag(kDeserAstProtoPollution, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 94);
+      confirmed = true;
+    }
+
+    // 5. PyYAML / Ruby YAML / Python Pickle unsafe instantiation
     const bool has_yaml = has_bang && (detail::icontains(input, "!!python/object/apply") ||
                                        detail::icontains(input, "!!python/object/new") ||
                                        detail::icontains(input, "!!python/object:") ||
@@ -249,13 +293,540 @@ public:
   }
 
 private:
+  [[nodiscard]] static constexpr bool isIdentByte(char c) noexcept {
+    return detail::isAsciiAlnum(c) || c == '_';
+  }
+
+  [[nodiscard]] static bool containsWordCI(std::string_view s, std::string_view w) noexcept {
+    size_t pos = 0;
+    while (pos + w.size() <= s.size()) {
+      const size_t hit_rel = [&]() -> size_t {
+        for (size_t i = pos; i + w.size() <= s.size(); ++i) {
+          if (detail::toLowerAscii(s[i]) == w[0]) {
+            size_t j = 1;
+            for (; j < w.size(); ++j) {
+              if (detail::toLowerAscii(s[i + j]) != w[j]) break;
+            }
+            if (j == w.size()) return i;
+          }
+        }
+        return std::string_view::npos;
+      }();
+      if (hit_rel == std::string_view::npos) return false;
+      const bool left_ok = (hit_rel == 0 || !isIdentByte(s[hit_rel - 1]));
+      const bool right_ok =
+          (hit_rel + w.size() >= s.size() || !isIdentByte(s[hit_rel + w.size()]));
+      if (left_ok && right_ok) return true;
+      pos = hit_rel + 1;
+    }
+    return false;
+  }
+
+  [[nodiscard]] static bool matchesJavaDangerousPackageOrGadget(
+      std::string_view input, uint32_t alpha_mask, bool has_dot, bool has_bang, bool has_at,
+      bool has_quote, bool has_lt) noexcept {
+    // 1. CommonsCollections / XMLDecoder / Groovy / Xalan / C3P0 gadget identifiers
+    static constexpr std::array<std::pair<std::string_view, uint32_t>, 12> kGadgetNames = {{
+        {"invokertransformer", alphaMaskOf("invokertransformer")},
+        {"instantiatetransformer", alphaMaskOf("instantiatetransformer")},
+        {"instantiatefactory", alphaMaskOf("instantiatefactory")},
+        {"clonetransformer", alphaMaskOf("clonetransformer")},
+        {"prototypeclonefactory", alphaMaskOf("prototypeclonefactory")},
+        {"prototypeserializationfactory", alphaMaskOf("prototypeserializationfactory")},
+        {"forclosure", alphaMaskOf("forclosure")},
+        {"whileclosure", alphaMaskOf("whileclosure")},
+        {"xmldecoder", alphaMaskOf("xmldecoder")},
+        {"processbuilder", alphaMaskOf("processbuilder")},
+        {"scriptenginemanager", alphaMaskOf("scriptenginemanager")},
+        {"jdbcrowsetimpl", alphaMaskOf("jdbcrowsetimpl")},
+    }};
+    for (const auto& [g, m] : kGadgetNames) {
+      if ((alpha_mask & m) == m && detail::icontains(input, g)) {
+        return true;
+      }
+    }
+
+    // `runtime` paired with Java process/marshalling indicators (`java.`, `getruntime`, `runtime.exec`, `unmarshaller`, `base64data`)
+    static constexpr uint32_t kMaskRuntime = alphaMaskOf("runtime");
+    if ((alpha_mask & kMaskRuntime) == kMaskRuntime && detail::icontains(input, "runtime") &&
+        (detail::icontains(input, "getruntime") || detail::icontains(input, "runtime.exec") ||
+         detail::icontains(input, "java.") || detail::icontains(input, "unmarshaller") ||
+         detail::icontains(input, "base64data") ||
+         (has_lt && (detail::icontains(input, "<object") || detail::icontains(input, "<void") ||
+                     detail::icontains(input, "<new"))))) {
+      return true;
+    }
+    static constexpr uint32_t kMaskGetProp = alphaMaskOf("getproperty");
+    static constexpr uint32_t kMaskFileWriter = alphaMaskOf("filewriter");
+    if (((alpha_mask & kMaskGetProp) == kMaskGetProp && detail::icontains(input, "getproperty") &&
+         (detail::icontains(input, "java.") || detail::icontains(input, "system.getproperty") ||
+          has_lt)) ||
+        ((alpha_mask & kMaskFileWriter) == kMaskFileWriter &&
+         detail::icontains(input, "filewriter") && (has_dot || has_lt))) {
+      return true;
+    }
+
+    if (!has_dot) {
+      return false;
+    }
+
+    // 2. Dangerous Java / Struts / Spring / Freemarker / Javassist / CORBA package prefixes
+    static constexpr std::array<std::pair<std::string_view, uint32_t>, 22> kJavaPkgs = {{
+        {"java.lang.runtime", alphaMaskOf("javalangruntime")},
+        {"java.lang.process", alphaMaskOf("javalangprocess")},
+        {"java.lang.system", alphaMaskOf("javalangsystem")},
+        {"java.lang.class", alphaMaskOf("javalangclass")},
+        {"java.lang.reflect", alphaMaskOf("javalangreflect")},
+        {"java.beans.xmldecode", alphaMaskOf("javabeansxmldecode")},
+        {"java.net.socket", alphaMaskOf("javanetsocket")},
+        {"java.net.urlclassloader", alphaMaskOf("javaneturlclassloader")},
+        {"java.rmi.", alphaMaskOf("javarmi")},
+        {"javax.naming.", alphaMaskOf("javaxnaming")},
+        {"javax.script.", alphaMaskOf("javaxscript")},
+        {"sun.reflect", alphaMaskOf("sunreflect")},
+        {"sun.misc.unsafe", alphaMaskOf("sunmiscunsafe")},
+        {"com.opensymphony.xwork2", alphaMaskOf("comopensymphonyxwork")},
+        {"com.sun.org.apache", alphaMaskOf("comsunorgapache")},
+        {"com.mchange.v2.c3p0", alphaMaskOf("commchangevcp")},
+        {"org.apache.commons", alphaMaskOf("orgapachecommons")},
+        {"org.apache.struts", alphaMaskOf("orgapachestruts")},
+        {"org.apache.bcel", alphaMaskOf("orgapachebcel")},
+        {"org.omg.corba", alphaMaskOf("orgomgcorba")},
+        {"freemarker.", alphaMaskOf("freemarker")},
+        {"springframework.context.support.filesystemxmlapplicationcontext",
+         alphaMaskOf("springframeworkcontextsupportfilesystemxmlapplicationcontext")},
+    }};
+    for (const auto& [pkg, m] : kJavaPkgs) {
+      if ((alpha_mask & m) == m && detail::icontains(input, pkg)) {
+        if (pkg == "freemarker.") {
+          if (detail::icontains(input, "freemarker.core") ||
+              detail::icontains(input, "freemarker.template") ||
+              detail::icontains(input, "freemarker.ext.rhino")) {
+            return true;
+          }
+          continue;
+        }
+        return true;
+      }
+    }
+
+    // `java.io.*` stream/file classes and XMLDecoder `<java`/`<object`/`<void` `java.lang.*` classes
+    static constexpr uint32_t kMaskJavaIo = alphaMaskOf("javaio");
+    if ((alpha_mask & kMaskJavaIo) == kMaskJavaIo && detail::icontains(input, "java.io.")) {
+      return true;
+    }
+    static constexpr uint32_t kMaskJavaLang = alphaMaskOf("javalang");
+    if ((alpha_mask & kMaskJavaLang) == kMaskJavaLang && detail::icontains(input, "java.lang.")) {
+      if (has_lt || detail::icontains(input, "java.lang.object") ||
+          detail::icontains(input, "java.lang.string") ||
+          detail::icontains(input, "java.lang.integer") ||
+          detail::icontains(input, "java.lang.number") ||
+          detail::icontains(input, "java.lang.thread")) {
+        return true;
+      }
+    }
+    static constexpr uint32_t kMaskJavassist = alphaMaskOf("javassist");
+    if ((alpha_mask & kMaskJavassist) == kMaskJavassist && detail::icontains(input, "javassist")) {
+      return true;
+    }
+
+    // SnakeYAML `!!java...` & Fastjson `"@type"`
+    static constexpr uint32_t kMaskJava = alphaMaskOf("java");
+    static constexpr uint32_t kMaskType = alphaMaskOf("type");
+    if (has_bang && (alpha_mask & kMaskJava) == kMaskJava &&
+        (detail::icontains(input, "!!javax.") || detail::icontains(input, "!!java."))) {
+      return true;
+    }
+    if (has_at && has_quote && (alpha_mask & kMaskType) == kMaskType &&
+        detail::icontains(input, "\"@type\"") &&
+        (detail::icontains(input, "java.") || detail::icontains(input, "javax.") ||
+         detail::icontains(input, "com.sun.") || detail::icontains(input, "org.apache.") ||
+         detail::icontains(input, "org.springframework.") ||
+         detail::icontains(input, "ch.qos.logback."))) {
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] static int b64Val(char c) noexcept {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+' || c == '-') return 62;
+    if (c == '/' || c == '_') return 63;
+    return -1;
+  }
+
+  struct B64DecodeSummary {
+    size_t len{0};
+    uint32_t alpha_mask{0};
+    bool has_aced0005{false};
+    bool has_colon{false};
+    bool has_quote{false};
+  };
+
+  [[nodiscard]] static B64DecodeSummary decodeB64Shifted(std::string_view span, size_t shift,
+                                                         char (&out)[256]) noexcept {
+    B64DecodeSummary sum;
+    uint32_t acc = 0;
+    int bits = static_cast<int>((shift * 6u) & 7u);
+    uint32_t rolling4 = 0xFFFFFFFFu;
+    for (char c : span) {
+      if (c == '=') break;
+      const int v = b64Val(c);
+      if (v < 0) break;
+      acc = (acc << 6) | static_cast<uint32_t>(v);
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        if (sum.len >= sizeof(out)) return sum;
+        const unsigned char b = static_cast<unsigned char>((acc >> bits) & 0xFFu);
+        out[sum.len++] = static_cast<char>(b);
+        rolling4 = (rolling4 << 8) | b;
+        if (sum.len >= 4 && rolling4 == 0xACED0005u) {
+          sum.has_aced0005 = true;
+        }
+        if (b >= 'a' && b <= 'z') sum.alpha_mask |= (1u << (b - 'a'));
+        else if (b >= 'A' && b <= 'Z') sum.alpha_mask |= (1u << (b - 'A'));
+        else if (b == ':') sum.has_colon = true;
+        else if (b == '"') sum.has_quote = true;
+      }
+    }
+    return sum;
+  }
+
+  /**
+   * Zero-heap-allocation Base64 inspector: tests up to 4 candidate Base64 tokens of length >= 10
+   * across all 4 mod-4 Base64 character alignments (0..3) using in-register bit-shift decoding and
+   * 26-bit alpha bitmask pre-gates so benign CamelCase identifiers take nanoseconds.
+   */
+  [[nodiscard]] static bool matchesBase64EncodedGadget(std::string_view input) noexcept {
+    static constexpr std::array<std::pair<std::string_view, uint32_t>, 11> kB64Gadgets = {{
+        {"processbuilder", alphaMaskOf("processbuilder")},
+        {"invokertransformer", alphaMaskOf("invokertransformer")},
+        {"instantiatetransformer", alphaMaskOf("instantiatetransformer")},
+        {"instantiatefactory", alphaMaskOf("instantiatefactory")},
+        {"clonetransformer", alphaMaskOf("clonetransformer")},
+        {"prototypeclonefactory", alphaMaskOf("prototypeclonefactory")},
+        {"prototypeserializationfactory", alphaMaskOf("prototypeserializationfactory")},
+        {"forclosure", alphaMaskOf("forclosure")},
+        {"whileclosure", alphaMaskOf("whileclosure")},
+        {"_$$nd_func$$_", alphaMaskOf("ndfunc")},
+        {"child_process", alphaMaskOf("childprocess")},
+    }};
+    static constexpr uint32_t kMaskRuntime = alphaMaskOf("runtime");
+
+    size_t i = 0;
+    int checked = 0;
+    char dec[256];
+    const bool has_url_scheme = (input.find("://") != std::string_view::npos);
+    while (i < input.size() && checked < 4) {
+      while (i < input.size() && b64Val(input[i]) < 0) ++i;
+      const size_t start = i;
+      bool has_upper = false;
+      bool has_lower = false;
+      while (i < input.size() && (b64Val(input[i]) >= 0 || input[i] == '=')) {
+        if (input[i] >= 'A' && input[i] <= 'Z') has_upper = true;
+        else if (input[i] >= 'a' && input[i] <= 'z') has_lower = true;
+        ++i;
+      }
+      const size_t slen = i - start;
+      if (slen < 10 || !has_upper || !has_lower) {
+        continue;
+      }
+      ++checked;
+      const std::string_view tok = input.substr(start, std::min<size_t>(slen, 340));
+      for (size_t shift = 0; shift < 4 && shift + 8 <= tok.size(); ++shift) {
+        const B64DecodeSummary sum = decodeB64Shifted(tok, shift, dec);
+        if (sum.len < 6) continue;
+        if (sum.has_aced0005) return true;
+        const std::string_view dsv(dec, sum.len);
+        for (const auto& [g, m] : kB64Gadgets) {
+          if ((sum.alpha_mask & m) == m && detail::icontains(dsv, g)) {
+            return true;
+          }
+        }
+        if (sum.has_colon && sum.has_quote && matchesPhpSerializedObject(dsv)) {
+          return true;
+        }
+        if (slen <= 64 && !has_url_scheme && (sum.alpha_mask & kMaskRuntime) == kMaskRuntime &&
+            detail::icontains(dsv, "runtime")) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] static size_t skipPhpWsAndComments(std::string_view s, size_t pos) noexcept {
+    while (pos < s.size()) {
+      if (detail::isAsciiSpace(s[pos])) {
+        ++pos;
+        continue;
+      }
+      if (pos + 1 < s.size() && s[pos] == '/' && s[pos + 1] == '*') {
+        const size_t end = s.find("*/", pos + 2);
+        if (end == std::string_view::npos) return s.size();
+        pos = end + 2;
+        continue;
+      }
+      if (pos + 1 < s.size() && s[pos] == '/' && s[pos + 1] == '/') {
+        const size_t nl = s.find('\n', pos + 2);
+        if (nl == std::string_view::npos) return s.size();
+        pos = nl + 1;
+        continue;
+      }
+      if (s[pos] == '#') {
+        const size_t nl = s.find('\n', pos + 1);
+        if (nl == std::string_view::npos) return s.size();
+        pos = nl + 1;
+        continue;
+      }
+      break;
+    }
+    return pos;
+  }
+
+  [[nodiscard]] static bool matchesPhpInjectionAst(
+      std::string_view input, uint32_t alpha_mask, bool has_lt, bool has_bracket, bool has_colon,
+      bool has_slash, bool has_dollar, bool has_lparen, bool has_eq,
+      bool has_underscore) noexcept {
+    // 1. PHP open tags: `<?php`, `<?=`, non-XML `<? ... ?>`, or BBCode `[/php]` / `[\php]`
+    //    (Excludes `<?xml` XML declarations and Markdown `[PHP](https://...)` links!)
+    if (has_lt) {
+      size_t p = 0;
+      while ((p = input.find("<?", p)) != std::string_view::npos) {
+        const std::string_view rest = input.substr(p + 2);
+        if (detail::istartsWith(rest, "php") &&
+            (rest.size() == 3 || !isIdentByte(rest[3]))) {
+          return true;
+        }
+        if (!rest.empty() && rest[0] == '=') {
+          return true;
+        }
+        if (!detail::istartsWith(rest, "xml")) {
+          if (rest.find("?>") != std::string_view::npos ||
+              rest.find('$') != std::string_view::npos ||
+              rest.find(';') != std::string_view::npos ||
+              rest.find('(') != std::string_view::npos) {
+            return true;
+          }
+        }
+        p += 2;
+      }
+    }
+    if (has_bracket && (detail::icontains(input, "[/php]") || detail::icontains(input, "[\\php]"))) {
+      return true;
+    }
+
+    // 2. PHP stream wrappers (`php://...`, `phar://`, `zip://`, `expect://`, `glob://`, `zlib://`,
+    //    `bzip2://`, `rar://`, `ssh2*://`, `data://text/...`, `data:text/plain;base64,`)
+    if (has_colon) {
+      if (has_slash && (detail::icontains(input, "php://") || detail::icontains(input, "phar://") ||
+                        detail::icontains(input, "expect://") || detail::icontains(input, "zip://") ||
+                        detail::icontains(input, "rar://") || detail::icontains(input, "glob://") ||
+                        detail::icontains(input, "zlib://") || detail::icontains(input, "bzip2://") ||
+                        detail::icontains(input, "ssh2://") || detail::icontains(input, "ssh2.") ||
+                        detail::icontains(input, "data://text/"))) {
+        return true;
+      }
+      if (detail::icontains(input, "data:text/") &&
+          (detail::icontains(input, "base64") || input.find("<?") != std::string_view::npos)) {
+        return true;
+      }
+    }
+
+    // 3. PHP superglobals (`$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_SERVER`, `$_FILES`,
+    //    `$_ENV`, `$_SESSION`, `$GLOBALS`, `$HTTP_RAW_POST_DATA`, `$HTTP_*_VARS`)
+    if (has_dollar) {
+      size_t dp = 0;
+      while ((dp = input.find('$', dp)) != std::string_view::npos) {
+        const std::string_view tail = input.substr(dp + 1);
+        if (has_underscore && !tail.empty() && tail[0] == '_') {
+          static constexpr std::array<std::string_view, 8> kSuper = {
+              "_get", "_post", "_request", "_cookie", "_server", "_files", "_env", "_session"};
+          for (std::string_view sg : kSuper) {
+            if (detail::istartsWith(tail, sg) &&
+                (tail.size() == sg.size() || !isIdentByte(tail[sg.size()]))) {
+              return true;
+            }
+          }
+        } else if (detail::istartsWith(tail, "globals") &&
+                   (tail.size() == 7 || !isIdentByte(tail[7]))) {
+          return true;
+        } else if (has_underscore && detail::istartsWith(tail, "http_") &&
+                   (detail::istartsWith(tail, "http_raw_post_data") ||
+                    detail::istartsWith(tail, "http_get_vars") ||
+                    detail::istartsWith(tail, "http_post_vars") ||
+                    detail::istartsWith(tail, "http_cookie_vars") ||
+                    detail::istartsWith(tail, "http_server_vars") ||
+                    detail::istartsWith(tail, "http_env_vars") ||
+                    detail::istartsWith(tail, "http_request_vars"))) {
+          return true;
+        }
+        // PHP variable-function call: `$fn(...)`, `$$fn(...)`, `${'fn'}(...)`, `$a[0](...)`
+        // (Excludes POSIX `$(...)` where `$` is immediately followed by `(`!)
+        if (has_lparen) {
+          size_t vp = dp + 1;
+          while (vp < input.size() && input[vp] == '$') ++vp;
+          if (vp < input.size() && (detail::isAsciiAlpha(input[vp]) || input[vp] == '_')) {
+            while (vp < input.size() && isIdentByte(input[vp])) ++vp;
+            while (vp < input.size() && input[vp] == '[') {
+              const size_t rb = input.find(']', vp + 1);
+              if (rb == std::string_view::npos || rb - vp > 32) break;
+              vp = rb + 1;
+            }
+            const size_t after_ws = skipPhpWsAndComments(input, vp);
+            if (after_ws < input.size() && input[after_ws] == '(' &&
+                input.find(')', after_ws + 1) != std::string_view::npos) {
+              return true;
+            }
+          } else if (vp < input.size() && input[vp] == '{') {
+            const size_t rb = input.find('}', vp + 1);
+            if (rb != std::string_view::npos && rb - vp <= 64) {
+              const size_t after_ws = skipPhpWsAndComments(input, rb + 1);
+              if (after_ws < input.size() && input[after_ws] == '(' &&
+                  input.find(')', after_ws + 1) != std::string_view::npos) {
+                return true;
+              }
+            }
+          }
+        }
+        ++dp;
+      }
+    }
+
+    // 4. PHP high-risk function calls & parenthesized/quoted callable evasion (`(system)('id')`,
+    //    `'system'('id')`, `system/*...*/('id')`, `phpinfo()`, `base64_decode(...)`)
+    if (has_lparen) {
+      size_t lp = 0;
+      while ((lp = input.find('(', lp)) != std::string_view::npos) {
+        // Backtrack over whitespace, PHP comments (`/*...*/`), closing quotes/parens/brackets
+        if (lp > 0 && input.find(')', lp + 1) != std::string_view::npos) {
+          // Case A: Direct or comment-separated `<ident> [ws|/*...*/]* (`
+          size_t fn_end = lp;
+          bool had_php_comment_or_quote = false;
+          while (fn_end > 0) {
+            if (detail::isAsciiSpace(input[fn_end - 1])) {
+              --fn_end;
+              continue;
+            }
+            if (fn_end >= 4 && input[fn_end - 2] == '*' && input[fn_end - 1] == '/') {
+              const size_t cs = input.rfind("/*", fn_end - 2);
+              if (cs != std::string_view::npos) {
+                fn_end = cs;
+                had_php_comment_or_quote = true;
+                continue;
+              }
+            }
+            if (input[fn_end - 1] == '"' || input[fn_end - 1] == '\'' || input[fn_end - 1] == ')') {
+              --fn_end;
+              had_php_comment_or_quote = true;
+              continue;
+            }
+            break;
+          }
+          size_t fn_start = fn_end;
+          while (fn_start > 0 && isIdentByte(input[fn_start - 1])) --fn_start;
+          const std::string_view fn = input.substr(fn_start, fn_end - fn_start);
+          const bool method_dot = (fn_start > 0 && input[fn_start - 1] == '.');
+          if (!fn.empty() && !method_dot) {
+            const bool is_php_only_fn =
+                detail::iequals(fn, "phpinfo") || detail::iequals(fn, "shell_exec") ||
+                detail::iequals(fn, "passthru") || detail::iequals(fn, "proc_open") ||
+                detail::iequals(fn, "pcntl_exec") || detail::iequals(fn, "create_function") ||
+                detail::iequals(fn, "base64_decode") || detail::iequals(fn, "gzinflate") ||
+                detail::iequals(fn, "gzuncompress") || detail::iequals(fn, "gzdecode") ||
+                detail::iequals(fn, "str_rot13") || detail::iequals(fn, "file_get_contents") ||
+                detail::iequals(fn, "file_put_contents") || detail::iequals(fn, "highlight_file") ||
+                detail::iequals(fn, "show_source") || detail::iequals(fn, "readfile") ||
+                detail::iequals(fn, "assert_options") || detail::iequals(fn, "apache_setenv");
+            if (is_php_only_fn) {
+              return true;
+            }
+            const bool is_exec_fn =
+                detail::iequals(fn, "system") || detail::iequals(fn, "exec") ||
+                detail::iequals(fn, "popen") || detail::iequals(fn, "eval") ||
+                detail::iequals(fn, "assert");
+            if (is_exec_fn) {
+              // Require either PHP obfuscation (`(system)(...)`, `'system'(...)`, `system/**/(...)`)
+              // or non-Python/non-JS single-expression context with `;` / `$` / string literal arg.
+              const bool looks_python_or_js =
+                  detail::icontains(input, "def ") || detail::icontains(input, "import ") ||
+                  detail::icontains(input, "function ") || detail::icontains(input, "=>") ||
+                  detail::icontains(input, "const ") || detail::icontains(input, "let ");
+              if (had_php_comment_or_quote ||
+                  (!looks_python_or_js &&
+                   (has_dollar || input.find(';', lp) != std::string_view::npos ||
+                    (lp + 1 < input.size() && (input[lp + 1] == '\'' || input[lp + 1] == '"'))))) {
+                if (!detail::iequals(fn, "eval") || had_php_comment_or_quote || has_dollar ||
+                    input.find(';', lp) != std::string_view::npos) {
+                  return true;
+                }
+              }
+            }
+          }
+          // Case B: PHP array/expression callable evasion `(['system'])[0]('uname')` or `['system'][0]('id')`
+          // Must have `[<short_idx>](` immediately preceded by `)` or `]`, never Markdown `[text](url)`.
+          if (lp >= 6 && input[lp - 1] == ']') {
+            const size_t lb = input.rfind('[', lp - 1);
+            if (lb != std::string_view::npos && lb > 0 && (lp - 1 - lb) <= 16) {
+              size_t pre = lb;
+              while (pre > 0 && detail::isAsciiSpace(input[pre - 1])) --pre;
+              if (pre > 0 && (input[pre - 1] == ')' || input[pre - 1] == ']')) {
+                const size_t win_start = pre > 64 ? pre - 64 : 0;
+                const std::string_view expr_win = input.substr(win_start, pre - win_start);
+                if ((expr_win.find('\'') != std::string_view::npos ||
+                     expr_win.find('"') != std::string_view::npos) &&
+                    (detail::icontains(expr_win, "system") || detail::icontains(expr_win, "exec") ||
+                     detail::icontains(expr_win, "passthru") ||
+                     detail::icontains(expr_win, "popen"))) {
+                  return true;
+                }
+              }
+            }
+          }
+        }
+        ++lp;
+      }
+    }
+
+    // 5. PHP `.ini` / CGI `-d` configuration directives (`allow_url_include=1`, `auto_prepend_file=...`)
+    static constexpr uint32_t kMaskAllowUrl = alphaMaskOf("allowurl");
+    static constexpr uint32_t kMaskAutoFile = alphaMaskOf("autofile");
+    if (has_eq && has_underscore &&
+        (((alpha_mask & kMaskAllowUrl) == kMaskAllowUrl &&
+          (detail::icontains(input, "allow_url_include") ||
+           detail::icontains(input, "allow_url_fopen"))) ||
+         ((alpha_mask & kMaskAutoFile) == kMaskAutoFile &&
+          (detail::icontains(input, "auto_prepend_file") ||
+           detail::icontains(input, "auto_append_file"))) ||
+         detail::icontains(input, "open_basedir") ||
+         detail::icontains(input, "disable_functions") ||
+         detail::icontains(input, "disable_classes") ||
+         detail::icontains(input, "zend_extension"))) {
+      return true;
+    }
+    // High-risk standalone PHP function token in parameter (`base64_decode`, `file_get_contents`)
+    static constexpr uint32_t kMaskB64Dec = alphaMaskOf("basedecode");
+    static constexpr uint32_t kMaskFileGet = alphaMaskOf("filegetcontents");
+    if (has_underscore &&
+        (((alpha_mask & kMaskB64Dec) == kMaskB64Dec && containsWordCI(input, "base64_decode")) ||
+         ((alpha_mask & kMaskFileGet) == kMaskFileGet &&
+          (containsWordCI(input, "file_get_contents") ||
+           containsWordCI(input, "file_put_contents"))))) {
+      return true;
+    }
+    return false;
+  }
+
   /**
    * Strictly checks PHP serialize() object header syntax, including CVE-2016-7124 `+` sign bypass:
    *   `O:[+]<len>:"<classname>":[+]<propcount>:{`  or  `C:[+]<len>:"<classname>":[+]<len>:{`
    */
   [[nodiscard]] static bool matchesPhpSerializedObject(std::string_view s) noexcept {
     for (size_t i = 0; i + 8 < s.size(); ++i) {
-      if ((s[i] == 'O' || s[i] == 'C') && s[i + 1] == ':') {
+      if ((s[i] == 'O' || s[i] == 'o' || s[i] == 'C' || s[i] == 'c') && s[i + 1] == ':') {
         size_t p = i + 2;
         if (p < s.size() && (s[p] == '+' || s[p] == ' ')) ++p;
         if (p >= s.size() || !detail::isAsciiDigit(s[p])) continue;

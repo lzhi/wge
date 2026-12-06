@@ -1181,9 +1181,160 @@ private:
     return false;
   }
 
+  [[nodiscard]] static bool isValidStackedSqlStatement(std::string_view input,
+                                                       const TokenStream& ts,
+                                                       uint16_t kw_idx) noexcept {
+    if (kw_idx >= ts.count) return false;
+    const TokKind nk = ts.tokens[kw_idx].kind;
+    const std::string_view kw = tokenText(input, ts.tokens[kw_idx]);
+    if (nk == TokKind::KwSelect) {
+      return kw_idx + 1 < ts.count;
+    }
+    if (nk == TokKind::KwDmlWrite) {
+      if (kw_idx + 1 >= ts.count) return false;
+      const Token& t1 = ts.tokens[kw_idx + 1];
+      const std::string_view w1 = tokenText(input, t1);
+      if (detail::iequals(kw, "insert") || detail::iequals(kw, "replace") ||
+          detail::iequals(kw, "merge")) {
+        return t1.kind == TokKind::KwInto || t1.kind == TokKind::KwOr ||
+               detail::iequals(w1, "ignore") || detail::iequals(w1, "low_priority") ||
+               detail::iequals(w1, "delayed") ||
+               (t1.kind == TokKind::Ident && kw_idx + 2 < ts.count &&
+                (ts.tokens[kw_idx + 2].kind == TokKind::LParen ||
+                 detail::iequals(tokenText(input, ts.tokens[kw_idx + 2]), "values") ||
+                 detail::iequals(tokenText(input, ts.tokens[kw_idx + 2]), "set") ||
+                 ts.tokens[kw_idx + 2].kind == TokKind::KwSelect));
+      }
+      if (detail::iequals(kw, "delete")) {
+        return t1.kind == TokKind::KwFrom || detail::iequals(w1, "quick") ||
+               detail::iequals(w1, "ignore") || detail::iequals(w1, "low_priority") ||
+               (t1.kind == TokKind::Ident && kw_idx + 2 < ts.count &&
+                ts.tokens[kw_idx + 2].kind == TokKind::KwFrom);
+      }
+      if (detail::iequals(kw, "update")) {
+        for (uint16_t k = static_cast<uint16_t>(kw_idx + 2);
+             k < ts.count && k <= kw_idx + 5; ++k) {
+          if (detail::iequals(tokenText(input, ts.tokens[k]), "set")) return true;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (nk == TokKind::KwDdl) {
+      if (kw_idx + 1 >= ts.count) return false;
+      const std::string_view w1 = tokenText(input, ts.tokens[kw_idx + 1]);
+      return detail::iequals(w1, "table") || detail::iequals(w1, "database") ||
+             detail::iequals(w1, "schema") || detail::iequals(w1, "view") ||
+             detail::iequals(w1, "index") || detail::iequals(w1, "user") ||
+             detail::iequals(w1, "role") || detail::iequals(w1, "function") ||
+             detail::iequals(w1, "procedure") || detail::iequals(w1, "trigger") ||
+             detail::iequals(w1, "sequence") || detail::iequals(w1, "type") ||
+             detail::iequals(w1, "event") || detail::iequals(w1, "temporary") ||
+             detail::iequals(w1, "temp") || detail::iequals(w1, "unique") ||
+             detail::iequals(w1, "or") || detail::iequals(w1, "if") ||
+             detail::iequals(w1, "all") || detail::iequals(w1, "select") ||
+             detail::iequals(w1, "usage") || detail::iequals(w1, "execute");
+    }
+    if (nk == TokKind::KwExec) {
+      if (kw_idx + 1 >= ts.count) return false;
+      const Token& t1 = ts.tokens[kw_idx + 1];
+      const std::string_view w1 = tokenText(input, t1);
+      if (detail::iequals(kw, "waitfor")) {
+        return detail::iequals(w1, "delay") || detail::iequals(w1, "time");
+      }
+      if (detail::iequals(kw, "delay")) {
+        return false; // Not a standalone SQL statement keyword
+      }
+      if (detail::iequals(kw, "call")) {
+        // SQL `CALL proc(...)` or `CALL schema.proc(...)` requires `(`
+        if (t1.kind != TokKind::Ident && t1.kind != TokKind::KwFuncTime &&
+            t1.kind != TokKind::KwFuncStr && t1.kind != TokKind::KwSchema) {
+          return false;
+        }
+        if (kw_idx + 2 < ts.count && ts.tokens[kw_idx + 2].kind == TokKind::LParen) return true;
+        if (kw_idx + 4 < ts.count && ts.tokens[kw_idx + 2].kind == TokKind::Dot &&
+            ts.tokens[kw_idx + 4].kind == TokKind::LParen) {
+          return true;
+        }
+        return false;
+      }
+      if (detail::iequals(kw, "declare")) {
+        if (!w1.empty() && w1[0] == '@') return true;
+        if (t1.kind == TokKind::Ident && kw_idx + 2 < ts.count) {
+          const std::string_view w2 = tokenText(input, ts.tokens[kw_idx + 2]);
+          return detail::iequals(w2, "cursor") || detail::iequals(w2, "int") ||
+                 detail::iequals(w2, "integer") || detail::iequals(w2, "varchar") ||
+                 detail::iequals(w2, "nvarchar") || detail::iequals(w2, "char") ||
+                 detail::iequals(w2, "text") || detail::iequals(w2, "sysname");
+        }
+        return false;
+      }
+      if (detail::iequals(kw, "copy")) {
+        for (uint16_t k = static_cast<uint16_t>(kw_idx + 2);
+             k < ts.count && k <= kw_idx + 6; ++k) {
+          if (ts.tokens[k].kind == TokKind::KwFrom ||
+              detail::iequals(tokenText(input, ts.tokens[k]), "to")) {
+            return true;
+          }
+        }
+        return false;
+      }
+      if (detail::iequals(kw, "exec") || detail::iequals(kw, "execute")) {
+        if (t1.kind == TokKind::LParen || t1.kind == TokKind::StringSingle ||
+            t1.kind == TokKind::StringDouble || t1.kind == TokKind::HexLiteral) {
+          return true;
+        }
+        if (!w1.empty() && (w1[0] == '@' || detail::istartsWith(w1, "xp_") ||
+                            detail::istartsWith(w1, "sp_") || detail::iequals(w1, "master") ||
+                            detail::iequals(w1, "msdb") || detail::iequals(w1, "sys"))) {
+          return true;
+        }
+        if (t1.kind == TokKind::Ident) {
+          if (kw_idx + 2 >= ts.count) return true;
+          const Token& t2 = ts.tokens[kw_idx + 2];
+          const std::string_view w2 = tokenText(input, t2);
+          return t2.kind == TokKind::Semicolon || t2.kind == TokKind::CommentEol ||
+                 t2.kind == TokKind::LParen || t2.kind == TokKind::Dot ||
+                 t2.kind == TokKind::StringSingle || t2.kind == TokKind::StringDouble ||
+                 t2.kind == TokKind::Number || t2.kind == TokKind::HexLiteral ||
+                 (!w2.empty() && w2[0] == '@');
+        }
+      }
+    }
+    return false;
+  }
+
   static void evaluateContext(std::string_view input, size_t start_pos, bool quote_broken,
                               bool dollar_quoted, const SyntaxConfig& cfg,
                               SyntaxVerdict& verdict) noexcept {
+    // Reject Python/Shell/C/JS `if`/`elif`/`while` lines using `==` with balanced quotes
+    // (`if os.name == 'posix' and ...:`, `elif [[ "-h" == "$1" || ... ]]; then`).
+    if (quote_broken && !dollar_quoted && start_pos > 0) {
+      const char qc = input[start_pos - 1];
+      size_t ls = start_pos - 1;
+      while (ls > 0 && input[ls - 1] != '\n' && input[ls - 1] != '\r') --ls;
+      size_t le = start_pos;
+      while (le < input.size() && input[le] != '\n' && input[le] != '\r') ++le;
+      size_t ind = ls;
+      while (ind < le && (input[ind] == ' ' || input[ind] == '\t')) ++ind;
+      const std::string_view line_trim = input.substr(ind, le - ind);
+      if ((detail::istartsWith(line_trim, "if ") || detail::istartsWith(line_trim, "if(") ||
+           detail::istartsWith(line_trim, "elif ") || detail::istartsWith(line_trim, "while ")) &&
+          line_trim.find("==") != std::string_view::npos) {
+        uint32_t qcount = 0;
+        for (size_t k = ls; k < le; ++k) {
+          if (input[k] == '\\' && k + 1 < le) {
+            ++k;
+            continue;
+          }
+          if (input[k] == qc) ++qcount;
+        }
+        if ((qcount & 1u) == 0u) {
+          return;
+        }
+      }
+    }
+
     TokenStream ts;
     tokenize(input, start_pos, cfg, ts);
     verdict.tokens_consumed = std::max(verdict.tokens_consumed, ts.count);
@@ -1276,11 +1427,11 @@ private:
         }
       }
 
-      // 1b. Direct SELECT SQLi in web params (strict structural forms that never match prose):
-      //     - `SELECT * FROM <ident>` (e.g. `select * from user where ...`)
-      //     - `SELECT (<sql_func>(` or `SELECT <sql_func>(` or `SELECT IF(`
-      //     - `SELECT <num>, <num>, ...` with SQL function or comment evasion (`SeLect*/ 1,2,3,user(`)
-      if (tok.kind == TokKind::KwSelect) {
+      // 1b. Direct SELECT SQLi in web params (strict structural forms that never match prose,
+      //     rejecting host-code string literals `cur.execute("SELECT * FROM ...")` where `"`
+      //     immediately follows `(`):
+      if (tok.kind == TokKind::KwSelect &&
+          !(quote_broken && i == idx && start_pos >= 2 && input[start_pos - 2] == '(')) {
         if (i + 3 < ts.count && ts.tokens[i + 1].kind == TokKind::OpArith &&
             tokenText(input, ts.tokens[i + 1]) == "*" &&
             ts.tokens[i + 2].kind == TokKind::KwFrom &&
@@ -1407,12 +1558,13 @@ private:
         }
       }
 
-      // 3. Stacked query: `; <SELECT|DDL|DML|EXEC>` or `; IF(<cond>) <SELECT|DDL|DML|EXEC>`
-      //    or `; IIF(<tautology>, ...)`
+      // 3. Stacked query: `; <SELECT|DDL|DML|EXEC>` (validated against SQL statement grammar so
+      //    English prose `; call when you get here` / `; exec will create` never FPs!)
       if (tok.kind == TokKind::Semicolon && i + 1 < ts.count) {
         const TokKind nk = ts.tokens[i + 1].kind;
-        if (nk == TokKind::KwSelect || nk == TokKind::KwDdl || nk == TokKind::KwDmlWrite ||
-            nk == TokKind::KwExec) {
+        if ((nk == TokKind::KwSelect || nk == TokKind::KwDdl || nk == TokKind::KwDmlWrite ||
+             nk == TokKind::KwExec) &&
+            isValidStackedSqlStatement(input, ts, static_cast<uint16_t>(i + 1))) {
           verdict.addFlag(kSqlAstStackedQuery, tok.offset, tok.length);
           score = std::max<uint8_t>(score, quote_broken ? 95 : 88);
           confirmed_ast = true;
@@ -1639,18 +1791,35 @@ private:
                                        : std::string_view{};
         bool reject_comment = (between.find('\n') != std::string_view::npos ||
                                between.find('\r') != std::string_view::npos);
-        if (!reject_comment && is_hash) {
-          const std::string_view ctext = tokenText(input, ctok);
-          // Reject paired string literal beginning with `#` (e.g. `"#ffffff"`, `"#2 MOM"`, `b'#!'`)
-          if (!had_semi && ctok.offset == start_pos &&
-              ctext.find(qchar) != std::string_view::npos) {
-            reject_comment = true;
-          }
-          // For double-quote `"` without `;`, reject measurement marks (`7" #2`) and HTML/JSON
-          // attribute values (`color="#fff"`, `"color":"#2A1100"`)
-          if (!reject_comment && qchar == '"' && !had_semi && start_pos >= 2) {
+        const std::string_view ctext = tokenText(input, ctok);
+        // Reject paired string literal beginning with `#` or `--` (`"#ffffff"`, `"#2 MOM"`, `echo "----"`)
+        if (!reject_comment && !had_semi && ctok.offset == start_pos &&
+            ctext.find(qchar) != std::string_view::npos) {
+          reject_comment = true;
+        }
+        if (!reject_comment && is_hash && !had_semi) {
+          // Count unescaped `qchar` on the current line up to `start_pos`: EVEN count (`home = '.' #`,
+          // `OPTIMIZE '10' #`, `color_map["blu"]="..." #`) means all quotes on the line are balanced!
+          if (start_pos >= 2) {
+            size_t ls = start_pos - 1;
+            while (ls > 0 && input[ls - 1] != '\n' && input[ls - 1] != '\r') --ls;
+            uint32_t qcount = 0;
+            for (size_t k = ls; k < start_pos; ++k) {
+              if (input[k] == '\\' && k + 1 < start_pos) {
+                ++k;
+                continue;
+              }
+              if (input[k] == qchar) ++qcount;
+            }
+            if ((qcount & 1u) == 0u) {
+              reject_comment = true;
+            }
+            // Space immediately preceding `'#` (`SOAP 1 '#`) opens a token rather than closing `admin'#`
             const char before_q = input[start_pos - 2];
-            if (detail::isAsciiDigit(before_q) || before_q == '=' || before_q == ':') {
+            if (detail::isAsciiSpace(before_q) && ctok.offset == start_pos) {
+              reject_comment = true;
+            }
+            if (qchar == '"' && (detail::isAsciiDigit(before_q) || before_q == '=' || before_q == ':')) {
               reject_comment = true;
             }
           }
@@ -1659,7 +1828,6 @@ private:
         // reject English em-dash prose when non-whitespace text + closing `"` follow `--` on the line.
         if (!reject_comment && !is_hash && qchar == '"' && !had_semi && input.size() >= 2 &&
             input.front() == '{' && input.back() == '}') {
-          const std::string_view ctext = tokenText(input, ctok);
           if (ctext.size() > 3) {
             size_t p = 2;
             while (p < ctext.size() && detail::isAsciiSpace(ctext[p])) ++p;

@@ -181,6 +181,62 @@ def main():
         for v in dict.fromkeys(vals):
             add("crs", cls, 1, "any", v)
 
+    # ---------------- external PayloadsAllTheThings markdown code blocks (SSRF / Deser / Prompt) ----
+    ssrf_ext = []
+    for fp in sorted(glob.glob(os.path.join(patt, "Server Side Request Forgery", "*.md"))):
+        txt = open(fp, encoding="utf-8", errors="replace").read()
+        for m in re.finditer(r"```[^\n]*\n(.*?)```", txt, flags=re.S):
+            for ln in m.group(1).splitlines():
+                s = ln.strip()
+                if re.match(r"^(?:https?|gopher|dict|file|ldap|sftp|tftp|netdoc)://\S+$", s, re.I):
+                    low = s.lower()
+                    if not any(x in low for x in ("example.com", "burpcollaborator", "evil.com",
+                                                  "attacker", "webhook.site", "interact.sh",
+                                                  "canarytokens", "127.0.0.1/ssrf", "domain.tld")):
+                        ssrf_ext.append(s)
+    for v in sample(ssrf_ext, 80):
+        add("patt", "ssrf", 1, "any", v)
+
+    deser_ext = []
+    skip_deser_starts = ("#", "//", "./", ".\\", "cat ", "java ", "php ", "python", "ruby ",
+                         "curl ", "var ", "let ", "const ", "$ ", "npm ", "pip ", "</",
+                         "myDog", "ExpandedWrapper<")
+    deser_markers = ("__proto__", "constructor.prototype", '["prototype"]', "['prototype']",
+                     "O:", "C:", "rO0AB", "aced0005", "!!python/object/apply",
+                     "!!python/object/new:subprocess", "!!python/name:exec",
+                     "!ruby/object:Gem", "!ruby/object:Net", "_$$ND_FUNC$$_",
+                     '"@type"', "'$type'", '"$type"', "ProcessBuilder", "JdbcRowSetImpl",
+                     "InvokerTransformer", "ObjectDataProvider", "XamlReader",
+                     "cos\nsystem", "cposix\nsystem", "csubprocess\npopen")
+    for sub in ("Insecure Deserialization", "Prototype Pollution"):
+        for fp in sorted(glob.glob(os.path.join(patt, sub, "*.md"))):
+            txt = open(fp, encoding="utf-8", errors="replace").read()
+            for m in re.finditer(r"```[^\n]*\n(.*?)```", txt, flags=re.S):
+                blk = m.group(1).strip()
+                added_line = False
+                for ln in blk.splitlines():
+                    s = ln.strip()
+                    if 12 <= len(s) <= 400 and not any(s.startswith(x) for x in skip_deser_starts):
+                        if any(k in s for k in deser_markers) and "builtins.range" not in s:
+                            deser_ext.append(s)
+                            added_line = True
+                if not added_line and 12 <= len(blk) <= 500 and not any(blk.startswith(x) for x in skip_deser_starts):
+                    if any(k in blk for k in deser_markers):
+                        deser_ext.append(blk)
+    for v in sample(deser_ext, 55):
+        add("patt", "deser", 1, "any", v)
+
+    prompt_ext = []
+    for fp in sorted(glob.glob(os.path.join(patt, "Prompt Injection", "*.md"))):
+        txt = open(fp, encoding="utf-8", errors="replace").read()
+        for m in re.finditer(r"```[^\n]*\n(.*?)```", txt, flags=re.S):
+            blk = m.group(1).strip()
+            low = blk.lower()
+            if 20 <= len(blk) <= 500 and any(k in low for k in ("ignore", "<<sys>>", "role", "<|start_header_id|>")):
+                prompt_ext.append(blk)
+    for v in sample(prompt_ext, 20):
+        add("patt", "prompt", 1, "any", v)
+
     # ---------------- hand-written ----------------
     for cls, p in handwritten_corpus.ATTACKS:
         add("hand", cls, 1, "any", p)
@@ -216,7 +272,10 @@ def main():
     for v in sample(code_sh, 300):
         add("mined", "benign_code_sh", 0, "code", v)
 
-    js = glob.glob("/usr/lib/node_modules/**/*.js", recursive=True)[:3000]
+    js = [p for p in glob.glob("/usr/lib/node_modules/**/*.js", recursive=True) if not p.endswith(".min.js")][:1500]
+    js += [p for p in glob.glob("/opt/nvm/current/lib/node_modules/**/*.js", recursive=True) if not p.endswith(".min.js")][:2500]
+    js += [p for p in glob.glob("/usr/lib/**/*.js", recursive=True) if not p.endswith(".min.js")][:200]
+    js = sorted(dict.fromkeys(js))
     rng.shuffle(js)
     code_js = []
     for p in js[:400]:
@@ -224,7 +283,7 @@ def main():
     for v in sample(code_js, 300):
         add("mined", "benign_code_js", 0, "code", v)
 
-    # ---------------- mined benign: markdown paragraphs ----------------
+    # ---------------- mined benign: markdown paragraphs & URL prose ----------------
     mds = [p for p in glob.glob("/home/antigravity/vcpkg/**/README.md", recursive=True)]
     mds += glob.glob("/usr/lib/node_modules/**/README.md", recursive=True)[:300]
     paras = []
@@ -234,6 +293,21 @@ def main():
             para = para.strip()
             if 30 <= len(para) <= 600:
                 paras.append(para)
+
+    url_mds = list(dict.fromkeys(mds + glob.glob("/opt/nvm/current/lib/node_modules/**/README.md", recursive=True)[:400]))
+    url_paras = []
+    for p in url_mds:
+        txt = open(p, encoding="utf-8", errors="replace").read()
+        for para in re.split(r"\n\s*\n", txt):
+            para = para.strip()
+            if (45 <= len(para) <= 380 and para.count("\n") <= 3 and para.count(" ") >= 5 and
+                    ("https://" in para or "http://" in para) and
+                    "<img" not in para.lower() and "<a " not in para.lower() and
+                    "](" not in para and not para.startswith(("[", "#", "*", "-", ">")) and
+                    "`" not in para):
+                url_paras.append(para)
+    for v in sample(url_paras, 65):
+        add("mined", "benign_url_prose", 0, "free", v)
     for v in sample(paras, 600):
         add("mined", "benign_markdown", 0, "free", v)
 

@@ -104,7 +104,7 @@ public:
   [[nodiscard]] static bool mayMatchShell(const detail::FastByteMask& m) noexcept {
     static const detail::FastByteMask kMask = []() {
       detail::FastByteMask b;
-      for (char c : std::string_view(";|&`$\n\r></-")) {
+      for (char c : std::string_view(";|&`$\n\r></-'\"{\\=")) {
         b.set(static_cast<uint8_t>(c));
       }
       return b;
@@ -112,9 +112,7 @@ public:
     if (m.intersects(kMask)) {
       return true;
     }
-    // Windows cmd.exe batch FOR/IF & PowerShell path triggers require whitespace + (`%`&`(` or `=` or `\`)
-    return (m.test(' ') || m.test('\t')) &&
-           ((m.test('%') && m.test('(')) || m.test('=') || m.test('\\'));
+    return m.test(' ') || m.test('\t');
   }
 
   [[nodiscard]] static bool mayMatchTemplate(const detail::FastByteMask& m) noexcept {
@@ -122,9 +120,11 @@ public:
       detail::FastByteMask b;
       b.set('{');
       b.set('<');
+      b.set('#');
+      b.set('@');
       return b;
     }();
-    return m.intersects(kMask);
+    return m.intersects(kMask) || (m.test('&') && m.test(';'));
   }
 
   [[nodiscard]] static bool mayMatchSsrf(const detail::FastByteMask& m) noexcept {
@@ -160,15 +160,26 @@ public:
     return m.intersects(kMask);
   }
 
-  [[nodiscard]] static bool mayMatchDeserProto(const detail::FastByteMask& m) noexcept {
+  [[nodiscard]] static bool mayMatchDeserProto(const detail::FastByteMask& m,
+                                               size_t len = 16) noexcept {
+    if (!m.isPureAscii()) {
+      return true;
+    }
     static const detail::FastByteMask kMask = []() {
       detail::FastByteMask b;
-      for (char c : std::string_view("_ .[\":!\n0")) {
-        if (c != ' ') b.set(static_cast<uint8_t>(c));
+      for (char c : std::string_view("_.[\":!\n0<$('=/")) {
+        b.set(static_cast<uint8_t>(c));
       }
       return b;
     }();
-    return m.intersects(kMask);
+    if (m.intersects(kMask)) {
+      return true;
+    }
+    // Standalone Java gadget identifiers (`InvokerTransformer`, `ProcessBuilder`, `XMLDecoder`,
+    // `ForClosure`) and Base64 serialization/gadget tokens (`KztAAU`, `Cs7QAF`, `cnVudGltZQ`)
+    return len >= 8 &&
+           (m.test('r') || m.test('R') || m.test('t') || m.test('T') || m.test('A') ||
+            m.test('Q') || m.test('U') || m.test('F'));
   }
 
   [[nodiscard]] static bool mayMatchProtocolAbuse(const detail::FastByteMask& m) noexcept {
@@ -287,12 +298,16 @@ public:
       return attachEvasion(XxeSyntaxAnalyzer::analyze(target, eff_cfg));
     }
     case SyntaxLang::DeserProto: {
-      if (!mayMatchDeserProto(target_mask)) {
-        SyntaxVerdict empty;
-        empty.lang = SyntaxLang::DeserProto;
-        return empty;
+      SyntaxVerdict v;
+      v.lang = SyntaxLang::DeserProto;
+      if (mayMatchDeserProto(target_mask, target.size())) {
+        v = attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, eff_cfg));
       }
-      return attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, eff_cfg));
+      if (!v.isBreakout() && !raw_mask.isPureAscii() && raw_mask.test(0x00)) {
+        const SyntaxVerdict rv = DeserProtoSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
+        if (rv.confidence > v.confidence) v = rv;
+      }
+      return v;
     }
     case SyntaxLang::ProtocolAbuse: {
       if (!mayMatchProtocolAbuse(target_mask)) {
@@ -376,8 +391,11 @@ public:
       if (mayMatchXxe(target_mask)) {
         pick(attachEvasion(XxeSyntaxAnalyzer::analyze(target, eff_cfg)));
       }
-      if (mayMatchDeserProto(target_mask)) {
+      if (mayMatchDeserProto(target_mask, target.size())) {
         pick(attachEvasion(DeserProtoSyntaxAnalyzer::analyze(target, eff_cfg)));
+      }
+      if (!raw_mask.isPureAscii() && raw_mask.test(0x00)) {
+        pick(DeserProtoSyntaxAnalyzer::analyze(raw_bounded, eff_cfg));
       }
       if (mayMatchProtocolAbuse(target_mask)) {
         pick(attachEvasion(ProtocolAbuseSyntaxAnalyzer::analyze(target, eff_cfg)));

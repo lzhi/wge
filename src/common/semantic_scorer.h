@@ -1526,26 +1526,31 @@ private:
     switch (w.size()) {
     case 2:
       return w == "sh" || w == "nl" || w == "id" || w == "ls" || w == "nc" || w == "rm" ||
-             w == "dd";
+             w == "dd" || w == "od" || w == "ps";
     case 3:
-      return w == "zsh" || w == "ksh" || w == "cmd" || w == "cat" || w == "tac" || w == "env" ||
-             w == "pwd" || w == "dir" || w == "awk" || w == "sed" || w == "cut" || w == "ssh" ||
-             w == "scp" || w == "php" || w == "tar";
+      return w == "zsh" || w == "ksh" || w == "ash" || w == "cmd" || w == "cat" || w == "tac" ||
+             w == "env" || w == "pwd" || w == "dir" || w == "awk" || w == "sed" || w == "cut" ||
+             w == "ssh" || w == "scp" || w == "php" || w == "tar" || w == "dig" || w == "xxd" ||
+             w == "reg" || w == "gdb";
     case 4:
       return w == "bash" || w == "dash" || w == "pwsh" || w == "head" || w == "tail" ||
              w == "less" || w == "more" || w == "find" || w == "grep" || w == "curl" ||
              w == "wget" || w == "ncat" || w == "perl" || w == "ruby" || w == "node" ||
-             w == "ping";
+             w == "ping" || w == "wmic" || w == "host";
     case 5:
-      return w == "uname" || w == "xargs" || w == "socat" || w == "chmod" || w == "chown";
+      return w == "uname" || w == "xargs" || w == "socat" || w == "chmod" || w == "chown" ||
+             w == "which" || w == "nohup" || w == "netsh" || w == "sleep";
     case 6:
-      return w == "whoami" || w == "netcat" || w == "telnet" || w == "python" || w == "base64";
+      return w == "whoami" || w == "netcat" || w == "telnet" || w == "python" || w == "base64" ||
+             w == "strace" || w == "ltrace";
     case 7:
-      return w == "cmd.exe" || w == "python3";
+      return w == "cmd.exe" || w == "python3" || w == "netstat" || w == "strings" ||
+             w == "tracert" || w == "findstr";
     case 8:
-      return w == "hostname" || w == "printenv" || w == "nslookup";
+      return w == "hostname" || w == "printenv" || w == "nslookup" || w == "ifconfig" ||
+             w == "ipconfig" || w == "tasklist" || w == "schtasks" || w == "certutil";
     case 10:
-      return w == "powershell";
+      return w == "powershell" || w == "systeminfo" || w == "traceroute";
     default:
       return false;
     }
@@ -1583,15 +1588,23 @@ private:
             base = base.substr(slash + 1);
           }
           if (isShellCommandWord(base)) {
-            ++chain_hits;
-            if (chain_hits == 1) {
-              pts += 55;
-              cs.addSignal(kCmdSignalChainedCommand, static_cast<uint32_t>(i),
-                           static_cast<uint32_t>(cur - i));
-            } else if (chain_hits == 2) {
-              pts += 20;
-              cs.addSignal(kCmdSignalMultiChain, static_cast<uint32_t>(i),
-                           static_cast<uint32_t>(cur - i));
+            bool valid_cmd = true;
+            if (base == "sleep") {
+              const size_t ap = skipSpaces(lower, cur);
+              valid_cmd = (ap < n && (isAsciiDigit(data[ap]) || data[ap] == '$' || data[ap] == '\'' ||
+                                      data[ap] == '"'));
+            }
+            if (valid_cmd) {
+              ++chain_hits;
+              if (chain_hits == 1) {
+                pts += 55;
+                cs.addSignal(kCmdSignalChainedCommand, static_cast<uint32_t>(i),
+                             static_cast<uint32_t>(cur - i));
+              } else if (chain_hits == 2) {
+                pts += 20;
+                cs.addSignal(kCmdSignalMultiChain, static_cast<uint32_t>(i),
+                             static_cast<uint32_t>(cur - i));
+              }
             }
           }
         }
@@ -1799,6 +1812,45 @@ private:
   // ==========================================================================
   // 4. Path Traversal / LFI Scorer
   // ==========================================================================
+  static bool isStaticAssetPathExt(std::string_view lower_path) noexcept {
+    // Strip optional query/fragment suffix before checking benign static web asset extensions.
+    const size_t q = lower_path.find_first_of("?#");
+    const std::string_view clean = (q == std::string_view::npos) ? lower_path : lower_path.substr(0, q);
+    const size_t dot = clean.rfind('.');
+    if (dot == std::string_view::npos) {
+      return false;
+    }
+    const std::string_view ext = clean.substr(dot + 1);
+    return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "svg" ||
+           ext == "webp" || ext == "ico" || ext == "css" || ext == "woff" || ext == "woff2" ||
+           ext == "ttf" || ext == "eot";
+  }
+
+  static bool isStandalonePathLike(std::string_view raw_slice, std::string_view lower) noexcept {
+    if (raw_slice.empty() || raw_slice.size() > 1024) {
+      return false;
+    }
+    if (lower.starts_with("http://") || lower.starts_with("https://") ||
+        lower.starts_with("mailto:") || lower.starts_with("ftp://")) {
+      return false;
+    }
+    bool saw_space = false;
+    for (char c : raw_slice) {
+      if (c == '\n' || c == '\r' || c == '\t' || c == '<' || c == '>' || c == '`' || c == '"') {
+        return false;
+      }
+      if (c == ' ') {
+        saw_space = true;
+      }
+    }
+    if (!saw_space) {
+      return true;
+    }
+    // Allow Windows standard directory names containing spaces (e.g. `C:\Program Files\...`).
+    return lower.find("program files") != std::string_view::npos ||
+           lower.find("documents and settings") != std::string_view::npos;
+  }
+
   static void scorePath(std::string_view raw_slice, std::string_view lower,
                         const Syntax::detail::FastByteMask& lower_mask, uint32_t canon_layers,
                         uint32_t canon_flags, CategoryScore& cs) {
@@ -1808,9 +1860,12 @@ private:
     const bool has_slash = lower_mask.test('/');
     const bool has_bs = lower_mask.test('\\');
     const bool has_slash_or_bs = has_slash || has_bs;
+    const bool is_path_like = isStandalonePathLike(raw_slice, lower);
 
-    // 4a. Count "../" and "..\" traversal segments in canonicalized text (anchored on find("..")).
+    // 4a. Count "../", "..\", "..;/" (reverse-proxy/Tomcat path parameter traversal), and
+    //     ".../", "...\" (3-dot filter-strip traversal, OWASP CRS 930110) in canonicalized text.
     int trav_count = 0;
+    bool saw_proxy_or_triple_dot = false;
     size_t first_trav_pos = std::string_view::npos;
     if (lower_mask.test('.') && has_slash_or_bs && n >= 3) {
       size_t pos = 0;
@@ -1821,12 +1876,31 @@ private:
           }
           ++trav_count;
           pos += 3;
+        } else if (pos + 3 < n && data[pos + 2] == ';' &&
+                   (data[pos + 3] == '/' || data[pos + 3] == '\\')) {
+          if (first_trav_pos == std::string_view::npos) {
+            first_trav_pos = pos;
+          }
+          ++trav_count;
+          saw_proxy_or_triple_dot = true;
+          pos += 4;
+        } else if (is_path_like && pos + 3 < n && data[pos + 2] == '.' &&
+                   (data[pos + 3] == '/' || data[pos + 3] == '\\') &&
+                   (pos == 0 || data[pos - 1] == '/' || data[pos - 1] == '\\' ||
+                    data[pos - 1] == '=')) {
+          if (first_trav_pos == std::string_view::npos) {
+            first_trav_pos = pos;
+          }
+          ++trav_count;
+          saw_proxy_or_triple_dot = true;
+          pos += 4;
         } else {
           pos += 1;
         }
       }
-      // Also catch trailing "/.." or "\.." at end of path.
-      if (data[n - 2] == '.' && data[n - 1] == '.' && (data[n - 3] == '/' || data[n - 3] == '\\')) {
+      // Also catch trailing "/..", "\..", or ";.." at end of path.
+      if (data[n - 2] == '.' && data[n - 1] == '.' &&
+          (data[n - 3] == '/' || data[n - 3] == '\\' || (is_path_like && data[n - 3] == ';'))) {
         if (first_trav_pos == std::string_view::npos) {
           first_trav_pos = n - 3;
         }
@@ -1843,23 +1917,113 @@ private:
                    static_cast<uint32_t>(first_trav_pos), 3);
     }
 
-    // 4b. Obfuscated traversal (doubled strip "....//", overlong UTF-8, or encoded "../")
+    // 4b. Obfuscated traversal (doubled/mixed strip "....//", "....\/", "..././", "..;/",
+    //     hex "0x2e0x2e", nibble-split "%%32%65", overlong UTF-8, or percent/unicode-encoded "../")
     bool obf = false;
     {
       size_t obf_pos = std::string_view::npos;
-      // "....//" always contains "../" and "....\\" always contains "..\\", so gating on trav_count > 0 is exact.
+      size_t obf_len = 6;
       if (trav_count > 0) {
         if (has_slash) {
           obf_pos = lower.find("....//");
+          if (obf_pos == std::string_view::npos) {
+            obf_pos = lower.find("..././");
+          }
         }
         if (obf_pos == std::string_view::npos && has_bs) {
           obf_pos = lower.find("....\\\\");
+          if (obf_pos == std::string_view::npos) {
+            obf_pos = lower.find("...\\.\\");
+          }
+        }
+        if (obf_pos == std::string_view::npos && has_slash && has_bs) {
+          obf_pos = lower.find("....\\/");
+          if (obf_pos == std::string_view::npos) {
+            obf_pos = lower.find("..../\\");
+          }
+        }
+        if (obf_pos == std::string_view::npos && saw_proxy_or_triple_dot) {
+          obf_pos = first_trav_pos;
+          obf_len = 4;
         }
       }
+      // Literal hex-byte traversal `0x2e0x2e` paired with `/`, `\`, `0x2f`, or `0x5c` (CRS 930100)
+      static constexpr AsciiMask2 kHexDotMask = makeMask("0x2e");
+      if (obf_pos == std::string_view::npos && kHexDotMask.subsetOf(lower_mask)) {
+        const size_t hp = lower.find("0x2e0x2e");
+        if (hp != std::string_view::npos &&
+            (has_slash_or_bs || lower.find("0x2f", hp) != std::string_view::npos ||
+             lower.find("0x5c", hp) != std::string_view::npos)) {
+          obf_pos = hp;
+          obf_len = 8;
+          if (trav_count == 0) {
+            pts += 35;
+            trav_count = 1;
+            cs.addSignal(kPathSignalTraversal, static_cast<uint32_t>(hp), 8);
+          }
+        }
+      }
+      // Base64-encoded `../../` (`Li4vLi4v`) or `..\..\` (`Li4cLi4c`) in path-like inputs
+      if (obf_pos == std::string_view::npos && is_path_like && lower_mask.test('l') &&
+          lower_mask.test('i') && lower_mask.test('4')) {
+        size_t bp = lower.find("li4vli4v");
+        if (bp == std::string_view::npos) {
+          bp = lower.find("li4cli4c");
+        }
+        if (bp != std::string_view::npos) {
+          obf_pos = bp;
+          obf_len = 8;
+          if (trav_count == 0) {
+            pts += 35;
+            trav_count = 1;
+            cs.addSignal(kPathSignalTraversal, static_cast<uint32_t>(bp), 8);
+          }
+        }
+      }
+      // Malformed / WAF-evasion nibble-split percent traversal (`%%32%65`, `..%2f` residual, `..2f..`)
+      if (obf_pos == std::string_view::npos && is_path_like) {
+        if (lower_mask.test('%')) {
+          const size_t pp = raw_slice.find("%%");
+          if (pp != std::string_view::npos && pp + 7 <= raw_slice.size() &&
+              Syntax::detail::isAsciiHex(raw_slice[pp + 2]) &&
+              Syntax::detail::isAsciiHex(raw_slice[pp + 3]) && raw_slice[pp + 4] == '%' &&
+              Syntax::detail::isAsciiHex(raw_slice[pp + 5]) &&
+              Syntax::detail::isAsciiHex(raw_slice[pp + 6])) {
+            obf_pos = std::min(pp, n);
+            obf_len = 7;
+            if (trav_count == 0) {
+              pts += 35;
+              trav_count = 1;
+            }
+          } else {
+            const size_t dp = lower.find("..%");
+            if (dp != std::string_view::npos && dp + 4 <= n &&
+                (data[dp + 3] == '%' || Syntax::detail::isAsciiHex(data[dp + 3]) ||
+                 data[dp + 3] == 'u')) {
+              obf_pos = dp;
+              obf_len = 4;
+              if (trav_count == 0) {
+                pts += 35;
+                trav_count = 1;
+              }
+            }
+          }
+        } else if (lower.find("..2f..") != std::string_view::npos ||
+                   lower.find("..5c..") != std::string_view::npos) {
+          obf_pos = lower.find("..");
+          obf_len = 6;
+          if (trav_count == 0) {
+            pts += 35;
+            trav_count = 1;
+          }
+        }
+      }
+
       if (obf_pos != std::string_view::npos) {
         pts += 50;
         obf = true;
-        cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(obf_pos), 6);
+        cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(obf_pos),
+                     static_cast<uint32_t>(obf_len));
       } else if ((canon_flags & kCanonicalizeFlagOverlongUtf8) != 0 && trav_count > 0) {
         // Canonicalizer unwrapped single/multi-layer overlong UTF-8 (%c0%af, %25c0%25af, %e0%80%af)
         // into path traversal segments.
@@ -1895,20 +2059,45 @@ private:
               break;
             }
           }
+          if (pos + 12 <= raw_slice.size()) {
+            const std::string_view seg12 = raw_slice.substr(pos, 12);
+            if (Syntax::detail::iequals(seg12, "%f0%80%80%af") ||
+                Syntax::detail::iequals(seg12, "%f0%80%81%9c") ||
+                Syntax::detail::iequals(seg12, "%f0%80%80%ae")) {
+              pts += 55;
+              obf = true;
+              cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(pos), 12);
+              break;
+            }
+          }
           ++pos;
         }
       }
 
-      // Encoded traversal: canonicalizer decoded URL/unicode and revealed "../" or "..\"
+      // Encoded traversal: canonicalizer decoded URL/unicode/backslash and revealed "../" or "..\"
       if (!obf && trav_count > 0 &&
           (canon_flags & (kCanonicalizeFlagUrlDecoded | kCanonicalizeFlagUnicodeUrlDecoded |
                           kCanonicalizeFlagBackslashDecoded)) != 0) {
-        pts += 15;
+        const bool real_enc_in_raw =
+            (raw_slice.find('%') != std::string_view::npos) ||
+            ((canon_flags & (kCanonicalizeFlagUnicodeUrlDecoded |
+                             kCanonicalizeFlagBackslashDecoded)) != 0);
+        pts += (real_enc_in_raw && trav_count >= 2 && is_path_like) ? 25 : 15;
         cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(first_trav_pos), 3);
       }
     }
 
-    // 4c. Sensitive LFI target files (stack-buffered '\' -> '/' + exact per-pattern bitmask)
+    // Deep standalone directory traversal (`../../../...` depth >= 3, or depth == 2 non-static-asset
+    // path) in single-token path parameters (never prose, CLI flags, or Markdown snippets).
+    if (is_path_like && pts < 82) {
+      if (trav_count >= 3) {
+        pts = std::max(pts, 85);
+      } else if (trav_count == 2 && !isStaticAssetPathExt(lower)) {
+        pts = std::max(pts, 82);
+      }
+    }
+
+    // 4c. Sensitive LFI target files & OS directories (stack-buffered '\' -> '/' + bitmask pre-gate)
     if (has_slash_or_bs || lower_mask.test('.') || lower_mask.test('_')) {
       char norm_stack[512];
       std::string norm_heap;
@@ -1929,50 +2118,138 @@ private:
       }
       bool matched_target = false;
       size_t target_pos = 0;
+      size_t target_len = 0;
       if (has_slash_or_bs) {
-        static constexpr std::array<std::pair<std::string_view, AsciiMask2>, 13> kSlashTargets = {{
+        static constexpr std::array<std::pair<std::string_view, AsciiMask2>, 46> kSlashTargets = {{
             {"etc/passwd", makeMask("etc/passwd")},
             {"etc/shadow", makeMask("etc/shadow")},
+            {"etc/group", makeMask("etc/group")},
+            {"etc/gshadow", makeMask("etc/gshadow")},
             {"etc/hosts", makeMask("etc/hosts")},
-            {"proc/self/environ", makeMask("proc/self/environ")},
-            {"proc/self/cmdline", makeMask("proc/self/cmdline")},
+            {"etc/hostname", makeMask("etc/hostname")},
+            {"etc/issue", makeMask("etc/issue")},
+            {"etc/fstab", makeMask("etc/fstab")},
+            {"etc/crontab", makeMask("etc/crontab")},
+            {"etc/resolv.conf", makeMask("etc/resolv.conf")},
+            {"etc/my.cnf", makeMask("etc/my.cnf")},
+            {"etc/ssh/", makeMask("etc/ssh/")},
+            {"etc/ssl/", makeMask("etc/ssl/")},
+            {"etc/pam", makeMask("etc/pam")},
+            {"etc/apache", makeMask("etc/apache")},
+            {"etc/httpd", makeMask("etc/httpd")},
+            {"etc/nginx", makeMask("etc/nginx")},
+            {"etc/mysql", makeMask("etc/mysql")},
+            {"etc/security/", makeMask("etc/security/")},
+            {"proc/self/", makeMask("proc/self/")},
             {"proc/version", makeMask("proc/version")},
+            {"proc/mounts", makeMask("proc/mounts")},
+            {"proc/net/", makeMask("proc/net/")},
+            {"proc/cmdline", makeMask("proc/cmdline")},
+            {"proc/sched_debug", makeMask("proc/sched_debug")},
+            {"proc/meminfo", makeMask("proc/meminfo")},
+            {"proc/cpuinfo", makeMask("proc/cpuinfo")},
+            {"var/log/", makeMask("var/log/")},
+            {"var/mail/", makeMask("var/mail/")},
+            {"var/spool/", makeMask("var/spool/")},
+            {"var/www/", makeMask("var/www/")},
             {"windows/win.ini", makeMask("windows/win.ini")},
             {"winnt/win.ini", makeMask("winnt/win.ini")},
-            {"system32/drivers/etc/hosts", makeMask("system32/drivers/etc/hosts")},
-            {".git/config", makeMask(".git/config")},
-            {".ssh/id_rsa", makeMask(".ssh/id_rsa")},
-            {"aws/credentials", makeMask("aws/credentials")},
-            {"/.env", makeMask("/.env")},
+            {"windows/system.ini", makeMask("windows/system.ini")},
+            {"windows/php.ini", makeMask("windows/php.ini")},
+            {"windows/repair/", makeMask("windows/repair/")},
+            {"windows/panther/", makeMask("windows/panther/")},
+            {"windows/debug/", makeMask("windows/debug/")},
+            {"system32/drivers/etc/", makeMask("system32/drivers/etc/")},
+            {"system32/config/", makeMask("system32/config/")},
+            {"system32/inetsrv/", makeMask("system32/inetsrv/")},
+            {"inetpub/", makeMask("inetpub/")},
+            {"web-inf/", makeMask("web-inf/")},
+            {"meta-inf/", makeMask("meta-inf/")},
+            {".git/", makeMask(".git/")},
+            {".svn/", makeMask(".svn/")},
         }};
         for (const auto& [t, mask] : kSlashTargets) {
           if (!mask.subsetOf(norm_mask)) continue;
           size_t pos = norm_sv.find(t);
           if (pos != std::string_view::npos) {
-            pts += 45;
             target_pos = pos;
-            cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(pos),
-                         static_cast<uint32_t>(t.size()));
+            target_len = t.size();
             matched_target = true;
             break;
           }
         }
+        if (!matched_target) {
+          static constexpr std::array<std::pair<std::string_view, AsciiMask2>, 12> kDotSlashTargets = {{
+              {".ssh/", makeMask(".ssh/")},
+              {"aws/credentials", makeMask("aws/credentials")},
+              {".aws/", makeMask(".aws/")},
+              {".kube/", makeMask(".kube/")},
+              {".gnupg/", makeMask(".gnupg/")},
+              {"/.env", makeMask("/.env")},
+              {"/.bash", makeMask("/.bash")},
+              {"/.profile", makeMask("/.profile")},
+              {"/.mysql_history", makeMask("/.mysql_history")},
+              {"/.my.cnf", makeMask("/.my.cnf")},
+              {"/.docker", makeMask("/.docker")},
+              {"/root/", makeMask("/root/")},
+          }};
+          for (const auto& [t, mask] : kDotSlashTargets) {
+            if (!mask.subsetOf(norm_mask)) continue;
+            size_t pos = norm_sv.find(t);
+            if (pos != std::string_view::npos) {
+              target_pos = pos;
+              target_len = t.size();
+              matched_target = true;
+              break;
+            }
+          }
+        }
+        // Rooted OS sensitive directory probes (`/etc/...`, `/proc/...`, `/var/log/...`,
+        // `/usr/local/etc/...`, `c:/windows/...`) in standalone path parameters.
+        if (!matched_target && is_path_like) {
+          std::string_view path_val = norm_sv;
+          size_t base_off = 0;
+          const size_t eq = path_val.find('=');
+          if (eq != std::string_view::npos && eq < 32 &&
+              path_val.substr(0, eq).find('/') == std::string_view::npos) {
+            base_off = eq + 1;
+            path_val = path_val.substr(base_off);
+          }
+          while (path_val.size() >= 2 && path_val[0] == '/' && path_val[1] == '/') {
+            path_val.remove_prefix(1);
+            ++base_off;
+          }
+          if (path_val.starts_with("/etc/") || path_val.starts_with("/proc/") ||
+              path_val.starts_with("/private/etc/") || path_val.starts_with("/usr/local/etc/") ||
+              path_val.starts_with("/usr/local/apache") || path_val.starts_with("/opt/lampp/") ||
+              (path_val.size() > 11 && path_val[1] == ':' &&
+               (path_val.substr(2).starts_with("/windows/") ||
+                path_val.substr(2).starts_with("/winnt/") ||
+                path_val.substr(2).starts_with("/system32/")))) {
+            target_pos = base_off;
+            target_len = std::min<size_t>(path_val.size(), 16);
+            matched_target = true;
+          }
+        }
       }
       if (!matched_target && lower_mask.test('.')) {
-        static constexpr std::array<std::pair<std::string_view, AsciiMask2>, 4> kDotTargets = {{
+        static constexpr std::array<std::pair<std::string_view, AsciiMask2>, 9> kDotTargets = {{
             {"boot.ini", makeMask("boot.ini")},
             {"web.config", makeMask("web.config")},
+            {"global.asa", makeMask("global.asa")},
+            {"wp-config.php", makeMask("wp-config.php")},
+            {"localsettings.php", makeMask("localsettings.php")},
+            {"ntds.dit", makeMask("ntds.dit")},
             {".htaccess", makeMask(".htaccess")},
             {".htpasswd", makeMask(".htpasswd")},
+            {".bash_history", makeMask(".bash_history")},
         }};
         for (const auto& [t, mask] : kDotTargets) {
           if (!mask.subsetOf(norm_mask)) continue;
           size_t pos = norm_sv.find(t);
           if (pos != std::string_view::npos) {
-            pts += 45;
             target_pos = pos;
-            cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(pos),
-                         static_cast<uint32_t>(t.size()));
+            target_len = t.size();
             matched_target = true;
             break;
           }
@@ -1982,11 +2259,15 @@ private:
       if (!matched_target && kAuthKeysMask.subsetOf(norm_mask)) {
         size_t pos = norm_sv.find("authorized_keys");
         if (pos != std::string_view::npos) {
-          pts += 45;
           target_pos = pos;
-          cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(pos), 15);
+          target_len = 15;
           matched_target = true;
         }
+      }
+      if (matched_target) {
+        pts += (trav_count >= 1 || obf || is_path_like) ? 85 : 45;
+        cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(target_pos),
+                     static_cast<uint32_t>(target_len));
       }
       if (!obf && matched_target && (canon_flags & kCanonicalizeFlagOverlongUtf8) != 0) {
         pts += 55;
@@ -1995,48 +2276,84 @@ private:
       }
     }
 
-    // 4d. LFI / SSRF stream & wrapper schemes (single-pass anchored on "://" instead of 8 scans!)
-    if (lower_mask.test(':') && has_slash) {
-      size_t sep = 0;
-      while ((sep = lower.find("://", sep)) != std::string_view::npos) {
-        size_t match_start = std::string_view::npos;
-        size_t match_len = 0;
-        if (sep >= 3 && std::memcmp(data + sep - 3, "php", 3) == 0) {
-          const std::string_view rest = lower.substr(sep + 3);
-          if (rest.starts_with("filter")) {
+    // 4d. LFI / PHP / Java stream & wrapper schemes (single-pass anchored on "://" and "data:"/"jar:")
+    if (lower_mask.test(':')) {
+      bool matched_scheme = false;
+      if (has_slash) {
+        size_t sep = 0;
+        while ((sep = lower.find("://", sep)) != std::string_view::npos) {
+          size_t match_start = std::string_view::npos;
+          size_t match_len = 0;
+          if (sep >= 3 && std::memcmp(data + sep - 3, "php", 3) == 0) {
+            const std::string_view rest = lower.substr(sep + 3);
+            if (rest.starts_with("filter") || rest.starts_with("input") ||
+                rest.starts_with("output") || rest.starts_with("stdin") ||
+                rest.starts_with("stdout") || rest.starts_with("stderr") ||
+                rest.starts_with("memory") || rest.starts_with("temp") ||
+                rest.starts_with("fd")) {
+              match_start = sep - 3;
+              match_len = std::min<size_t>(12, n - match_start);
+            }
+          } else if (sep >= 3 && (std::memcmp(data + sep - 3, "zip", 3) == 0 ||
+                                  std::memcmp(data + sep - 3, "rar", 3) == 0)) {
             match_start = sep - 3;
+            match_len = 6;
+          } else if (sep >= 4 && std::memcmp(data + sep - 4, "file", 4) == 0) {
+            match_start = sep - 4;
+            match_len = 7;
+          } else if (sep >= 4 && (std::memcmp(data + sep - 4, "phar", 4) == 0 ||
+                                  std::memcmp(data + sep - 4, "glob", 4) == 0 ||
+                                  std::memcmp(data + sep - 4, "zlib", 4) == 0)) {
+            match_start = sep - 4;
+            match_len = 7;
+          } else if (sep >= 4 && std::memcmp(data + sep - 4, "data", 4) == 0 &&
+                     lower.substr(sep + 3).starts_with("text/")) {
+            match_start = sep - 4;
             match_len = 12;
-          } else if (rest.starts_with("input")) {
-            match_start = sep - 3;
-            match_len = 11;
-          } else if (rest.starts_with("stdin")) {
-            match_start = sep - 3;
-            match_len = 11;
+          } else if (sep >= 5 && std::memcmp(data + sep - 5, "bzip2", 5) == 0) {
+            match_start = sep - 5;
+            match_len = 8;
+          } else if (sep >= 6 && (std::memcmp(data + sep - 6, "expect", 6) == 0 ||
+                                  std::memcmp(data + sep - 6, "gopher", 6) == 0)) {
+            match_start = sep - 6;
+            match_len = 9;
+          } else if (sep >= 4) {
+            const size_t s0 = (sep > 16) ? (sep - 16) : 0;
+            const std::string_view pre = lower.substr(s0, sep - s0);
+            if (pre.ends_with("ssh2") || pre.find("ssh2.") != std::string_view::npos) {
+              const size_t sp = lower.rfind("ssh2", sep);
+              match_start = sp;
+              match_len = (sep + 3) - sp;
+            }
           }
-        } else if (sep >= 3 && std::memcmp(data + sep - 3, "zip", 3) == 0) {
-          match_start = sep - 3;
-          match_len = 6;
-        } else if (sep >= 4 && std::memcmp(data + sep - 4, "file", 4) == 0 && sep + 3 < n &&
-                   data[sep + 3] == '/') {
-          match_start = sep - 4;
-          match_len = 8;
-        } else if (sep >= 4 && std::memcmp(data + sep - 4, "phar", 4) == 0) {
-          match_start = sep - 4;
-          match_len = 7;
-        } else if (sep >= 6 && std::memcmp(data + sep - 6, "expect", 6) == 0) {
-          match_start = sep - 6;
-          match_len = 9;
-        } else if (sep >= 6 && std::memcmp(data + sep - 6, "gopher", 6) == 0) {
-          match_start = sep - 6;
-          match_len = 9;
+          if (match_start != std::string_view::npos) {
+            pts += 88;
+            matched_scheme = true;
+            cs.addSignal(kPathSignalWrapperScheme, static_cast<uint32_t>(match_start),
+                         static_cast<uint32_t>(match_len));
+            break;
+          }
+          sep += 3;
         }
-        if (match_start != std::string_view::npos) {
-          pts += 75;
-          cs.addSignal(kPathSignalWrapperScheme, static_cast<uint32_t>(match_start),
-                       static_cast<uint32_t>(match_len));
-          break;
+      }
+      if (!matched_scheme) {
+        static constexpr AsciiMask2 kDataTextMask = makeMask("data:text/");
+        static constexpr AsciiMask2 kJarFileMask = makeMask("jar:file:");
+        if (kDataTextMask.subsetOf(lower_mask)) {
+          const size_t dp = lower.find("data:text/");
+          if (dp != std::string_view::npos &&
+              (lower.find("base64", dp) != std::string_view::npos ||
+               lower.find("<?", dp) != std::string_view::npos)) {
+            pts += 88;
+            cs.addSignal(kPathSignalWrapperScheme, static_cast<uint32_t>(dp), 10);
+          }
+        } else if (kJarFileMask.subsetOf(lower_mask)) {
+          const size_t jp = lower.find("jar:file:");
+          if (jp != std::string_view::npos) {
+            pts += 88;
+            cs.addSignal(kPathSignalWrapperScheme, static_cast<uint32_t>(jp), 9);
+          }
         }
-        sep += 3;
       }
     }
 
