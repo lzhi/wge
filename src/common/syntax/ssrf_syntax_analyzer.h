@@ -66,14 +66,20 @@ public:
     const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
     const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
-    // Single-pass trigger check: SSRF requires `:` (scheme), `//` (scheme-relative), or `.` (IMDS)
+    // Single-pass trigger check: SSRF requires `:` (scheme), `/` or `\` (scheme/relative), or `.` (IMDS)
     bool has_colon = false;
     bool has_slash = false;
+    bool has_backslash = false;
     bool has_dot = false;
+    bool has_digit = false;
+    bool has_m_char = false;
     for (char c : input) {
       if (c == ':') has_colon = true;
       else if (c == '/') has_slash = true;
+      else if (c == '\\') has_backslash = true;
       else if (c == '.') has_dot = true;
+      else if (c >= '0' && c <= '9') has_digit = true;
+      else if (c == 'm' || c == 'M') has_m_char = true;
     }
     if (!has_colon && !has_slash && !has_dot) {
       return verdict;
@@ -96,6 +102,43 @@ public:
         verdict.dialect_mask = kDialectRfc3986Url;
         evaluateUrlAt(input, scheme_sep, verdict, score, confirmed);
         search_pos = scheme_sep + 3;
+      }
+    }
+
+    // 1b. WHATWG backslash/single-slash normalized URLs (`http:\\127.0.0.1/`, `http:\169.254.169.254/`,
+    //     `http:/\127.0.0.1/`, `http:/localhost/` after AutoCanonicalize collapses `\\` -> `\`)
+    if (has_colon && (has_backslash || has_slash)) {
+      size_t search_pos = 0;
+      for (int url_idx = 0; url_idx < 4 && search_pos + 2 < input.size(); ++url_idx) {
+        const size_t colon = input.find(':', search_pos);
+        if (colon == std::string_view::npos || colon + 2 >= input.size()) {
+          break;
+        }
+        search_pos = colon + 1;
+        const char c1 = input[colon + 1];
+        const char c2 = input[colon + 2];
+        if (c1 == '/' && c2 == '/') {
+          continue; // Already inspected in pass 1 (`://`)
+        }
+        if (c1 == '\\' || (c1 == '/' && (c2 == '\\' || detail::isAsciiAlnum(c2) || c2 == '['))) {
+          // Verify preceding scheme is HTTP/HTTPS/WS/WSS/FTP/GOPHER/DICT/LDAP
+          size_t sstart = colon;
+          while (sstart > 0 && detail::isAsciiAlpha(input[sstart - 1])) --sstart;
+          const std::string_view sch = input.substr(sstart, colon - sstart);
+          if (detail::iequals(sch, "http") || detail::iequals(sch, "https") ||
+              detail::iequals(sch, "ws") || detail::iequals(sch, "wss") ||
+              detail::iequals(sch, "ftp") || detail::iequals(sch, "gopher")) {
+            found_url = true;
+            verdict.dialect_mask = kDialectRfc3986Url;
+            if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+            size_t astart = colon + 1;
+            while (astart < input.size() && (input[astart] == '/' || input[astart] == '\\')) {
+              ++astart;
+            }
+            evaluateAuthorityAt(input, astart, verdict, score, confirmed);
+            search_pos = astart;
+          }
+        }
       }
     }
 
@@ -125,16 +168,19 @@ public:
       }
     }
 
-    // 3. Scheme-less fallback: `file:/etc/...` or bare IMDS IPs/hostnames
+    // 3. Scheme-less fallback: `file:/etc/...` or bare IMDS IPs/hostnames (pre-gated by digit/m)
     if (!confirmed) {
       if (has_colon && has_slash && detail::istartsWith(input, "file:/")) {
         verdict.dialect_mask = kDialectRfc3986Url;
         verdict.addFlag(kSsrfAstDangerousScheme, 0, 6);
         score = std::max<uint8_t>(score, 95);
         confirmed = true;
-      } else if (has_dot && (detail::icontains(input, "169.254.169.254") ||
-                             detail::icontains(input, "metadata.google.internal") ||
-                             detail::icontains(input, "100.100.100.200"))) {
+      } else if (has_dot &&
+                 ((has_digit && (input.find("169.254.169.254") != std::string_view::npos ||
+                                 input.find("100.100.100.200") != std::string_view::npos)) ||
+                  (has_m_char && detail::icontains(input, "metadata.") &&
+                   (detail::icontains(input, "metadata.google.internal") ||
+                    detail::icontains(input, "metadata.tencentyun.com"))))) {
         verdict.dialect_mask = kDialectRfc3986Url;
         verdict.addFlag(kSsrfAstCloudMetadata, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 94);
@@ -172,8 +218,10 @@ private:
     }
     const std::string_view scheme = input.substr(scheme_start, scheme_sep - scheme_start);
 
-    // 1. Dangerous non-HTTP network/file schemes (php:// & expect:// belong to LFI PathTraversal)
-    if (detail::iequals(scheme, "file") || detail::iequals(scheme, "gopher") ||
+    // 1. Dangerous non-HTTP network/file schemes (including nested `jar:http://...`)
+    const bool is_jar_nested =
+        scheme_start >= 4 && detail::iequals(input.substr(scheme_start - 4, 4), "jar:");
+    if (is_jar_nested || detail::iequals(scheme, "file") || detail::iequals(scheme, "gopher") ||
         detail::iequals(scheme, "dict") || detail::iequals(scheme, "tftp") ||
         detail::iequals(scheme, "ldap") || detail::iequals(scheme, "ldaps") ||
         detail::iequals(scheme, "jar") || detail::iequals(scheme, "netdoc")) {
@@ -183,7 +231,21 @@ private:
       confirmed = true;
     }
 
-    evaluateAuthorityAt(input, scheme_sep + 3, verdict, score, confirmed);
+    // WHATWG special schemes collapse extra slashes (`http:///127.0.0.1/`, `http://\127.0.0.1/`)
+    size_t auth_start = scheme_sep + 3;
+    if (!detail::iequals(scheme, "file")) {
+      size_t extra_slashes = 0;
+      while (auth_start < input.size() && (input[auth_start] == '/' || input[auth_start] == '\\') &&
+             extra_slashes < 8) {
+        ++auth_start;
+        ++extra_slashes;
+      }
+      if (extra_slashes > 0 && verdict.evasion_depth < 16) {
+        ++verdict.evasion_depth;
+      }
+    }
+
+    evaluateAuthorityAt(input, auth_start, verdict, score, confirmed);
   }
 
   static void evaluateAuthorityAt(std::string_view input, size_t auth_start, SyntaxVerdict& verdict,
@@ -201,26 +263,38 @@ private:
       return;
     }
 
-    // 3. Detect userinfo / backslash authority confusion: `http://good.com@127.0.0.1` or
-    //    `http://good.com\@169.254.169.254`
+    // 3. Detect userinfo / backslash authority confusion: `http://good.com@127.0.0.1`,
+    //    `http://good.com\@169.254.169.254`, or parser-differential `http://127.0.0.1:80@good.com`.
     std::string_view host_port = authority;
     if (const size_t at = authority.rfind('@'); at != std::string_view::npos) {
       verdict.addFlag(kSsrfAstUserinfoConfusion, static_cast<uint32_t>(auth_start),
                       static_cast<uint32_t>(authority.size()));
       if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
       host_port = authority.substr(at + 1);
-      // Also inspect the pre-@ portion if backslash trick (`http://127.0.0.1\@good.com`) was used
-      const std::string_view pre_at = authority.substr(0, at);
+      // Also inspect pre-@ host (catches `http://127.0.0.1\@good.com` AND `http://127.0.0.1@good.com`
+      // where different URL libraries disagree on authority boundaries; harmless on `alice:pw@pub.com`).
+      std::string_view pre_at = authority.substr(0, at);
       if (const size_t bs = pre_at.find('\\'); bs != std::string_view::npos) {
-        evaluateHost(pre_at.substr(0, bs), auth_start, verdict, score, confirmed);
+        pre_at = pre_at.substr(0, bs);
       }
+      if (const size_t first_at = pre_at.find('@'); first_at != std::string_view::npos) {
+        evaluateHostPort(pre_at.substr(first_at + 1), auth_start + first_at + 1, verdict, score,
+                         confirmed);
+        pre_at = pre_at.substr(0, first_at);
+      }
+      evaluateHostPort(pre_at, auth_start, verdict, score, confirmed);
     }
     // Strip trailing backslash if present inside host_port
     if (const size_t bs = host_port.find('\\'); bs != std::string_view::npos) {
       host_port = host_port.substr(0, bs);
     }
 
-    // 4. Strip port while preserving IPv6 `[...]`
+    evaluateHostPort(host_port, auth_start, verdict, score, confirmed);
+  }
+
+  static void evaluateHostPort(std::string_view host_port, size_t offset, SyntaxVerdict& verdict,
+                               uint8_t& score, bool& confirmed) noexcept {
+    // Strip port while preserving IPv6 `[...]`
     std::string_view host = host_port;
     if (!host.empty() && host.front() == '[') {
       const size_t rb = host.find(']');
@@ -236,20 +310,63 @@ private:
       host.remove_suffix(1);
     }
 
-    evaluateHost(host, auth_start, verdict, score, confirmed);
+    evaluateHost(host, offset, verdict, score, confirmed);
   }
+
   static void evaluateHost(std::string_view host, size_t offset, SyntaxVerdict& verdict,
                            uint8_t& score, bool& confirmed) noexcept {
     if (host.empty()) {
       return;
     }
 
-    // A. Explicit Cloud Metadata hostnames
-    if (detail::iequals(host, "metadata.google.internal") ||
-        detail::iequals(host, "metadata.goog") ||
-        detail::iequals(host, "metadata.azure.com") ||
-        detail::iequals(host, "instance-data") ||
-        detail::iequals(host, "instance-data.ec2.internal")) {
+    // Normalize UTF-8 IDNA dot homoglyphs (`。` E3 80 82, `．` EF BC 8E, `｡` EF BD A1) on
+    // non-ASCII hosts into a zero-alloc stack buffer (`http://127。0。0。1/` -> `127.0.0.1`).
+    std::array<char, 96> idna_buf;
+    bool had_idna_dot = false;
+    bool has_high_byte = false;
+    for (char c : host) {
+      if (static_cast<unsigned char>(c) >= 0x80) {
+        has_high_byte = true;
+        break;
+      }
+    }
+    if (has_high_byte) {
+      size_t out_len = 0;
+      for (size_t i = 0; i < host.size() && out_len < idna_buf.size(); ++i) {
+        const unsigned char b0 = static_cast<unsigned char>(host[i]);
+        if (i + 2 < host.size()) {
+          const unsigned char b1 = static_cast<unsigned char>(host[i + 1]);
+          const unsigned char b2 = static_cast<unsigned char>(host[i + 2]);
+          if ((b0 == 0xE3 && b1 == 0x80 && b2 == 0x82) ||
+              (b0 == 0xEF && b1 == 0xBC && b2 == 0x8E) ||
+              (b0 == 0xEF && b1 == 0xBD && b2 == 0xA1)) {
+            idna_buf[out_len++] = '.';
+            had_idna_dot = true;
+            i += 2;
+            continue;
+          }
+        }
+        idna_buf[out_len++] = host[i];
+      }
+      if (had_idna_dot) {
+        host = std::string_view(idna_buf.data(), out_len);
+        while (!host.empty() && host.back() == '.') {
+          host.remove_suffix(1);
+        }
+        if (host.empty()) {
+          return;
+        }
+      }
+    }
+
+    // A. Explicit Cloud Metadata hostnames (gated by first letter 'm' or 'i')
+    const char first_lc = detail::toLowerAscii(host.front());
+    if ((first_lc == 'm' && (detail::iequals(host, "metadata.google.internal") ||
+                             detail::iequals(host, "metadata.goog") ||
+                             detail::iequals(host, "metadata.azure.com") ||
+                             detail::iequals(host, "metadata.tencentyun.com"))) ||
+        (first_lc == 'i' && (detail::iequals(host, "instance-data") ||
+                             detail::iequals(host, "instance-data.ec2.internal")))) {
       verdict.addFlag(kSsrfAstCloudMetadata, static_cast<uint32_t>(offset),
                       static_cast<uint32_t>(host.size()));
       score = std::max<uint8_t>(score, 96);
@@ -257,12 +374,36 @@ private:
       return;
     }
 
-    // B. Localhost & internal Kubernetes / cloud DNS suffixes
-    if (detail::iequals(host, "localhost") || detail::iequals(host, "ip6-localhost") ||
-        detail::iequals(host, "ip6-loopback") || endsWithIgnoreCase(host, ".localhost") ||
-        endsWithIgnoreCase(host, ".internal") || endsWithIgnoreCase(host, ".local") ||
-        endsWithIgnoreCase(host, ".svc.cluster.local") ||
-        endsWithIgnoreCase(host, ".nip.io") || endsWithIgnoreCase(host, ".xip.io")) {
+    // B. Localhost & internal Kubernetes / cloud / wildcard-loopback DNS suffixes
+    //    Dispatched by last ASCII letter so public domains (`.com`, `.org`, `.net`) skip in 1 cycle!
+    const char last_lc = detail::toLowerAscii(host.back());
+    bool is_internal_dns = false;
+    switch (last_lc) {
+    case 't':
+      is_internal_dns = detail::iequals(host, "localhost") ||
+                        detail::iequals(host, "ip6-localhost") ||
+                        endsWithIgnoreCase(host, ".localhost");
+      break;
+    case 'k':
+      is_internal_dns = detail::iequals(host, "ip6-loopback");
+      break;
+    case 'l':
+      is_internal_dns = endsWithIgnoreCase(host, ".internal") ||
+                        endsWithIgnoreCase(host, ".local");
+      break;
+    case 'o':
+      is_internal_dns = endsWithIgnoreCase(host, ".nip.io") ||
+                        endsWithIgnoreCase(host, ".xip.io") ||
+                        endsWithIgnoreCase(host, ".sslip.io");
+      break;
+    case 'e':
+      is_internal_dns = endsWithIgnoreCase(host, ".lvh.me") ||
+                        endsWithIgnoreCase(host, ".localtest.me");
+      break;
+    default:
+      break;
+    }
+    if (is_internal_dns) {
       verdict.addFlag(kSsrfAstInternalHost, static_cast<uint32_t>(offset),
                       static_cast<uint32_t>(host.size()));
       score = std::max<uint8_t>(score, 90);
@@ -281,7 +422,8 @@ private:
     uint32_t ipv4 = 0;
     bool was_obfuscated = false;
     if (parseFlexibleIpv4(host, ipv4, was_obfuscated)) {
-      classifyIpv4(ipv4, was_obfuscated, offset, host.size(), verdict, score, confirmed);
+      classifyIpv4(ipv4, was_obfuscated || had_idna_dot, offset, host.size(), verdict, score,
+                   confirmed);
     }
   }
 
@@ -377,10 +519,12 @@ private:
     const uint8_t d = static_cast<uint8_t>(ip & 0xFFu);
 
     // Cloud IMDS exact targets:
-    //   AWS/GCP/Azure: 169.254.169.254, ECS: 169.254.170.2, Alibaba Cloud: 100.100.100.200
+    //   AWS/GCP/Azure: 169.254.169.254, ECS: 169.254.170.2,
+    //   Alibaba Cloud: 100.100.100.200, Oracle Cloud: 192.0.0.192
     const bool is_imds = (a == 169 && b == 254 && c == 169 && d == 254) ||
                          (a == 169 && b == 254 && c == 170 && d == 2) ||
-                         (a == 100 && b == 100 && c == 100 && d == 200);
+                         (a == 100 && b == 100 && c == 100 && d == 200) ||
+                         (a == 192 && b == 0 && c == 0 && d == 192);
     // Loopback 127.0.0.0/8 or unspecified 0.0.0.0/8
     const bool is_loopback = (a == 127) || (a == 0);
     // Link-local 169.254.0.0/16
@@ -518,7 +662,7 @@ private:
 
   static void evaluateIpv6(std::string_view inner, size_t offset, SyntaxVerdict& verdict,
                            uint8_t& score, bool& confirmed) noexcept {
-    // Strip zone ID e.g. `fe80::1%25eth0`
+    // Strip zone ID e.g. `fe80::1%25eth0` or `::1%lo0`
     if (const size_t pct = inner.find('%'); pct != std::string_view::npos) {
       inner = inner.substr(0, pct);
     }
@@ -542,8 +686,21 @@ private:
       return;
     }
 
-    // 2. Link-local fe80::/10 (fe80..febf) or ULA fc00::/7 (fc00..fdff)
-    if ((g[0] & 0xFFC0u) == 0xFE80u || (g[0] & 0xFE00u) == 0xFC00u) {
+    // 1b. AWS EC2 IPv6 IMDS endpoint `fd00:ec2::254`
+    if (g[0] == 0xFD00u && g[1] == 0x0EC2u && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 &&
+        g[6] == 0 && g[7] == 0x0254u) {
+      verdict.addFlag(kSsrfAstCloudMetadata, static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(inner.size()));
+      verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
+                      static_cast<uint32_t>(inner.size()));
+      score = std::max<uint8_t>(score, 96);
+      confirmed = true;
+      return;
+    }
+
+    // 2. Link-local fe80::/10, deprecated site-local fec0::/10, or ULA fc00::/7
+    if ((g[0] & 0xFFC0u) == 0xFE80u || (g[0] & 0xFFC0u) == 0xFEC0u ||
+        (g[0] & 0xFE00u) == 0xFC00u) {
       verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
                       static_cast<uint32_t>(inner.size()));
       verdict.addFlag(kSsrfAstPrivateOrLoopbackIp, static_cast<uint32_t>(offset),
@@ -576,12 +733,21 @@ private:
       return;
     }
 
-    // 4. 6to4 `2002:<ipv4>::/16`
+    // 4. 6to4 `2002:<ipv4>::/16` and Teredo `2001:0000::/32` (bitwise-inverted client IPv4 in g[6..7])
     if (g[0] == 0x2002u) {
       const uint32_t embedded_ip =
           (static_cast<uint32_t>(g[1]) << 16) | static_cast<uint32_t>(g[2]);
       const bool prev_confirmed = confirmed;
       classifyIpv4(embedded_ip, true, offset, inner.size(), verdict, score, confirmed);
+      if (confirmed && !prev_confirmed) {
+        verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
+                        static_cast<uint32_t>(inner.size()));
+      }
+    } else if (g[0] == 0x2001u && g[1] == 0x0000u) {
+      const uint32_t client_ip =
+          ~((static_cast<uint32_t>(g[6]) << 16) | static_cast<uint32_t>(g[7]));
+      const bool prev_confirmed = confirmed;
+      classifyIpv4(client_ip, true, offset, inner.size(), verdict, score, confirmed);
       if (confirmed && !prev_confirmed) {
         verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
                         static_cast<uint32_t>(inner.size()));

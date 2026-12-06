@@ -64,7 +64,19 @@ public:
     bool has_eq = false;
     bool has_js_sink_char = false;
     bool has_js_break_char = false;
-    for (char c : input) {
+    bool has_bracket = false;
+    bool has_backtick = false;
+    bool has_block_comment = false;
+    bool has_non_ascii = false;
+    bool has_adw_hint = false;
+    const size_t in_n = input.size();
+    for (size_t i = 0; i < in_n; ++i) {
+      const char c = input[i];
+      const unsigned char u = static_cast<unsigned char>(c);
+      if (u >= 0x80) {
+        has_non_ascii = true;
+        continue;
+      }
       switch (c) {
       case '<':
         has_lt = true;
@@ -87,15 +99,32 @@ public:
       case '`':
         has_js_sink_char = true;
         has_js_break_char = true;
+        has_backtick = true;
         break;
       case '$':
         has_js_break_char = true;
+        break;
+      case '[':
+        has_bracket = true;
+        break;
+      case '/':
+        if (i + 1 < in_n && input[i + 1] == '*') {
+          has_block_comment = true;
+        }
+        break;
+      case 'A':
+      case 'a':
+        if (i + 3 < in_n && (input[i + 1] == 'D' || input[i + 1] == 'd') &&
+            (input[i + 2] == 'w' || input[i + 2] == 'W') && input[i + 3] == '-') {
+          has_adw_hint = true;
+        }
         break;
       default:
         break;
       }
     }
-    if (!has_lt && !has_quote && !has_colon && !has_js_break_char) {
+    if (!has_lt && !has_quote && !has_colon && !has_js_break_char && !has_bracket &&
+        !has_block_comment && !has_non_ascii && !has_adw_hint) {
       return verdict;
     }
 
@@ -107,29 +136,51 @@ public:
       scanHtml5(input, cfg, verdict, score, confirmed);
     }
 
+    // Pass 1b: Full-width UTF-8 `＜script＞` (\xEF\xBC\x9C) & 7-bit-stripped `\xBCscript\xBE`,
+    //          plus UTF-7 `+ADw-script+AD4-` (`ADw-script` after `+`->space).
+    if (!confirmed && has_non_ascii) {
+      scanEncodedAngleTag(input, verdict, score, confirmed);
+    }
+    if (!confirmed && has_adw_hint &&
+        (detail::icontains(input, "adw-script") || detail::icontains(input, "adw-/script"))) {
+      verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
+      verdict.addFlag(kXssAstExecutableTag, 0, static_cast<uint32_t>(input.size()));
+      if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
+    }
+
     // Pass 2: Attribute-context breakout (payload injected inside an existing HTML attribute,
     // e.g. `" onmouseover=alert(1)`, `"onerror=alert(1)`, `' autofocus onfocus=fetch(1)`).
     if (has_quote) {
       scanAttrBreakout(input, verdict, score, confirmed);
     }
 
-    // Pass 3: Standalone or query-param dangerous URI scheme (e.g. redirect/href parameter value
-    // `java\tscript:alert(1)`, `data: text/html;base64,...`, or `k=v&url=java\tscript:...`).
+    // Pass 3: Standalone, query-param, or JSON-quoted dangerous URI scheme (e.g.
+    // `java\tscript:alert(1)`, `data: text/html;base64,...`, `{"url":"javascript&#10:alert(7)"}`).
     if (has_colon) {
       bool uri_hit = checkDangerousUri(input, verdict);
-      if (!uri_hit && has_eq) {
-        size_t pos = 0;
-        for (int tries = 0; tries < 8; ++tries) {
-          const size_t eq = input.find('=', pos);
-          if (eq == std::string_view::npos || eq + 5 >= input.size()) {
-            break;
+      if (!uri_hit && (has_eq || has_quote)) {
+        int tries = 0;
+        for (size_t i = 0; i + 5 < input.size() && tries < 12; ++i) {
+          const char c = input[i];
+          if (c == '=' || c == '"' || c == '\'') {
+            // Quick lead-byte prefilter: dangerous URI starts with j/v/d (or leading ws/ctrl).
+            const unsigned char nx = static_cast<unsigned char>(input[i + 1]);
+            const char nl = detail::toLowerAscii(static_cast<char>(nx));
+            if (nx <= 0x20 || nl == 'j' || nl == 'v' || nl == 'd') {
+              ++tries;
+              if (checkDangerousUri(input.substr(i + 1), verdict)) {
+                uri_hit = true;
+                break;
+              }
+            }
           }
-          if (checkDangerousUri(input.substr(eq + 1), verdict)) {
-            uri_hit = true;
-            break;
-          }
-          pos = eq + 1;
         }
+      }
+      if (!uri_hit && has_js_sink_char && detail::icontains(input, "url(javascript")) {
+        verdict.addFlag(kXssAstDangerousUri, 0, static_cast<uint32_t>(input.size()));
+        uri_hit = true;
       }
       if (uri_hit) {
         verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
@@ -143,6 +194,12 @@ public:
       scanJsBreakout(input, verdict, score, confirmed);
     }
 
+    // Pass 5: Obfuscated DOM/JS vectors (only when `[`, `` ` ``, or `/*` is actually present).
+    if (!confirmed && (has_bracket || has_backtick || has_block_comment)) {
+      scanObfuscatedJsDom(input, has_bracket, has_block_comment, has_backtick, verdict, score,
+                          confirmed);
+    }
+
     verdict.confidence = score;
     if (confirmed && score >= 70) {
       verdict.context = ExecutionContext::ConfirmedBreakout;
@@ -154,7 +211,16 @@ public:
 
 private:
 
+  [[nodiscard]] static std::string_view localTagName(std::string_view tag) noexcept {
+    const size_t colon = tag.find(':');
+    if (colon != std::string_view::npos && colon + 1 < tag.size()) {
+      return tag.substr(colon + 1);
+    }
+    return tag;
+  }
+
   [[nodiscard]] static bool isExecutableHtmlTag(std::string_view tag) noexcept {
+    tag = localTagName(tag);
     switch (tag.size()) {
     case 3:
       return detail::iequals(tag, "svg");
@@ -171,13 +237,15 @@ private:
     case 7:
       return detail::iequals(tag, "marquee");
     case 8:
-      return detail::iequals(tag, "template") || detail::iequals(tag, "frameset");
+      return detail::iequals(tag, "template") || detail::iequals(tag, "frameset") ||
+             detail::iequals(tag, "vmlframe");
     default:
       return false;
     }
   }
 
   [[nodiscard]] static bool isKnownHtmlTag(std::string_view tag) noexcept {
+    tag = localTagName(tag);
     if (isExecutableHtmlTag(tag)) return true;
     switch (tag.size()) {
     case 1:
@@ -225,8 +293,8 @@ private:
         return false;
       }
     }
-    // High-confidence DOM event handlers (including media, marquee, form, focus, animation, etc.)
-    static constexpr std::array<std::string_view, 67> kEvents = {
+    // High-confidence DOM event handlers (including media, marquee, form, focus, animation, SVG, IE)
+    static constexpr std::array<std::string_view, 92> kEvents = {
         "onload",       "onerror",      "onmouseover",  "onmouseenter", "onmousemove",
         "onfocus",      "onfocusin",    "onfocusout",   "onblur",       "onclick",
         "ondblclick",   "onauxclick",   "oncontextmenu", "oninput",     "onchange",
@@ -241,6 +309,12 @@ private:
         "onbounce",     "oncanplay",    "oncanplaythrough", "onloadeddata", "onloadedmetadata",
         "onplay",       "onplaying",    "oncut",        "oncopy",       "onpaste",
         "ondrag",       "ondragstart",  "ondrop",       "oncontentvisibilityautostatechange",
+        "onzoom",       "onbeforecopy", "onbeforecut",  "onbeforepaste", "onbeforeinput",
+        "onbeforematch", "onformdata",  "oncancel",     "onclose",      "oncuechange",
+        "onwaiting",    "onratechange", "ontimeupdate", "onseeked",     "onstalled",
+        "onvolumechange", "onshow",     "onactivate",   "ondeactivate", "onreadystatechange",
+        "onpropertychange", "onmousewheel", "onselectionchange", "onselectstart",
+        "onwebkitanimationstart",
     };
     for (std::string_view ev : kEvents) {
       if (detail::iequals(attr, ev)) {
@@ -248,6 +322,21 @@ private:
       }
     }
     return false;
+  }
+
+  [[nodiscard]] static bool isOnAlphaEventCandidate(std::string_view attr) noexcept {
+    if (attr.size() < 5 || attr.size() > 40) {
+      return false;
+    }
+    if (detail::toLowerAscii(attr[0]) != 'o' || detail::toLowerAscii(attr[1]) != 'n') {
+      return false;
+    }
+    for (size_t i = 2; i < attr.size(); ++i) {
+      if (!detail::isAsciiAlpha(attr[i])) {
+        return false;
+      }
+    }
+    return true;
   }
 
   [[nodiscard]] static bool isUriAttr(std::string_view attr) noexcept {
@@ -259,8 +348,9 @@ private:
   }
 
   /**
-   * WHATWG URL spec strips ASCII tabs, newlines, CR, and leading C0 controls before matching
-   * schemes (`java\tscript:` -> `javascript:`). Zero heap allocation via stack buffer.
+   * WHATWG URL spec strips ASCII tabs, newlines, CR, leading C0 controls, and HTML5 semicolon-less
+   * numeric control entities (`&#9`, `&#10`, `&#13`, `&#x0a`, `&#x0d`) before matching schemes
+   * (`java\tscript:`, `jav&#13ascript:` -> `javascript:`). Zero heap allocation via stack buffer.
    */
   [[nodiscard]] static bool checkDangerousUri(std::string_view raw,
                                               SyntaxVerdict& verdict) noexcept {
@@ -282,6 +372,39 @@ private:
       if (u == '\t' || u == '\n' || u == '\r' || u == 0x00) {
         had_ctrl_obfuscation = true;
         continue;
+      }
+      // HTML5 numeric character references for tab/LF/CR (with or without trailing `;`):
+      // e.g. `javascript&#10:alert(7)`, `jav&#13ascript:alert(7)`, `java&#x09;script:`
+      if (u == '&' && i + 2 < raw.size() && raw[i + 1] == '#') {
+        size_t p = i + 2;
+        uint32_t cp = 0;
+        bool valid_ent = false;
+        if (p < raw.size() && (raw[p] == 'x' || raw[p] == 'X')) {
+          ++p;
+          size_t digits = 0;
+          while (p < raw.size() && detail::isAsciiHex(raw[p]) && digits < 6) {
+            const char h = raw[p++];
+            const uint32_t d = detail::isAsciiDigit(h)
+                                   ? static_cast<uint32_t>(h - '0')
+                                   : static_cast<uint32_t>(detail::toLowerAscii(h) - 'a' + 10);
+            cp = (cp << 4) | d;
+            ++digits;
+          }
+          valid_ent = (digits > 0);
+        } else {
+          size_t digits = 0;
+          while (p < raw.size() && detail::isAsciiDigit(raw[p]) && digits < 7) {
+            cp = cp * 10u + static_cast<uint32_t>(raw[p++] - '0');
+            ++digits;
+          }
+          valid_ent = (digits > 0);
+        }
+        if (valid_ent && (cp == 9 || cp == 10 || cp == 13 || cp == 0)) {
+          if (p < raw.size() && raw[p] == ';') ++p;
+          had_ctrl_obfuscation = true;
+          i = p - 1;
+          continue;
+        }
       }
       if (after_data_colon && u == ' ') {
         // Browsers accept `data: text/html,...` (ASCII space after `data:` before MIME type)
@@ -319,6 +442,26 @@ private:
     return false;
   }
 
+  /**
+   * Checks a CSS style attribute value or `<style>` block body after stripping CSS backslash
+   * escapes (`\j`, `@im\port`) and ASCII control bytes into a zero-alloc stack buffer.
+   */
+  [[nodiscard]] static bool checkDangerousCss(std::string_view css) noexcept {
+    std::array<char, 256> norm{};
+    size_t len = 0;
+    for (size_t i = 0; i < css.size() && len < norm.size(); ++i) {
+      const unsigned char u = static_cast<unsigned char>(css[i]);
+      if (u < 0x20 || u == '\\') {
+        continue;
+      }
+      norm[len++] = detail::toLowerAscii(static_cast<char>(u));
+    }
+    const std::string_view s(norm.data(), len);
+    return detail::icontains(s, "javascript:") || detail::icontains(s, "vbscript:") ||
+           detail::icontains(s, "expression(") || detail::icontains(s, "@import") ||
+           detail::icontains(s, "-moz-binding") || detail::icontains(s, "behavior:url");
+  }
+
   [[nodiscard]] static bool containsJsExecutionSink(std::string_view s) noexcept {
     static constexpr std::array<std::string_view, 18> kSinks = {
         "alert(",       "confirm(",      "prompt(",        "eval(",
@@ -351,8 +494,8 @@ private:
       }
       verdict.tokens_consumed = steps;
 
-      // Skip HTML comments <!-- ... --> including WHATWG HTML5 13.2.5.42 abrupt empty comments
-      // `<!-->` and `<!--->` so `<!--><script>alert(1)</script>` cannot swallow the following tag!
+      // HTML comments <!-- ... --> including WHATWG HTML5 13.2.5.42 abrupt empty comments
+      // `<!-->` and `<!--->` AND Server-Side Includes (SSI `<!--#exec`, `<!--#set`, `<!--#echo`).
       if (i + 3 < n && input[i + 1] == '!' && input[i + 2] == '-' && input[i + 3] == '-') {
         if (i + 4 < n && input[i + 4] == '>') {
           i = i + 4;
@@ -361,6 +504,18 @@ private:
         if (i + 5 < n && input[i + 4] == '-' && input[i + 5] == '>') {
           i = i + 5;
           continue;
+        }
+        if (i + 5 < n && input[i + 4] == '#') {
+          const std::string_view ssi = input.substr(i + 5);
+          if (detail::istartsWith(ssi, "exec ") || detail::istartsWith(ssi, "include ") ||
+              detail::istartsWith(ssi, "set ") || detail::istartsWith(ssi, "echo ") ||
+              detail::istartsWith(ssi, "config ")) {
+            verdict.dialect_mask |= kDialectHtml5;
+            verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(i),
+                            static_cast<uint32_t>(std::min<size_t>(16, n - i)));
+            score = std::max<uint8_t>(score, 90);
+            confirmed = true;
+          }
         }
         const size_t end = input.find("-->", i + 4);
         i = (end == std::string_view::npos) ? n - 1 : end + 2;
@@ -371,10 +526,11 @@ private:
       if (i + 1 < n && input[i + 1] == '/') {
         size_t tstart = i + 2;
         size_t tend = tstart;
-        while (tend < n && (detail::isAsciiAlnum(input[tend]) || input[tend] == '-')) {
+        while (tend < n &&
+               (detail::isAsciiAlnum(input[tend]) || input[tend] == '-' || input[tend] == ':')) {
           ++tend;
         }
-        const std::string_view close_tag = input.substr(tstart, tend - tstart);
+        const std::string_view close_tag = localTagName(input.substr(tstart, tend - tstart));
         if (detail::iequals(close_tag, "script") || detail::iequals(close_tag, "textarea") ||
             detail::iequals(close_tag, "title") || detail::iequals(close_tag, "style")) {
           // Only flag closing tag if followed by another tag open `<`
@@ -400,7 +556,8 @@ private:
       while (p < n && (detail::isAsciiAlnum(input[p]) || input[p] == '-' || input[p] == ':')) {
         ++p;
       }
-      const std::string_view tag_name = input.substr(tag_start, p - tag_start);
+      const std::string_view raw_tag_name = input.substr(tag_start, p - tag_start);
+      const std::string_view tag_name = localTagName(raw_tag_name);
 
       // Anti-FP for C++/Java generics (`vector<int>`, `Map<String, Object>`):
       // Reject if tag is NOT a known HTML/SVG/MathML tag unless it has real `on*=` event attrs.
@@ -411,7 +568,11 @@ private:
       bool tag_closed = false;
       bool has_event_handler = false;
       bool has_dangerous_uri = false;
-      bool has_refresh_meta = false;
+      bool has_dangerous_style = false;
+      bool has_refresh_or_utf7_meta = false;
+      bool has_base_href = false;
+      bool has_link_js = false;
+      bool has_object_data = false;
       bool has_srcdoc = false;
 
       while (p < n) {
@@ -436,7 +597,7 @@ private:
         }
         const std::string_view attr_name = input.substr(attr_start, p - attr_start);
 
-        while (p < n && detail::isAsciiSpace(input[p])) ++p;
+        while (p < n && (detail::isAsciiSpace(input[p]) || input[p] == '/')) ++p;
 
         std::string_view attr_val;
         bool has_equals = false;
@@ -459,7 +620,14 @@ private:
           }
         }
 
-        if (has_equals && isEventHandlerName(attr_name) && !attr_val.empty()) {
+        // Event handler attribute: either known DOM event (even truncated `<x onend=`) OR any
+        // `on[a-z]+=` inside `<tag ...>` whose value invokes JS (`(` or `` ` ``).
+        const bool is_ev =
+            has_equals && (isEventHandlerName(attr_name) ||
+                           (isOnAlphaEventCandidate(attr_name) &&
+                            (attr_val.find('(') != std::string_view::npos ||
+                             attr_val.find('`') != std::string_view::npos)));
+        if (is_ev) {
           has_event_handler = true;
           verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
           verdict.addFlag(kXssAstEventHandler, static_cast<uint32_t>(attr_start),
@@ -477,11 +645,39 @@ private:
           if (checkDangerousUri(attr_val, verdict)) {
             has_dangerous_uri = true;
           }
+          if (detail::iequals(tag_name, "base") && detail::iequals(attr_name, "href")) {
+            has_base_href = true;
+          }
+          if (detail::iequals(tag_name, "link") && detail::iequals(attr_name, "href") &&
+              detail::icontains(attr_val, ".js")) {
+            has_link_js = true;
+          }
+          if ((detail::iequals(tag_name, "object") && detail::iequals(attr_name, "data")) ||
+              (detail::iequals(tag_name, "embed") && detail::iequals(attr_name, "src"))) {
+            has_object_data = true;
+          }
+        } else if (has_equals && detail::iequals(tag_name, "object") &&
+                   detail::iequals(attr_name, "data")) {
+          has_object_data = true;
+        }
+
+        if (has_equals && detail::iequals(attr_name, "style") && !attr_val.empty() &&
+            checkDangerousCss(attr_val)) {
+          has_dangerous_style = true;
+          verdict.dialect_mask |= kDialectHtml5;
+          verdict.addFlag(kXssAstMetaStyleVector, static_cast<uint32_t>(attr_start),
+                          static_cast<uint32_t>(attr_name.size()));
         }
 
         if (has_equals && detail::iequals(tag_name, "meta") &&
-            detail::iequals(attr_name, "http-equiv") && detail::iequals(attr_val, "refresh")) {
-          has_refresh_meta = true;
+            ((detail::iequals(attr_name, "http-equiv") && detail::iequals(attr_val, "refresh")) ||
+             (detail::iequals(attr_name, "charset") && detail::iequals(attr_val, "utf-7")))) {
+          has_refresh_or_utf7_meta = true;
+        }
+        if (has_equals && detail::iequals(tag_name, "link") &&
+            ((detail::iequals(attr_name, "type") && detail::icontains(attr_val, "javascript")) ||
+             (detail::iequals(attr_name, "rel") && detail::iequals(attr_val, "import")))) {
+          has_link_js = true;
         }
       }
 
@@ -490,15 +686,22 @@ private:
         score = std::max<uint8_t>(score, 95);
         confirmed = true;
       }
-      if (has_dangerous_uri || has_srcdoc) {
+      if (has_dangerous_uri || has_srcdoc || has_dangerous_style) {
         score = std::max<uint8_t>(score, 94);
+        confirmed = true;
+      }
+      if (has_refresh_or_utf7_meta || has_base_href || has_link_js || has_object_data) {
+        verdict.dialect_mask |= kDialectHtml5;
+        verdict.addFlag(has_object_data ? kXssAstExecutableTag : kXssAstMetaStyleVector,
+                        static_cast<uint32_t>(i), static_cast<uint32_t>(raw_tag_name.size() + 2));
+        score = std::max<uint8_t>(score, 88);
         confirmed = true;
       }
       if (exec_tag && tag_closed) {
         if (detail::iequals(tag_name, "script")) {
           verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
           verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(i),
-                          static_cast<uint32_t>(tag_name.size() + 2));
+                          static_cast<uint32_t>(raw_tag_name.size() + 2));
           score = std::max<uint8_t>(score, 96);
           confirmed = true;
         } else if (detail::iequals(tag_name, "svg") || detail::iequals(tag_name, "math")) {
@@ -513,30 +716,22 @@ private:
           if (has_event_handler || has_dangerous_uri || dangerous_svg_child) {
             verdict.dialect_mask |= kDialectHtml5;
             verdict.addFlag(kXssAstSvgMathVector, static_cast<uint32_t>(i),
-                            static_cast<uint32_t>(tag_name.size() + 2));
+                            static_cast<uint32_t>(raw_tag_name.size() + 2));
             score = std::max<uint8_t>(score, 92);
             confirmed = true;
           }
         } else if (detail::iequals(tag_name, "iframe") || detail::iequals(tag_name, "object") ||
-                   detail::iequals(tag_name, "embed") || detail::iequals(tag_name, "applet")) {
+                   detail::iequals(tag_name, "embed") || detail::iequals(tag_name, "applet") ||
+                   detail::iequals(tag_name, "vmlframe")) {
           verdict.dialect_mask |= kDialectHtml5;
           verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(i),
-                          static_cast<uint32_t>(tag_name.size() + 2));
+                          static_cast<uint32_t>(raw_tag_name.size() + 2));
           score = std::max<uint8_t>(score, 88);
           confirmed = true;
-        } else if (has_refresh_meta) {
+        } else if (detail::iequals(tag_name, "style") && checkDangerousCss(input.substr(p))) {
           verdict.dialect_mask |= kDialectHtml5;
           verdict.addFlag(kXssAstMetaStyleVector, static_cast<uint32_t>(i),
-                          static_cast<uint32_t>(tag_name.size() + 2));
-          score = std::max<uint8_t>(score, 86);
-          confirmed = true;
-        } else if (detail::iequals(tag_name, "style") &&
-                   (detail::icontains(input.substr(p), "expression(") ||
-                    detail::icontains(input.substr(p), "@import") ||
-                    detail::icontains(input.substr(p), "javascript:"))) {
-          verdict.dialect_mask |= kDialectHtml5;
-          verdict.addFlag(kXssAstMetaStyleVector, static_cast<uint32_t>(i),
-                          static_cast<uint32_t>(tag_name.size() + 2));
+                          static_cast<uint32_t>(raw_tag_name.size() + 2));
           score = std::max<uint8_t>(score, 88);
           confirmed = true;
         }
@@ -551,8 +746,40 @@ private:
   }
 
   /**
+   * Detect full-width UTF-8 (`＜script＞` EF BC 9C) and 7-bit-stripped (`\xBCscript\xBE`)
+   * obfuscated script/svg/iframe tags. Zero heap allocation.
+   */
+  static void scanEncodedAngleTag(std::string_view input, SyntaxVerdict& verdict, uint8_t& score,
+                                  bool& confirmed) noexcept {
+    const size_t n = input.size();
+    for (size_t i = 0; i + 6 < n; ++i) {
+      const unsigned char b0 = static_cast<unsigned char>(input[i]);
+      size_t tag_pos = 0;
+      if (b0 == 0xEF && i + 2 < n && static_cast<unsigned char>(input[i + 1]) == 0xBC &&
+          static_cast<unsigned char>(input[i + 2]) == 0x9C) {
+        tag_pos = i + 3;
+      } else if (b0 == 0xBC) {
+        tag_pos = i + 1;
+      } else {
+        continue;
+      }
+      const std::string_view rest = input.substr(tag_pos);
+      if (detail::istartsWith(rest, "script") || detail::istartsWith(rest, "iframe") ||
+          detail::istartsWith(rest, "svg") || detail::istartsWith(rest, "img")) {
+        verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
+        verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(i),
+                        static_cast<uint32_t>(std::min<size_t>(16, n - i)));
+        if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+        score = std::max<uint8_t>(score, 94);
+        confirmed = true;
+        return;
+      }
+    }
+  }
+
+  /**
    * Detect HTML attribute context breakout without a leading `<`:
-   * e.g. `" onmouseover=alert(1)`, `' autofocus onfocus=fetch('//evil')`, `" accesskey=x onclick=eval(...)`
+   * e.g. `" onmouseover=alert(1)`, `' autofocus onfocus=fetch('//evil')`, `"onzoom=`
    */
   static void scanAttrBreakout(std::string_view input, SyntaxVerdict& verdict, uint8_t& score,
                                bool& confirmed) noexcept {
@@ -605,7 +832,7 @@ private:
           } else {
             while (p < n && !detail::isAsciiSpace(input[p]) && input[p] != '>') ++p;
             const std::string_view aval = input.substr(vstart, p - vstart);
-            if (isEventHandlerName(aname) && !aval.empty()) {
+            if (isEventHandlerName(aname) && (!aval.empty() || p == n)) {
               verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
               verdict.addFlag(kXssAstAttrBreakout, static_cast<uint32_t>(i),
                               static_cast<uint32_t>(p - i));
@@ -656,11 +883,16 @@ private:
       tpl_pos = close + 1;
     }
 
-    // Quote + statement/operator breakout + JS sink: `';alert(1)`, `"-alert(1)-"`, `');eval(...)`
+    // Quote + statement/operator breakout + JS sink: `';alert(1)`, `"-alert(1)-"`, `');eval(...)`,
+    // OR quote + space + IIFE `(function(){...}())` / `eval(compile(...))` (when `+` became space).
     for (size_t i = 0; i + 2 < input.size(); ++i) {
       if (input[i] == '\'' || input[i] == '"' || input[i] == '`') {
         size_t p = i + 1;
-        while (p < input.size() && (detail::isAsciiSpace(input[p]) || input[p] == ')')) ++p;
+        bool saw_space = false;
+        while (p < input.size() && (detail::isAsciiSpace(input[p]) || input[p] == ')')) {
+          if (detail::isAsciiSpace(input[p])) saw_space = true;
+          ++p;
+        }
         if (p < input.size() &&
             (input[p] == ';' || input[p] == '-' || input[p] == '+' || input[p] == ',' ||
              input[p] == '|' || input[p] == '&')) {
@@ -674,8 +906,131 @@ private:
             confirmed = true;
             return;
           }
+        } else if (saw_space && p < input.size()) {
+          const std::string_view tail = input.substr(p);
+          if (detail::istartsWith(tail, "(function(") ||
+              detail::istartsWith(tail, "eval(compile(")) {
+            verdict.dialect_mask |= kDialectJs;
+            verdict.addFlag(kXssAstJsBreakout, static_cast<uint32_t>(i),
+                            static_cast<uint32_t>(input.size() - i));
+            verdict.addFlag(kXssAstJsSink, static_cast<uint32_t>(p),
+                            static_cast<uint32_t>(tail.size()));
+            score = std::max<uint8_t>(score, 91);
+            confirmed = true;
+            return;
+          }
         }
       }
+    }
+  }
+
+  /**
+   * Detect obfuscated DOM/JS XSS vectors with 0% FP on normal prose/JSON/C++:
+   * - Bracket-indexed DOM/global sinks (`window["alert"]`, `self["eval"]`, `document["cookie"]`,
+   *   `self["$"]["globalEval"]`) including inline block-comment evasion
+   * - Comment-obfuscated DOM access (`document` + block comment + `. cookie`)
+   * - ES6 tagged template `.call` invocation (`[].sort.call`${alert}``, `Reflect.apply.call`...``)
+   * - JSFuck array-coercion primitives (`(![]+[])`, `[+!+[]]`)
+   */
+  static void scanObfuscatedJsDom(std::string_view input, bool has_bracket, bool has_block_comment,
+                                  bool has_backtick, SyntaxVerdict& verdict, uint8_t& score,
+                                  bool& confirmed) noexcept {
+    // 1. JSFuck primitives (note AutoCanonicalize may turn `+` into `' '`)
+    if (has_bracket &&
+        (input.find("(![]+[])") != std::string_view::npos ||
+         input.find("(![] [])") != std::string_view::npos ||
+         input.find("[+!+[]]") != std::string_view::npos ||
+         input.find("[ ! []]") != std::string_view::npos ||
+         input.find("[!+[]+!+[]]") != std::string_view::npos)) {
+      verdict.dialect_mask |= kDialectJs;
+      verdict.addFlag(kXssAstJsBreakout, 0, static_cast<uint32_t>(input.size()));
+      if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+      score = std::max<uint8_t>(score, 90);
+      confirmed = true;
+      return;
+    }
+
+    if (!has_block_comment && !has_backtick &&
+        !(has_bracket && (input.find('"') != std::string_view::npos ||
+                          input.find('\'') != std::string_view::npos))) {
+      return;
+    }
+
+    std::array<char, 512> compact_buf;
+    size_t clen = 0;
+    bool stripped_comment = false;
+    for (size_t i = 0; i < input.size() && clen < compact_buf.size(); ++i) {
+      if (input[i] == '/' && i + 1 < input.size() && input[i + 1] == '*') {
+        const size_t close = input.find("*/", i + 2);
+        stripped_comment = true;
+        if (close == std::string_view::npos) break;
+        i = close + 1;
+        continue;
+      }
+      if (detail::isAsciiSpace(input[i])) {
+        continue;
+      }
+      compact_buf[clen++] = detail::toLowerAscii(input[i]);
+    }
+    const std::string_view compact(compact_buf.data(), clen);
+
+    // 2. Comment-obfuscated DOM sink (`document/*foo*/./*bar*/cookie`, `window/*x*/.location`)
+    if (stripped_comment &&
+        (compact.find("document.cookie") != std::string_view::npos ||
+         compact.find("document.domain") != std::string_view::npos ||
+         compact.find("document.write") != std::string_view::npos ||
+         compact.find("window.location") != std::string_view::npos)) {
+      verdict.dialect_mask |= kDialectJs;
+      verdict.addFlag(kXssAstJsSink, 0, static_cast<uint32_t>(input.size()));
+      if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
+      return;
+    }
+
+    // 3. Bracket-indexed DOM / global execution sinks (`window["alert"]`, `self["$"]["globalEval"]`,
+    //    `(document)["cookie"]`)
+    if (has_bracket &&
+        (compact.find("window[\"alert\"]") != std::string_view::npos ||
+         compact.find("window['alert']") != std::string_view::npos ||
+         compact.find("window[\"eval\"]") != std::string_view::npos ||
+         compact.find("window['eval']") != std::string_view::npos ||
+         compact.find("self[\"alert\"]") != std::string_view::npos ||
+         compact.find("self['alert']") != std::string_view::npos ||
+         compact.find("self[\"eval\"]") != std::string_view::npos ||
+         compact.find("self['eval']") != std::string_view::npos ||
+         compact.find("top[\"alert\"]") != std::string_view::npos ||
+         compact.find("globalthis[\"eval\"]") != std::string_view::npos ||
+         compact.find("document[\"cookie\"]") != std::string_view::npos ||
+         compact.find("document['cookie']") != std::string_view::npos ||
+         compact.find("(document)[\"cookie\"]") != std::string_view::npos ||
+         compact.find("(document)['cookie']") != std::string_view::npos ||
+         compact.find("document[\"domain\"]") != std::string_view::npos ||
+         compact.find("document[\"write\"]") != std::string_view::npos ||
+         compact.find("[\"globaleval\"]") != std::string_view::npos ||
+         compact.find("['globaleval']") != std::string_view::npos)) {
+      verdict.dialect_mask |= kDialectJs;
+      verdict.addFlag(kXssAstJsSink, 0, static_cast<uint32_t>(input.size()));
+      if (stripped_comment && verdict.evasion_depth < 16) ++verdict.evasion_depth;
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
+      return;
+    }
+
+    // 4. ES6 tagged template `.call` execution (`[].sort.call`${alert}``, `Reflect.apply.call`...``)
+    if (has_backtick &&
+        (compact.find(".call`") != std::string_view::npos &&
+         (compact.find("].sort.call`") != std::string_view::npos ||
+          compact.find("].map.call`") != std::string_view::npos ||
+          compact.find("].filter.call`") != std::string_view::npos ||
+          compact.find("].foreach.call`") != std::string_view::npos ||
+          compact.find("reflect.apply.call`") != std::string_view::npos ||
+          compact.find("reflect.sort.call`") != std::string_view::npos ||
+          compact.find(".call`${") != std::string_view::npos))) {
+      verdict.dialect_mask |= kDialectJs;
+      verdict.addFlag(kXssAstTemplateLiteralExec, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
     }
   }
 };

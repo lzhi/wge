@@ -22,11 +22,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -178,6 +180,7 @@ struct ExplainRecord {
   bool budget_exhausted{false};
   bool redacted{false};
   uint32_t reason_flags{kReasonNone};
+  uint32_t canonicalize_flags{kCanonicalizeFlagNone};
   std::string_view primary_reason_code{"allow.clean"};
 
   CounterfactualInfo counterfactuals{};
@@ -258,6 +261,30 @@ namespace explain_detail {
   }
 }
 
+[[nodiscard]] constexpr std::string_view threatCategoryName(ThreatCategory c) noexcept {
+  switch (c) {
+  case ThreatCategory::Sqli: return "sqli";
+  case ThreatCategory::Xss: return "xss";
+  case ThreatCategory::CmdInjection: return "cmdi";
+  case ThreatCategory::PathTraversal: return "lfi";
+  case ThreatCategory::Ssti: return "ssti";
+  case ThreatCategory::Ssrf: return "ssrf";
+  case ThreatCategory::PromptInjection: return "prompt";
+  case ThreatCategory::McpToolAbuse: return "mcp";
+  case ThreatCategory::None:
+  default: return "none";
+  }
+}
+
+[[nodiscard]] constexpr std::string_view l2ModelName(L2ModelTarget m) noexcept {
+  switch (m) {
+  case L2ModelTarget::WebObfuscationDeberta: return "WebObfuscationDeberta";
+  case L2ModelTarget::PromptGuardMcp: return "PromptGuardMcp";
+  case L2ModelTarget::None:
+  default: return "None";
+  }
+}
+
 [[nodiscard]] constexpr ThreatTaxonomy taxonomyForLang(Syntax::SyntaxLang lang) noexcept {
   switch (lang) {
   case Syntax::SyntaxLang::Sql: return {89, "A03:2021", "T1190", "sqli"};
@@ -273,6 +300,68 @@ namespace explain_detail {
   case Syntax::SyntaxLang::ProtocolAbuse: return {113, "API2:2023", "T1190", "proto_abuse"};
   case Syntax::SyntaxLang::Any:
   default: return {0, "A00", "T1190", "unknown"};
+  }
+}
+
+[[nodiscard]] constexpr ThreatTaxonomy taxonomyForAstFlag(Syntax::SyntaxLang lang,
+                                                          uint32_t bit) noexcept {
+  using namespace Syntax;
+  switch (lang) {
+  case SyntaxLang::Sql:
+  case SyntaxLang::DbSql:
+    if (bit & kSqlAstBulkExfil) return {89, "API3:2023", "T1005", "db_exfil"};
+    if (bit & kSqlAstDestructiveDdl) return {89, "API5:2023", "T1485", "db_exfil"};
+    if (bit & kSqlAstSchemaProbe) return {89, "A03:2021", "T1087", "sqli"};
+    if (bit & kSqlAstFileIo) return {89, "A03:2021", "T1005", "sqli"};
+    if (bit & (kSqlAstVersionedComment | kSqlAstCommentEvasion | kSqlAstHexOrCharObfuscation)) {
+      return {89, "A03:2021", "T1027", "sqli"};
+    }
+    return taxonomyForLang(lang);
+  case SyntaxLang::HtmlJs:
+    if (bit & kXssAstSchemeObfuscation) return {79, "A03:2021", "T1027", "xss"};
+    return taxonomyForLang(lang);
+  case SyntaxLang::ShellCmd:
+    if (bit & kCmdAstIfsObfuscation) return {78, "A03:2021", "T1027", "cmdi"};
+    if (bit & kCmdAstSensitiveTarget) return {78, "A03:2021", "T1005", "cmdi"};
+    return taxonomyForLang(lang);
+  case SyntaxLang::Template:
+    if (bit & kSstiAstArithmeticProbe) return {1336, "A03:2021", "T1595", "ssti"};
+    return taxonomyForLang(lang);
+  case SyntaxLang::McpJsonRpc:
+    if (bit & (kMcpAstToolPoisoning | kMcpAstJsonRpcMethodAbuse)) {
+      return {77, "MCP03", "AML.T0051", "mcp_prompt"};
+    }
+    if (bit & kMcpAstToolArgSsrf) return {918, "MCP06", "T1552.005", "ssrf"};
+    if (bit & kMcpAstToolArgTraversal) return {22, "MCP06", "T1005", "lfi"};
+    if (bit & kMcpAstCredentialExfil) return {200, "LLM02:2025", "T1552", "mcp_prompt"};
+    return taxonomyForLang(lang);
+  case SyntaxLang::SsrfUrl:
+    if (bit & kSsrfAstCloudMetadata) return {918, "A10:2021", "T1552.005", "ssrf"};
+    if (bit & (kSsrfAstObfuscatedIp | kSsrfAstUserinfoConfusion)) {
+      return {918, "A10:2021", "T1027", "ssrf"};
+    }
+    return {918, "A10:2021", "T1190", "ssrf"};
+  case SyntaxLang::Xxe:
+    if (bit & kXxeAstEntityExpansion) return {776, "A05:2021", "T1499", "xxe"};
+    if (bit & kXxeAstXpathBreakout) return {643, "A03:2021", "T1190", "xxe"};
+    return taxonomyForLang(lang);
+  case SyntaxLang::DeserProto:
+    if (bit & kDeserAstProtoPollution) return {1321, "A08:2021", "T1190", "deser_proto"};
+    return taxonomyForLang(lang);
+  case SyntaxLang::ProtocolAbuse:
+    if (bit & kProtoAstCrlfSplitting) return {113, "A03:2021", "T1190", "proto_abuse"};
+    if (bit & kProtoAstGraphqlIntrospection) return {200, "API9:2023", "T1595", "proto_abuse"};
+    if (bit & (kProtoAstGraphqlDeepNest | kProtoAstGraphqlAliasBatch)) {
+      return {400, "API4:2023", "T1499", "proto_abuse"};
+    }
+    if (bit & (kProtoAstJwtAlgNone | kProtoAstJwtHeaderAbuse)) {
+      return {347, "API2:2023", "T1550", "proto_abuse"};
+    }
+    return taxonomyForLang(lang);
+  case SyntaxLang::NoSql:
+  case SyntaxLang::Any:
+  default:
+    return taxonomyForLang(lang);
   }
 }
 
@@ -378,6 +467,187 @@ namespace explain_detail {
   }
 }
 
+[[nodiscard]] constexpr std::string_view signalCodeForSemanticFlag(ThreatCategory cat,
+                                                                   uint32_t bit) noexcept {
+  switch (cat) {
+  case ThreatCategory::Sqli:
+    if (bit & kSqliSignalQuoteBreakout) return "l1.sqli.quote_breakout";
+    if (bit & kSqliSignalUnionSelect) return "l1.sqli.union_select";
+    if (bit & kSqliSignalClauseStructure) return "l1.sqli.clause_structure";
+    if (bit & kSqliSignalBooleanTautology) return "l1.sqli.boolean_tautology";
+    if (bit & kSqliSignalSqlFunction) return "l1.sqli.sql_function";
+    if (bit & kSqliSignalSchemaMeta) return "l1.sqli.schema_meta";
+    if (bit & kSqliSignalCommentSyntax) return "l1.sqli.comment_syntax";
+    if (bit & kSqliSignalStackedQuery) return "l1.sqli.stacked_query";
+    if (bit & kSqliSignalEvasion) return "l1.sqli.evasion";
+    return "l1.sqli.signal";
+  case ThreatCategory::Xss:
+    if (bit & kXssSignalExecutableTag) return "l1.xss.executable_tag";
+    if (bit & kXssSignalHtmlTag) return "l1.xss.html_tag";
+    if (bit & kXssSignalEventHandler) return "l1.xss.event_handler";
+    if (bit & kXssSignalDangerousUri) return "l1.xss.dangerous_uri";
+    if (bit & kXssSignalJsSink) return "l1.xss.js_sink";
+    if (bit & kXssSignalAttrBreakout) return "l1.xss.attr_breakout";
+    if (bit & kXssSignalCssExpression) return "l1.xss.css_expression";
+    if (bit & kXssSignalEvasion) return "l1.xss.evasion";
+    return "l1.xss.signal";
+  case ThreatCategory::CmdInjection:
+    if (bit & kCmdSignalChainedCommand) return "l1.cmd.chained_command";
+    if (bit & kCmdSignalMultiChain) return "l1.cmd.multi_chain";
+    if (bit & kCmdSignalSubshell) return "l1.cmd.subshell";
+    if (bit & kCmdSignalSensitivePath) return "l1.cmd.sensitive_path";
+    if (bit & kCmdSignalRedirectionOrIfs) return "l1.cmd.redirection_or_ifs";
+    if (bit & kCmdSignalReverseShellOrExec) return "l1.cmd.reverse_shell_or_exec";
+    if (bit & kCmdSignalEvasion) return "l1.cmd.evasion";
+    return "l1.cmd.signal";
+  case ThreatCategory::PathTraversal:
+    if (bit & kPathSignalTraversal) return "l1.path.traversal";
+    if (bit & kPathSignalDeepTraversal) return "l1.path.deep_traversal";
+    if (bit & kPathSignalSensitiveTarget) return "l1.path.sensitive_target";
+    if (bit & kPathSignalWrapperScheme) return "l1.path.wrapper_scheme";
+    if (bit & kPathSignalObfuscatedTraversal) return "l1.path.obfuscated_traversal";
+    if (bit & kPathSignalNullByte) return "l1.path.null_byte";
+    return "l1.path.signal";
+  case ThreatCategory::Ssti:
+    return signalCodeForAstFlag(Syntax::SyntaxLang::Template, bit);
+  case ThreatCategory::Ssrf:
+    return signalCodeForAstFlag(Syntax::SyntaxLang::SsrfUrl, bit);
+  case ThreatCategory::PromptInjection:
+  case ThreatCategory::McpToolAbuse:
+    return signalCodeForAstFlag(Syntax::SyntaxLang::McpJsonRpc, bit);
+  case ThreatCategory::None:
+  default:
+    return "ast.signal";
+  }
+}
+
+[[nodiscard]] constexpr ThreatTaxonomy taxonomyForSemanticFlag(ThreatCategory cat,
+                                                               uint32_t bit) noexcept {
+  switch (cat) {
+  case ThreatCategory::Sqli:
+    if (bit & kSqliSignalSchemaMeta) return {89, "A03:2021", "T1087", "sqli"};
+    if (bit & (kSqliSignalCommentSyntax | kSqliSignalEvasion)) {
+      return {89, "A03:2021", "T1027", "sqli"};
+    }
+    return {89, "A03:2021", "T1190", "sqli"};
+  case ThreatCategory::Xss:
+    if (bit & kXssSignalEvasion) return {79, "A03:2021", "T1027", "xss"};
+    return {79, "A03:2021", "T1059.007", "xss"};
+  case ThreatCategory::CmdInjection:
+    if (bit & kCmdSignalSensitivePath) return {78, "A03:2021", "T1005", "cmdi"};
+    if (bit & (kCmdSignalRedirectionOrIfs | kCmdSignalEvasion)) {
+      return {78, "A03:2021", "T1027", "cmdi"};
+    }
+    return {78, "A03:2021", "T1059.004", "cmdi"};
+  case ThreatCategory::PathTraversal:
+    if (bit & kPathSignalSensitiveTarget) return {22, "A01:2021", "T1005", "lfi"};
+    if (bit & kPathSignalWrapperScheme) return {98, "A03:2021", "T1190", "lfi"};
+    if (bit & (kPathSignalObfuscatedTraversal | kPathSignalNullByte)) {
+      return {22, "A01:2021", "T1027", "lfi"};
+    }
+    return {22, "A01:2021", "T1190", "lfi"};
+  case ThreatCategory::Ssti:
+    return taxonomyForAstFlag(Syntax::SyntaxLang::Template, bit);
+  case ThreatCategory::Ssrf:
+    return taxonomyForAstFlag(Syntax::SyntaxLang::SsrfUrl, bit);
+  case ThreatCategory::PromptInjection:
+  case ThreatCategory::McpToolAbuse:
+    return taxonomyForAstFlag(Syntax::SyntaxLang::McpJsonRpc, bit);
+  case ThreatCategory::None:
+  default:
+    return {0, "A00", "T1190", "unknown"};
+  }
+}
+
+/**
+ * Validate a UTF-8 multibyte sequence starting at `sv[pos]` (where `sv[pos] >= 0x80`).
+ * Rejects overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), codepoints > U+10FFFF,
+ * lone continuation bytes, and truncated sequences. Returns sequence length (2..4) or 0.
+ */
+[[nodiscard]] inline size_t validUtf8SeqLen(std::string_view sv, size_t pos) noexcept {
+  const size_t rem = sv.size() - pos;
+  const unsigned char b0 = static_cast<unsigned char>(sv[pos]);
+  if (b0 >= 0xC2u && b0 <= 0xDFu) {
+    if (rem >= 2 && (static_cast<unsigned char>(sv[pos + 1]) & 0xC0u) == 0x80u) {
+      return 2;
+    }
+    return 0;
+  }
+  if (b0 >= 0xE0u && b0 <= 0xEFu) {
+    if (rem < 3) return 0;
+    const unsigned char b1 = static_cast<unsigned char>(sv[pos + 1]);
+    const unsigned char b2 = static_cast<unsigned char>(sv[pos + 2]);
+    if ((b2 & 0xC0u) != 0x80u) return 0;
+    if (b0 == 0xE0u) return (b1 >= 0xA0u && b1 <= 0xBFu) ? 3u : 0u;
+    if (b0 == 0xEDu) return (b1 >= 0x80u && b1 <= 0x9Fu) ? 3u : 0u;
+    return ((b1 & 0xC0u) == 0x80u) ? 3u : 0u;
+  }
+  if (b0 >= 0xF0u && b0 <= 0xF4u) {
+    if (rem < 4) return 0;
+    const unsigned char b1 = static_cast<unsigned char>(sv[pos + 1]);
+    const unsigned char b2 = static_cast<unsigned char>(sv[pos + 2]);
+    const unsigned char b3 = static_cast<unsigned char>(sv[pos + 3]);
+    if ((b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return 0;
+    if (b0 == 0xF0u) return (b1 >= 0x90u && b1 <= 0xBFu) ? 4u : 0u;
+    if (b0 == 0xF4u) return (b1 >= 0x80u && b1 <= 0x8Fu) ? 4u : 0u;
+    return ((b1 & 0xC0u) == 0x80u) ? 4u : 0u;
+  }
+  return 0;
+}
+
+/**
+ * Truncate `s` to at most `max_bytes` without splitting a valid multi-byte UTF-8 sequence.
+ */
+[[nodiscard]] inline std::string_view truncateUtf8Safe(std::string_view s,
+                                                       size_t max_bytes) noexcept {
+  if (s.size() <= max_bytes) {
+    return s;
+  }
+  if (max_bytes == 0) {
+    return {};
+  }
+  size_t cut = max_bytes;
+  size_t back = 0;
+  while (cut > 0 && back < 3 && (static_cast<unsigned char>(s[cut - 1]) & 0xC0u) == 0x80u) {
+    --cut;
+    ++back;
+  }
+  if (cut == 0) {
+    return s.substr(0, max_bytes);
+  }
+  const unsigned char lead = static_cast<unsigned char>(s[cut - 1]);
+  size_t expected_len = 1;
+  if ((lead & 0x80u) == 0) {
+    expected_len = 1;
+  } else if (lead >= 0xC2u && lead <= 0xDFu) {
+    expected_len = 2;
+  } else if (lead >= 0xE0u && lead <= 0xEFu) {
+    expected_len = 3;
+  } else if (lead >= 0xF0u && lead <= 0xF4u) {
+    expected_len = 4;
+  } else {
+    return s.substr(0, max_bytes);
+  }
+  const size_t available = max_bytes - (cut - 1);
+  if (available < expected_len) {
+    return s.substr(0, cut - 1);
+  }
+  return s.substr(0, max_bytes);
+}
+
+/**
+ * Advance `pos` past any leading UTF-8 continuation bytes (at most 3) so a context window slice
+ * never starts in the middle of a multi-byte UTF-8 character.
+ */
+[[nodiscard]] inline size_t alignUtf8StartForward(std::string_view s, size_t pos) noexcept {
+  size_t steps = 0;
+  while (pos < s.size() && steps < 3 && (static_cast<unsigned char>(s[pos]) & 0xC0u) == 0x80u) {
+    ++pos;
+    ++steps;
+  }
+  return pos;
+}
+
 [[nodiscard]] inline uint64_t fnv1a64(std::string_view s) noexcept {
   uint64_t h = 14695981039346656037ULL;
   for (char c : s) {
@@ -397,28 +667,112 @@ namespace explain_detail {
     return fp;
   }
 
-  std::array<uint32_t, 256> freq{};
+  std::array<uint16_t, 256> freq{};
+  uint64_t seen[4]{0, 0, 0, 0};
   uint32_t non_ascii = 0;
   uint32_t special = 0;
   const size_t n = std::min<size_t>(raw.size(), 4096);
+  const auto* p = reinterpret_cast<const unsigned char*>(raw.data());
   for (size_t i = 0; i < n; ++i) {
-    const unsigned char u = static_cast<unsigned char>(raw[i]);
+    const unsigned char u = p[i];
     ++freq[u];
-    if (u >= 0x80) {
+    seen[u >> 6] |= (1ULL << (u & 63u));
+    if (u >= 0x80u) {
       ++non_ascii;
     } else if (!(Syntax::detail::isAsciiAlnum(static_cast<char>(u)) || u == ' ')) {
       ++special;
     }
   }
 
-  double ent = 0.0;
-  const double inv_n = 1.0 / static_cast<double>(n);
-  for (uint32_t c : freq) {
-    if (c > 0) {
-      const double p = static_cast<double>(c) * inv_n;
-      ent -= p * std::log2(p);
+  // Exact Shannon entropy via H = log2(n) - (1/n) * sum_{c>1} c * log2(c) using a 65-entry LUT
+  // so typical payloads invoke std::log2 ONLY ONCE instead of 30-100 times.
+  static constexpr std::array<double, 65> kCLog2C = {
+      0.0,
+      0.0,
+      2.0,
+      4.7548875021634682,
+      8.0,
+      11.60964047443681,
+      15.509775004326936,
+      19.651484454403228,
+      24.0,
+      28.529325012980809,
+      33.219280948873624,
+      38.053747805010268,
+      43.019550008653873,
+      48.105716335834195,
+      53.302968908806456,
+      58.603358934127783,
+      64.0,
+      69.486868301255768,
+      75.058650025961612,
+      80.710622755428119,
+      86.438561897747249,
+      92.23866587835397,
+      98.107495610020536,
+      104.0419249893113,
+      110.03910001730775,
+      116.09640474436812,
+      122.21143267166839,
+      128.38196255841365,
+      134.6059378176129,
+      140.88144885869957,
+      147.20671786825557,
+      153.58008562199313,
+      160.0,
+      166.46500593882897,
+      172.97373660251154,
+      179.52490559307381,
+      186.11730005192322,
+      192.74977452827116,
+      199.42124551085624,
+      206.13068653562769,
+      212.8771237954945,
+      219.65963218934144,
+      226.47733175670794,
+      233.3293844521902,
+      240.21499122004107,
+      247.13338933483536,
+      254.0838499786226,
+      261.06567602884894,
+      268.07820003461552,
+      275.12078236164518,
+      282.1928094887362,
+      289.29369244054624,
+      296.42286534333675,
+      303.57978409184955,
+      310.76392511682729,
+      317.97478424385628,
+      325.21187563522579,
+      332.47473080739024,
+      339.76289771739914,
+      347.07593991234864,
+      354.41343573651113,
+      361.7749775913361,
+      369.16017124398627,
+      376.56863518049477,
+      384.0,
+  };
+
+  double sum_c_log2_c = 0.0;
+  for (size_t w = 0; w < 4; ++w) {
+    uint64_t bits = seen[w];
+    const size_t base = w * 64u;
+    while (bits != 0) {
+      const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+      bits &= (bits - 1ULL);
+      const uint16_t c = freq[base + bit];
+      if (c > 1u) {
+        if (c < kCLog2C.size()) {
+          sum_c_log2_c += kCLog2C[c];
+        } else {
+          sum_c_log2_c += static_cast<double>(c) * std::log2(static_cast<double>(c));
+        }
+      }
     }
   }
+  const double ent =
+      std::max(0.0, std::log2(static_cast<double>(n)) - sum_c_log2_c / static_cast<double>(n));
   fp.shannon_entropy_x100 = static_cast<uint16_t>(std::min<double>(800.0, ent * 100.0 + 0.5));
   fp.non_ascii_ratio_pct = static_cast<uint8_t>((non_ascii * 100u) / n);
   fp.special_char_ratio_pct = static_cast<uint8_t>((special * 100u) / n);
@@ -434,9 +788,9 @@ namespace explain_detail {
     std::string_view text, bool enable_redact, size_t max_len, bool& out_redacted,
     std::vector<std::string_view>& out_cats,
     std::vector<RedactionSpan>* out_merged_spans = nullptr) {
-  const std::string_view bounded = text.size() > 2048 ? text.substr(0, 2048) : text;
+  const std::string_view bounded = truncateUtf8Safe(text, 2048);
   if (!enable_redact || bounded.empty()) {
-    return std::string(bounded.substr(0, std::min(bounded.size(), max_len)));
+    return std::string(truncateUtf8Safe(bounded, max_len));
   }
 
   DlpScanConfig dlp_cfg;
@@ -445,7 +799,7 @@ namespace explain_detail {
   dlp_cfg.max_scan_bytes = 2048;
   const DlpScanResult sr = DlpScanner::scan(bounded, dlp_cfg);
   if (!sr.hasFindings()) {
-    return std::string(bounded.substr(0, std::min(bounded.size(), max_len)));
+    return std::string(truncateUtf8Safe(bounded, max_len));
   }
 
   for (const auto& f : sr.findings) {
@@ -457,10 +811,11 @@ namespace explain_detail {
   out_redacted = true;
   RedactionResult rr = DlpScanner::buildRedactionPlan(sr, true).applyStatic(bounded);
   if (out_merged_spans != nullptr) {
-    *out_merged_spans = rr.merged_spans;
+    *out_merged_spans = std::move(rr.merged_spans);
   }
-  if (rr.output.size() > max_len) {
-    rr.output.resize(max_len);
+  if (max_len != std::string_view::npos && rr.output.size() > max_len) {
+    const size_t safe_len = truncateUtf8Safe(rr.output, max_len).size();
+    rr.output.resize(safe_len);
   }
   return rr.output;
 }
@@ -468,18 +823,28 @@ namespace explain_detail {
 /**
  * Exact byte-offset translator from unredacted `canonical` into `redacted_canonical` using the
  * non-overlapping `merged_spans` emitted by RedactionPlan::applyStatic().
+ * When `snap_end == true` and `orig_pos` falls strictly inside a redacted span (s.start, s.end),
+ * snaps to the END of the replacement placeholder so spans overlapping secrets stay intact.
  */
 [[nodiscard]] inline size_t mapOffsetToRedacted(size_t orig_pos,
                                                 const std::vector<RedactionSpan>& merged_spans,
-                                                size_t redacted_size) noexcept {
+                                                size_t redacted_size,
+                                                bool snap_end = false) noexcept {
   int64_t delta = 0;
   for (const auto& s : merged_spans) {
+    if (s.end <= s.start) {
+      continue;
+    }
     const size_t repl_len = s.replacement.empty() ? 10u : s.replacement.size();
     if (orig_pos >= s.end) {
       delta += static_cast<int64_t>(repl_len) - static_cast<int64_t>(s.end - s.start);
     } else if (orig_pos > s.start) {
-      orig_pos = s.start;
-      break;
+      const int64_t base = static_cast<int64_t>(s.start) + delta;
+      const int64_t mapped = snap_end ? (base + static_cast<int64_t>(repl_len)) : base;
+      if (mapped <= 0) {
+        return 0;
+      }
+      return std::min<size_t>(static_cast<size_t>(mapped), redacted_size);
     } else {
       break;
     }
@@ -491,8 +856,43 @@ namespace explain_detail {
   return std::min<size_t>(static_cast<size_t>(mapped), redacted_size);
 }
 
+inline constexpr char kHexDigits[17] = "0123456789abcdef";
+
+inline constexpr std::array<uint8_t, 256> kJsonSafeAscii = []() constexpr {
+  std::array<uint8_t, 256> t{};
+  for (int i = 0x20; i <= 0x7E; ++i) {
+    t[static_cast<size_t>(i)] = 1;
+  }
+  t[static_cast<size_t>('"')] = 0;
+  t[static_cast<size_t>('\\')] = 0;
+  return t;
+}();
+
+template <size_t N>
+inline void appendLit(std::string& out, const char (&lit)[N]) {
+  out.append(lit, N - 1);
+}
+
 template <typename IntT>
 inline void appendInt(std::string& out, IntT v) {
+  if constexpr (std::is_unsigned_v<IntT>) {
+    if (v < 10u) {
+      out.push_back(static_cast<char>('0' + v));
+      return;
+    }
+    if (v < 100u) {
+      char buf[2] = {static_cast<char>('0' + (v / 10u)), static_cast<char>('0' + (v % 10u))};
+      out.append(buf, 2);
+      return;
+    }
+    if (v < 1000u) {
+      char buf[3] = {static_cast<char>('0' + (v / 100u)),
+                     static_cast<char>('0' + ((v / 10u) % 10u)),
+                     static_cast<char>('0' + (v % 10u))};
+      out.append(buf, 3);
+      return;
+    }
+  }
   char buf[32];
   auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
   if (ec == std::errc{}) {
@@ -502,35 +902,418 @@ inline void appendInt(std::string& out, IntT v) {
   }
 }
 
+inline void appendHex32(std::string& out, uint32_t v) {
+  char buf[10];
+  buf[0] = '0';
+  buf[1] = 'x';
+  if (v == 0) {
+    buf[2] = '0';
+    out.append(buf, 3);
+    return;
+  }
+  char tmp[8];
+  size_t len = 0;
+  while (v != 0) {
+    tmp[len++] = kHexDigits[v & 0x0Fu];
+    v >>= 4;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    buf[2 + i] = tmp[len - 1 - i];
+  }
+  out.append(buf, 2 + len);
+}
+
+inline void appendHex64Fixed16(std::string& out, uint64_t v) {
+  char buf[16];
+  for (int i = 15; i >= 0; --i) {
+    buf[i] = kHexDigits[v & 0x0Fu];
+    v >>= 4;
+  }
+  out.append(buf, 16);
+}
+
+inline void appendFixed4Clamped01(std::string& out, float raw_prob) {
+  const double safe =
+      std::isfinite(raw_prob) ? std::clamp(static_cast<double>(raw_prob), 0.0, 1.0) : 0.0;
+  const uint32_t scaled = static_cast<uint32_t>(safe * 10000.0 + 0.5);
+  const uint32_t whole = scaled / 10000u;
+  const uint32_t frac = scaled % 10000u;
+  char buf[6] = {
+      static_cast<char>('0' + whole),
+      '.',
+      static_cast<char>('0' + (frac / 1000u)),
+      static_cast<char>('0' + ((frac / 100u) % 10u)),
+      static_cast<char>('0' + ((frac / 10u) % 10u)),
+      static_cast<char>('0' + (frac % 10u)),
+  };
+  out.append(buf, 6);
+}
+
+inline void appendJsonKnownSafe(std::string& out, std::string_view sv) {
+  out.push_back('"');
+  out.append(sv.data(), sv.size());
+  out.push_back('"');
+}
+
+/**
+ * Fast LUT-accelerated RFC 8259 JSON string escaper with strict UTF-8 validation.
+ * - Contiguous safe ASCII runs are appended via single memcpy.
+ * - Valid multi-byte UTF-8 sequences are preserved intact.
+ * - Control bytes (<0x20, 0x7F) and invalid/truncated/overlong/surrogate UTF-8 bytes are escaped
+ *   as `\u00xx` so emitted JSON is ALWAYS valid UTF-8 and valid RFC 8259 JSON.
+ * - If `max_out_size` is provided, stops cleanly (with closing quote) once `out.size()` reaches
+ *   the budget so hostile control-char fields never blow `max_bytes`.
+ */
 inline void appendJsonEscaped(std::string& out, std::string_view sv,
-                              size_t max_raw_len = std::string_view::npos) {
-  if (sv.size() > max_raw_len) {
-    sv = sv.substr(0, max_raw_len);
+                              size_t max_raw_len = std::string_view::npos,
+                              size_t max_out_size = std::string_view::npos) {
+  if (max_raw_len != std::string_view::npos && sv.size() > max_raw_len) {
+    sv = truncateUtf8Safe(sv, max_raw_len);
   }
   out.push_back('"');
-  for (char c : sv) {
-    const unsigned char u = static_cast<unsigned char>(c);
-    switch (c) {
-    case '"': out.append("\\\""); break;
-    case '\\': out.append("\\\\"); break;
-    case '\b': out.append("\\b"); break;
-    case '\f': out.append("\\f"); break;
-    case '\n': out.append("\\n"); break;
-    case '\r': out.append("\\r"); break;
-    case '\t': out.append("\\t"); break;
-    default:
-      if (u < 0x20 || u == 0x7F) {
-        static constexpr char kHex[] = "0123456789abcdef";
-        char buf[6] = {'\\', 'u', '0', '0', kHex[(u >> 4) & 0x0Fu], kHex[u & 0x0Fu]};
-        out.append(buf, 6);
-      } else {
-        out.push_back(c);
+  const char* const data = sv.data();
+  const size_t n = sv.size();
+  size_t i = 0;
+  while (i < n) {
+    const size_t run_start = i;
+    while (i < n && kJsonSafeAscii[static_cast<unsigned char>(data[i])]) {
+      ++i;
+    }
+    if (i > run_start) {
+      size_t run_len = i - run_start;
+      if (max_out_size != std::string_view::npos) {
+        if (out.size() + 1 >= max_out_size) break;
+        const size_t avail = max_out_size - out.size() - 1;
+        if (run_len > avail) {
+          out.append(data + run_start, avail);
+          break;
+        }
       }
-      break;
+      out.append(data + run_start, run_len);
+      if (i >= n) break;
+    }
+    const unsigned char u = static_cast<unsigned char>(data[i]);
+    if (u < 0x80u) {
+      const char* esc = nullptr;
+      size_t esc_len = 2;
+      char ubuf[6];
+      switch (u) {
+      case '"': esc = "\\\""; break;
+      case '\\': esc = "\\\\"; break;
+      case '\b': esc = "\\b"; break;
+      case '\f': esc = "\\f"; break;
+      case '\n': esc = "\\n"; break;
+      case '\r': esc = "\\r"; break;
+      case '\t': esc = "\\t"; break;
+      default:
+        ubuf[0] = '\\';
+        ubuf[1] = 'u';
+        ubuf[2] = '0';
+        ubuf[3] = '0';
+        ubuf[4] = kHexDigits[(u >> 4) & 0x0Fu];
+        ubuf[5] = kHexDigits[u & 0x0Fu];
+        esc = ubuf;
+        esc_len = 6;
+        break;
+      }
+      if (max_out_size != std::string_view::npos && out.size() + esc_len + 1 > max_out_size) {
+        break;
+      }
+      out.append(esc, esc_len);
+      ++i;
+    } else {
+      const size_t seq_len = validUtf8SeqLen(sv, i);
+      if (seq_len > 0) {
+        if (max_out_size != std::string_view::npos && out.size() + seq_len + 1 > max_out_size) {
+          break;
+        }
+        out.append(data + i, seq_len);
+        i += seq_len;
+      } else {
+        if (max_out_size != std::string_view::npos && out.size() + 7 > max_out_size) {
+          break;
+        }
+        char ubuf[6] = {'\\', 'u', '0', '0', kHexDigits[(u >> 4) & 0x0Fu], kHexDigits[u & 0x0Fu]};
+        out.append(ubuf, 6);
+        ++i;
+      }
     }
   }
   out.push_back('"');
 }
+
+inline void pushUniqueCode(std::vector<std::string_view>& vec, std::string_view code) {
+  if (std::find(vec.begin(), vec.end(), code) == vec.end()) {
+    vec.push_back(code);
+  }
+}
+
+/**
+ * Direct-pointer bounded JSON writer targeting a caller-supplied buffer (typically stack-allocated
+ * 4KB buffer). Eliminates per-field std::string::append out-of-line overhead and double-buffering
+ * while guaranteeing zero buffer overrun and O(1) pointer-assignment rollback.
+ */
+class FastJsonWriter final {
+public:
+  FastJsonWriter(char* buf, size_t cap) noexcept : base_(buf), cur_(buf), end_(buf + cap) {}
+
+  [[nodiscard]] size_t size() const noexcept { return static_cast<size_t>(cur_ - base_); }
+  [[nodiscard]] size_t remaining() const noexcept { return static_cast<size_t>(end_ - cur_); }
+  [[nodiscard]] bool overflowed() const noexcept { return overflow_; }
+  [[nodiscard]] char* checkpoint() const noexcept { return cur_; }
+  void rollback(char* cp) noexcept {
+    cur_ = cp;
+    overflow_ = false;
+  }
+
+  inline void put(char c) noexcept {
+    if (cur_ < end_) [[likely]] {
+      *cur_++ = c;
+    } else {
+      overflow_ = true;
+    }
+  }
+
+  inline void writeRaw(const char* src, size_t len) noexcept {
+    if (static_cast<size_t>(end_ - cur_) >= len) [[likely]] {
+      if (len > 0) {
+        std::memcpy(cur_, src, len);
+        cur_ += len;
+      }
+    } else {
+      overflow_ = true;
+    }
+  }
+
+  template <size_t N>
+  inline void writeLit(const char (&lit)[N]) noexcept {
+    writeRaw(lit, N - 1);
+  }
+
+  inline void writeBool(bool v) noexcept {
+    if (v) writeLit("true");
+    else writeLit("false");
+  }
+
+  inline void writeJsonKnownSafe(std::string_view sv) noexcept {
+    const size_t need = sv.size() + 2;
+    if (static_cast<size_t>(end_ - cur_) >= need) [[likely]] {
+      *cur_++ = '"';
+      if (!sv.empty()) {
+        std::memcpy(cur_, sv.data(), sv.size());
+        cur_ += sv.size();
+      }
+      *cur_++ = '"';
+    } else {
+      overflow_ = true;
+    }
+  }
+
+  template <typename IntT>
+  inline void writeInt(IntT v) noexcept {
+    if constexpr (std::is_unsigned_v<IntT>) {
+      if (v < 10u) {
+        put(static_cast<char>('0' + v));
+        return;
+      }
+      if (v < 100u) {
+        if (static_cast<size_t>(end_ - cur_) >= 2u) [[likely]] {
+          cur_[0] = static_cast<char>('0' + (v / 10u));
+          cur_[1] = static_cast<char>('0' + (v % 10u));
+          cur_ += 2;
+        } else {
+          overflow_ = true;
+        }
+        return;
+      }
+      if (v < 1000u) {
+        if (static_cast<size_t>(end_ - cur_) >= 3u) [[likely]] {
+          cur_[0] = static_cast<char>('0' + (v / 100u));
+          cur_[1] = static_cast<char>('0' + ((v / 10u) % 10u));
+          cur_[2] = static_cast<char>('0' + (v % 10u));
+          cur_ += 3;
+        } else {
+          overflow_ = true;
+        }
+        return;
+      }
+    }
+    auto [ptr, ec] = std::to_chars(cur_, end_, v);
+    if (ec == std::errc{}) [[likely]] {
+      cur_ = ptr;
+    } else {
+      overflow_ = true;
+    }
+  }
+
+  inline void writeHex32(uint32_t v) noexcept {
+    if (v == 0) {
+      writeLit("0x0");
+      return;
+    }
+    char tmp[8];
+    size_t len = 0;
+    while (v != 0) {
+      tmp[len++] = kHexDigits[v & 0x0Fu];
+      v >>= 4;
+    }
+    if (static_cast<size_t>(end_ - cur_) < 2 + len) [[unlikely]] {
+      overflow_ = true;
+      return;
+    }
+    *cur_++ = '0';
+    *cur_++ = 'x';
+    for (size_t i = 0; i < len; ++i) {
+      *cur_++ = tmp[len - 1 - i];
+    }
+  }
+
+  inline void writeHex64Fixed16(uint64_t v) noexcept {
+    if (static_cast<size_t>(end_ - cur_) < 16u) [[unlikely]] {
+      overflow_ = true;
+      return;
+    }
+    for (int i = 15; i >= 0; --i) {
+      cur_[i] = kHexDigits[v & 0x0Fu];
+      v >>= 4;
+    }
+    cur_ += 16;
+  }
+
+  inline void writeFixed4Clamped01(float raw_prob) noexcept {
+    if (static_cast<size_t>(end_ - cur_) < 6u) [[unlikely]] {
+      overflow_ = true;
+      return;
+    }
+    const double safe =
+        std::isfinite(raw_prob) ? std::clamp(static_cast<double>(raw_prob), 0.0, 1.0) : 0.0;
+    const uint32_t scaled = static_cast<uint32_t>(safe * 10000.0 + 0.5);
+    const uint32_t whole = scaled / 10000u;
+    const uint32_t frac = scaled % 10000u;
+    cur_[0] = static_cast<char>('0' + whole);
+    cur_[1] = '.';
+    cur_[2] = static_cast<char>('0' + (frac / 1000u));
+    cur_[3] = static_cast<char>('0' + ((frac / 100u) % 10u));
+    cur_[4] = static_cast<char>('0' + ((frac / 10u) % 10u));
+    cur_[5] = static_cast<char>('0' + (frac % 10u));
+    cur_ += 6;
+  }
+
+  /**
+   * Write a JSON-escaped string directly into `cur_` using 256-entry LUT + strict UTF-8 validation.
+   * - If `truncate_at_limit == true`: cleanly truncates at `field_limit` (never sets overflow unless
+   *   even `""` cannot fit) — ideal for caller-supplied header fields.
+   * - If `truncate_at_limit == false`: sets `overflow_ = true` immediately when the escaped string
+   *   cannot fit within `field_limit` — ideal for array elements that should atomically roll back.
+   */
+  inline void writeJsonEscaped(std::string_view sv, size_t max_raw_len, size_t field_limit_abs,
+                               bool truncate_at_limit) noexcept {
+    if (max_raw_len != std::string_view::npos && sv.size() > max_raw_len) {
+      sv = truncateUtf8Safe(sv, max_raw_len);
+    }
+    char* const hard_end =
+        (field_limit_abs < static_cast<size_t>(end_ - base_)) ? (base_ + field_limit_abs) : end_;
+    if (cur_ + 2 > hard_end) [[unlikely]] {
+      overflow_ = true;
+      return;
+    }
+    *cur_++ = '"';
+    char* const content_end = hard_end - 1; // Always reserve 1 byte for closing '"'
+
+    const char* const data = sv.data();
+    const size_t n = sv.size();
+    size_t i = 0;
+    while (i < n) {
+      const size_t run_start = i;
+      while (i < n && kJsonSafeAscii[static_cast<unsigned char>(data[i])]) {
+        ++i;
+      }
+      if (i > run_start) {
+        const size_t run_len = i - run_start;
+        const size_t avail = static_cast<size_t>(content_end - cur_);
+        if (run_len > avail) [[unlikely]] {
+          if (truncate_at_limit) {
+            if (avail > 0) {
+              std::memcpy(cur_, data + run_start, avail);
+              cur_ += avail;
+            }
+            break;
+          }
+          overflow_ = true;
+          return;
+        }
+        std::memcpy(cur_, data + run_start, run_len);
+        cur_ += run_len;
+        if (i >= n) break;
+      }
+
+      const unsigned char u = static_cast<unsigned char>(data[i]);
+      if (u < 0x80u) {
+        char esc_buf[6];
+        size_t esc_len = 2;
+        switch (u) {
+        case '"': esc_buf[0] = '\\'; esc_buf[1] = '"'; break;
+        case '\\': esc_buf[0] = '\\'; esc_buf[1] = '\\'; break;
+        case '\b': esc_buf[0] = '\\'; esc_buf[1] = 'b'; break;
+        case '\f': esc_buf[0] = '\\'; esc_buf[1] = 'f'; break;
+        case '\n': esc_buf[0] = '\\'; esc_buf[1] = 'n'; break;
+        case '\r': esc_buf[0] = '\\'; esc_buf[1] = 'r'; break;
+        case '\t': esc_buf[0] = '\\'; esc_buf[1] = 't'; break;
+        default:
+          esc_buf[0] = '\\';
+          esc_buf[1] = 'u';
+          esc_buf[2] = '0';
+          esc_buf[3] = '0';
+          esc_buf[4] = kHexDigits[(u >> 4) & 0x0Fu];
+          esc_buf[5] = kHexDigits[u & 0x0Fu];
+          esc_len = 6;
+          break;
+        }
+        if (static_cast<size_t>(content_end - cur_) < esc_len) [[unlikely]] {
+          if (truncate_at_limit) break;
+          overflow_ = true;
+          return;
+        }
+        std::memcpy(cur_, esc_buf, esc_len);
+        cur_ += esc_len;
+        ++i;
+      } else {
+        const size_t seq_len = validUtf8SeqLen(sv, i);
+        if (seq_len > 0) {
+          if (static_cast<size_t>(content_end - cur_) < seq_len) [[unlikely]] {
+            if (truncate_at_limit) break;
+            overflow_ = true;
+            return;
+          }
+          std::memcpy(cur_, data + i, seq_len);
+          cur_ += seq_len;
+          i += seq_len;
+        } else {
+          if (static_cast<size_t>(content_end - cur_) < 6u) [[unlikely]] {
+            if (truncate_at_limit) break;
+            overflow_ = true;
+            return;
+          }
+          cur_[0] = '\\';
+          cur_[1] = 'u';
+          cur_[2] = '0';
+          cur_[3] = '0';
+          cur_[4] = kHexDigits[(u >> 4) & 0x0Fu];
+          cur_[5] = kHexDigits[u & 0x0Fu];
+          cur_ += 6;
+          ++i;
+        }
+      }
+    }
+    *cur_++ = '"';
+  }
+
+private:
+  char* base_;
+  char* cur_;
+  char* end_;
+  bool overflow_{false};
+};
 
 } // namespace explain_detail
 
@@ -571,10 +1354,10 @@ public:
     ExplainRecord rec;
     rec.schema_version = 1;
     rec.engine_snapshot_version = cfg.engine_snapshot_version;
-    rec.request_id = std::string(request_id);
-    rec.route_id = std::string(route_id);
-    rec.protocol = std::string(protocol);
-    rec.field_name = std::string(field_name);
+    rec.request_id.assign(request_id.data(), request_id.size());
+    rec.route_id.assign(route_id.data(), route_id.size());
+    rec.protocol.assign(protocol.data(), protocol.size());
+    rec.field_name.assign(field_name.data(), field_name.size());
     rec.field_type = in.field_type;
     rec.matched_rule_id = matched_rule_id;
     rec.total_eval_us = total_eval_us;
@@ -594,9 +1377,16 @@ public:
         (d.syntax.isBreakout() && d.syntax.confidence >= tri_cfg.syntax_breakout_shortcircuit);
     rec.session_snapshot = in.session;
 
-    // 1. Primary reason code
+    // 1. Primary reason code (covers all L2Action values and shadow mode accurately)
     if ((d.reason_flags & kReasonContractFastAllow) != 0) {
       rec.primary_reason_code = "allow.contract_fast_allow";
+    } else if (d.route == TriEngineRoute::ShadowAudit && verdict.action == L2Action::Allow) {
+      rec.primary_reason_code = "audit.shadow_mode";
+    } else if (verdict.action == L2Action::Challenge) {
+      rec.primary_reason_code =
+          verdict.escalated_to_l2 ? "challenge.l2_confirmed" : "challenge.policy";
+    } else if (verdict.action == L2Action::Redact) {
+      rec.primary_reason_code = "redact.dlp_or_l2";
     } else if ((d.reason_flags & kReasonContractViolation) != 0) {
       rec.primary_reason_code = "block.contract_violation";
     } else if ((d.reason_flags & kReasonTier1CveHit) != 0) {
@@ -614,6 +1404,10 @@ public:
       rec.primary_reason_code = "allow.l2_verified_after_anti_fp_cap";
     } else if (verdict.l2_fallback_used) {
       rec.primary_reason_code = "allow.l2_fail_open_fallback";
+    } else if (verdict.escalated_to_l2 && verdict.action == L2Action::Allow) {
+      rec.primary_reason_code = "allow.l2_verified";
+    } else if (rec.anti_fp_capped && verdict.action == L2Action::Allow) {
+      rec.primary_reason_code = "allow.anti_fp_capped_gray";
     } else if (d.route == TriEngineRoute::ShadowAudit) {
       rec.primary_reason_code = "audit.shadow_mode";
     } else {
@@ -621,56 +1415,119 @@ public:
     }
 
     // 2. Step-by-step cold-path Decode Lineage replay (L0 -> L1 -> L2 -> ...)
-    std::string current(in.payload.substr(0, std::min<size_t>(in.payload.size(), 2048)));
-    for (uint8_t layer = 1; layer <= cfg.max_lineage_steps; ++layer) {
+    // Zero-copy on layer 0 when unencoded; mirrors TriEngineDecisionMatrix max_depth=5 so
+    // offsets stay aligned and DepthLimitHit / MultiLayer / NullStripped flags are never missed.
+    std::string_view current_view = explain_detail::truncateUtf8Safe(in.payload, 2048);
+    std::string current_owned;
+    uint32_t all_canon_flags = d.semantic.canonicalize_flags;
+    uint32_t replay_layers = 0;
+
+    const bool tri_already_proved_unencoded =
+        (d.semantic.canonicalize_layers == 0 && d.semantic.canonicalize_flags == kCanonicalizeFlagNone &&
+         d.syntax.evasion_depth == 0 && (d.semantic.max_score > 0 || d.syntax.tokens_consumed > 0));
+
+    if (!tri_already_proved_unencoded && tri_cfg.syntax_cfg.enable_auto_canonicalize &&
+        in.preferred_lang != Syntax::SyntaxLang::DbSql && !current_view.empty()) {
+      const size_t replay_limit = std::max<size_t>(cfg.max_lineage_steps, 5u);
       CanonicalizeConfig step_cfg;
       step_cfg.max_depth = 1;
-      auto step = AutoCanonicalize::canonicalize(current, step_cfg);
-      if (!step.modified()) {
-        break;
+      for (size_t layer = 1; layer <= replay_limit; ++layer) {
+        auto step = AutoCanonicalize::canonicalize(current_view, step_cfg);
+        if (!step.modified()) {
+          all_canon_flags |= (step.flags_ & kCanonicalizeFlagTruncated);
+          break;
+        }
+        ++replay_layers;
+        // Single-step replay uses max_depth=1, which sets kCanonicalizeFlagDepthLimitHit whenever
+        // a 2nd layer exists; mask it out here and only set it when total depth exceeds 5 layers.
+        const uint32_t step_flags = step.flags_ & ~static_cast<uint32_t>(kCanonicalizeFlagDepthLimitHit);
+        all_canon_flags |= step_flags;
+
+        if (layer <= cfg.max_lineage_steps) {
+          std::string_view tname = "canonicalize";
+          if (step.hasFlag(kCanonicalizeFlagUrlDecoded)) tname = "urlDecode";
+          else if (step.hasFlag(kCanonicalizeFlagUnicodeUrlDecoded)) tname = "unicodeUrlDecode";
+          else if (step.hasFlag(kCanonicalizeFlagHtmlEntityDecoded)) tname = "htmlEntityDecode";
+          else if (step.hasFlag(kCanonicalizeFlagBackslashDecoded)) tname = "backslashUnescape";
+          else if (step.hasFlag(kCanonicalizeFlagNullStripped)) tname = "nullStrip";
+
+          DecodeLineageStep dls;
+          dls.layer = static_cast<uint8_t>(layer);
+          dls.transform_name = tname;
+          dls.input_len = static_cast<uint32_t>(current_view.size());
+          dls.output_len = static_cast<uint32_t>(step.view().size());
+          dls.flags = step_flags;
+          dls.preview_redacted = explain_detail::redactForExplain(
+              step.view(), cfg.redact_sensitive_spans, cfg.max_snippet_bytes, rec.redacted,
+              rec.redacted_categories);
+          rec.decode_lineage.push_back(std::move(dls));
+        }
+
+        current_owned = std::move(step.owned_);
+        current_view = current_owned;
       }
-      std::string_view tname = "canonicalize";
-      if (step.hasFlag(kCanonicalizeFlagUrlDecoded)) tname = "urlDecode";
-      else if (step.hasFlag(kCanonicalizeFlagUnicodeUrlDecoded)) tname = "unicodeUrlDecode";
-      else if (step.hasFlag(kCanonicalizeFlagHtmlEntityDecoded)) tname = "htmlEntityDecode";
-      else if (step.hasFlag(kCanonicalizeFlagBackslashDecoded)) tname = "backslashUnescape";
-      else if (step.hasFlag(kCanonicalizeFlagNullStripped)) tname = "nullStrip";
 
-      DecodeLineageStep dls;
-      dls.layer = layer;
-      dls.transform_name = tname;
-      dls.input_len = static_cast<uint32_t>(current.size());
-      dls.output_len = static_cast<uint32_t>(step.view().size());
-      dls.flags = step.flags_;
-      dls.preview_redacted = explain_detail::redactForExplain(
-          step.view(), cfg.redact_sensitive_spans, cfg.max_snippet_bytes, rec.redacted,
-          rec.redacted_categories);
-      rec.decode_lineage.push_back(std::move(dls));
-      current = std::string(step.view());
+      if (replay_layers >= 2u) {
+        all_canon_flags |= kCanonicalizeFlagMultiLayer;
+      }
+      if (replay_layers >= 5u && (all_canon_flags & kCanonicalizeFlagDepthLimitHit) == 0) {
+        auto probe = AutoCanonicalize::canonicalize(current_view, step_cfg);
+        if (probe.modified()) {
+          all_canon_flags |= kCanonicalizeFlagDepthLimitHit;
+        }
+      }
     }
+    rec.canonicalize_flags = all_canon_flags;
 
-    if (rec.decode_lineage.size() >= 2) {
-      rec.evasion_codes.push_back("evasion.multi_layer_encoding");
+    // Evasion codes across AutoCanonicalize, all 11 Syntax AST analyzers, and L1 SemanticScorer
+    if (rec.decode_lineage.size() >= 2 || (all_canon_flags & kCanonicalizeFlagMultiLayer) != 0) {
+      explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.multi_layer_encoding");
     }
-    if ((d.syntax.ast_flags & Syntax::kSqlAstVersionedComment) != 0 &&
-        (d.syntax.lang == Syntax::SyntaxLang::Sql || d.syntax.lang == Syntax::SyntaxLang::DbSql)) {
-      rec.evasion_codes.push_back("evasion.mysql_versioned_comment");
+    if ((all_canon_flags & kCanonicalizeFlagDepthLimitHit) != 0) {
+      explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.encoding_depth_limit");
     }
-    if ((d.syntax.ast_flags & Syntax::kXssAstSchemeObfuscation) != 0 &&
-        d.syntax.lang == Syntax::SyntaxLang::HtmlJs) {
-      rec.evasion_codes.push_back("evasion.whatwg_ctrl_scheme");
+    if ((all_canon_flags & kCanonicalizeFlagNullStripped) != 0) {
+      explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.null_byte_injection");
     }
-    if ((d.syntax.ast_flags & Syntax::kMcpAstZeroWidthStego) != 0 &&
-        d.syntax.lang == Syntax::SyntaxLang::McpJsonRpc) {
-      rec.evasion_codes.push_back("evasion.utf8_zero_width_stego");
+    if ((all_canon_flags & kCanonicalizeFlagUnicodeUrlDecoded) != 0) {
+      explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.unicode_url_encoding");
     }
-    if ((d.syntax.ast_flags & Syntax::kSsrfAstObfuscatedIp) != 0 &&
-        d.syntax.lang == Syntax::SyntaxLang::SsrfUrl) {
-      rec.evasion_codes.push_back("evasion.obfuscated_ip_encoding");
+    if (d.syntax.lang == Syntax::SyntaxLang::Sql || d.syntax.lang == Syntax::SyntaxLang::DbSql) {
+      if ((d.syntax.ast_flags & Syntax::kSqlAstVersionedComment) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.mysql_versioned_comment");
+      }
+      if ((d.syntax.ast_flags & Syntax::kSqlAstCommentEvasion) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.sql_comment_obfuscation");
+      }
+      if ((d.syntax.ast_flags & Syntax::kSqlAstHexOrCharObfuscation) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.sql_hex_char_obfuscation");
+      }
+    } else if (d.syntax.lang == Syntax::SyntaxLang::HtmlJs) {
+      if ((d.syntax.ast_flags & Syntax::kXssAstSchemeObfuscation) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.whatwg_ctrl_scheme");
+      }
+    } else if (d.syntax.lang == Syntax::SyntaxLang::ShellCmd) {
+      if ((d.syntax.ast_flags & Syntax::kCmdAstIfsObfuscation) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.shell_ifs_obfuscation");
+      }
+    } else if (d.syntax.lang == Syntax::SyntaxLang::McpJsonRpc) {
+      if ((d.syntax.ast_flags & Syntax::kMcpAstZeroWidthStego) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.utf8_zero_width_stego");
+      }
+    } else if (d.syntax.lang == Syntax::SyntaxLang::SsrfUrl) {
+      if ((d.syntax.ast_flags & Syntax::kSsrfAstObfuscatedIp) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.obfuscated_ip_encoding");
+      }
+      if ((d.syntax.ast_flags & Syntax::kSsrfAstUserinfoConfusion) != 0) {
+        explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.url_userinfo_confusion");
+      }
+    }
+    if ((d.semantic.path_traversal.signals_mask & kPathSignalObfuscatedTraversal) != 0) {
+      explain_detail::pushUniqueCode(rec.evasion_codes, "evasion.obfuscated_path_traversal");
     }
 
     // 3. Payload statistical fingerprint (entropy + dedup hash)
-    rec.fingerprint = explain_detail::computeFingerprint(in.payload, current);
+    rec.fingerprint = explain_detail::computeFingerprint(in.payload, current_view);
 
     // 4. Full Multi-Engine Cross-Matrix (all tiers' independent votes)
     rec.cross_matrix.contract_verdict = in.contract_verdict;
@@ -698,6 +1555,7 @@ public:
     rec.cross_matrix.l2_action = verdict.l2_response.action;
 
     // 5. Score Ledger & Counterfactuals (mirrors TriEngineDecisionMatrix effective terms)
+    rec.score_ledger.reserve(6);
     if ((d.reason_flags & kReasonContractViolation) != 0) {
       rec.score_ledger.push_back(
           {LedgerSource::Tier0Contract, 100, 100, 100, "contract.violation"});
@@ -717,11 +1575,17 @@ public:
                                   tri_cfg.weight_rule, "rule.crs_anomaly"});
     }
     if (d.syntax.confidence > 0 || d.syntax.context == Syntax::ExecutionContext::PureData) {
-      const int16_t delta = static_cast<int16_t>((d.syntax.confidence * tri_cfg.weight_syntax) / 100u);
+      const int16_t delta =
+          static_cast<int16_t>((d.syntax.confidence * tri_cfg.weight_syntax) / 100u);
       rec.score_ledger.push_back({LedgerSource::Tier2SyntaxAst, d.syntax.confidence, delta,
                                   tri_cfg.weight_syntax,
                                   d.syntax.isBreakout() ? "syntax.confirmed_breakout"
                                                         : "syntax.pure_data_or_suspicious"});
+    }
+    if ((all_canon_flags & kCanonicalizeFlagDepthLimitHit) != 0 && d.syntax.confidence == 0) {
+      const int16_t floor_score = static_cast<int16_t>(tri_cfg.gray_zone_low + 15u);
+      rec.score_ledger.push_back({LedgerSource::Tier2SyntaxAst, floor_score, floor_score, 100,
+                                  "canonicalize.depth_limit_escalation"});
     }
     const uint8_t effective_l1_score =
         (in.field_type == FieldType::FreeText)
@@ -740,8 +1604,8 @@ public:
     if (in.session.id_enum_velocity >= 20) session_boost += 15;
     session_boost = std::min<int16_t>(25, session_boost);
     if (session_boost > 0) {
-      rec.score_ledger.push_back(
-          {LedgerSource::Tier3SessionBehavior, session_boost, session_boost, 100, "session.window_boost"});
+      rec.score_ledger.push_back({LedgerSource::Tier3SessionBehavior, session_boost, session_boost,
+                                  100, "session.window_boost"});
     }
     if (rec.anti_fp_capped) {
       // Anti-FP suppression delta is strictly <= 0 (clamped so low rule_anomaly_score never looks positive)
@@ -765,9 +1629,10 @@ public:
     rec.counterfactuals.would_have_blocked_without_anti_fp = rec.anti_fp_capped;
     rec.counterfactuals.would_have_passed_without_session_boost =
         (session_boost > 0 && d.fused_score >= tri_cfg.block_threshold &&
-         (static_cast<int>(d.fused_score) - session_boost) < static_cast<int>(tri_cfg.block_threshold));
-    rec.counterfactuals.distance_to_block_threshold =
-        static_cast<int16_t>(static_cast<int>(d.fused_score) - static_cast<int>(tri_cfg.block_threshold));
+         (static_cast<int>(d.fused_score) - session_boost) <
+             static_cast<int>(tri_cfg.block_threshold));
+    rec.counterfactuals.distance_to_block_threshold = static_cast<int16_t>(
+        static_cast<int>(d.fused_score) - static_cast<int>(tri_cfg.block_threshold));
 
     // 6. Atomic Evidence Particles (with redacted context snippets & CWE/OWASP/MITRE taxonomy)
     // SECURITY INVARIANT: Redact the full canonical string ONCE BEFORE slicing ±24B context
@@ -775,52 +1640,243 @@ public:
     // ev.offset/length through RedactionPlan's merged_spans so offsets & snippets stay aligned!
     std::vector<RedactionSpan> merged_spans;
     const std::string redacted_canonical = explain_detail::redactForExplain(
-        current, cfg.redact_sensitive_spans, 2048, rec.redacted, rec.redacted_categories,
-        &merged_spans);
-    const ThreatTaxonomy tax = explain_detail::taxonomyForLang(d.syntax.lang);
+        current_view, cfg.redact_sensitive_spans, std::string_view::npos, rec.redacted,
+        rec.redacted_categories, &merged_spans);
+    const std::string_view redacted_sv(redacted_canonical);
+
+    auto sliceSnippet = [&](size_t mapped_start, size_t mapped_len) -> std::string {
+      if (redacted_sv.empty()) {
+        return {};
+      }
+      const size_t raw_ctx_start = (mapped_start > 24) ? (mapped_start - 24) : 0;
+      const size_t ctx_start = explain_detail::alignUtf8StartForward(redacted_sv, raw_ctx_start);
+      const size_t raw_ctx_end =
+          std::min<size_t>(redacted_sv.size(), mapped_start + mapped_len + 24);
+      const std::string_view window =
+          (ctx_start < redacted_sv.size() && raw_ctx_end > ctx_start)
+              ? redacted_sv.substr(ctx_start, raw_ctx_end - ctx_start)
+              : redacted_sv;
+      const std::string_view bounded =
+          explain_detail::truncateUtf8Safe(window, cfg.max_snippet_bytes);
+      return std::string(bounded.data(), bounded.size());
+    };
+
+    const std::string_view default_snippet_sv =
+        explain_detail::truncateUtf8Safe(redacted_sv, cfg.max_snippet_bytes);
+    auto makeDefaultSnippet = [&]() -> std::string {
+      return std::string(default_snippet_sv.data(), default_snippet_sv.size());
+    };
+
+    rec.evidence.reserve(std::min<size_t>(cfg.max_evidence_atoms, 8u));
+    uint32_t emitted_ast_bits = 0;
+
+    // 6a. Syntax AST evidence items
     for (uint8_t i = 0; i < d.syntax.evidence_count && rec.evidence.size() < cfg.max_evidence_atoms;
          ++i) {
       const auto& ev = d.syntax.evidence[i];
+      const size_t orig_start = std::min<size_t>(ev.offset, current_view.size());
+      const size_t orig_end =
+          std::min<size_t>(static_cast<size_t>(ev.offset) + static_cast<size_t>(ev.length),
+                           current_view.size());
       const size_t mapped_start = explain_detail::mapOffsetToRedacted(
-          ev.offset, merged_spans, redacted_canonical.size());
-      const size_t mapped_end = explain_detail::mapOffsetToRedacted(
-          static_cast<size_t>(ev.offset) + ev.length, merged_spans, redacted_canonical.size());
+          orig_start, merged_spans, redacted_sv.size(), false);
+      const size_t mapped_end =
+          (orig_end > orig_start)
+              ? explain_detail::mapOffsetToRedacted(orig_end, merged_spans, redacted_sv.size(),
+                                                    true)
+              : mapped_start;
       const size_t mapped_len = (mapped_end > mapped_start) ? (mapped_end - mapped_start) : 0;
-
-      const size_t ctx_start = (mapped_start > 24) ? (mapped_start - 24) : 0;
-      const size_t ctx_end =
-          std::min<size_t>(redacted_canonical.size(), mapped_start + mapped_len + 24);
-      const std::string_view snip =
-          (ctx_start < redacted_canonical.size() && ctx_end > ctx_start)
-              ? std::string_view(redacted_canonical).substr(ctx_start, ctx_end - ctx_start)
-              : std::string_view(redacted_canonical);
-      const std::string snip_str(snip.substr(0, std::min(snip.size(), cfg.max_snippet_bytes)));
+      const std::string snip_str = sliceSnippet(mapped_start, mapped_len);
 
       // Decompose multi-bit evidence flags so every AST signal is exported individually
       uint32_t rem_bits = ev.flag;
       do {
         const uint32_t single_bit = (rem_bits != 0) ? (rem_bits & (~rem_bits + 1u)) : 0u;
+        emitted_ast_bits |= single_bit;
+        const std::string_view sig_code =
+            explain_detail::signalCodeForAstFlag(d.syntax.lang, single_bit);
+        bool duplicate = false;
+        for (const auto& existing : rec.evidence) {
+          if (existing.source == LedgerSource::Tier2SyntaxAst &&
+              existing.signal_code == sig_code &&
+              existing.canonical_offset == static_cast<uint32_t>(mapped_start) &&
+              existing.canonical_length == static_cast<uint32_t>(mapped_len)) {
+            duplicate = true;
+            break;
+          }
+        }
+        if (!duplicate) {
+          EvidenceAtom atom;
+          atom.source = LedgerSource::Tier2SyntaxAst;
+          atom.rule_id = matched_rule_id;
+          atom.signal_code = sig_code;
+          atom.signal_flag_bit = single_bit;
+          atom.canonical_offset = static_cast<uint32_t>(mapped_start);
+          atom.canonical_length = static_cast<uint32_t>(mapped_len);
+          atom.taxonomy = explain_detail::taxonomyForAstFlag(d.syntax.lang, single_bit);
+          atom.snippet_redacted = snip_str;
+          rec.evidence.push_back(std::move(atom));
+        }
+        rem_bits &= ~single_bit;
+      } while (rem_bits != 0 && rec.evidence.size() < cfg.max_evidence_atoms);
+    }
+
+    // 6b. Export any active `d.syntax.ast_flags` bits not present in `d.syntax.evidence[]`
+    // (e.g., lexer-level SQL flags like kSqlAstVersionedComment or >8 evidence overflow)
+    if ((d.syntax.confidence > 0 || d.syntax.isSuspiciousOrWorse()) &&
+        rec.evidence.size() < cfg.max_evidence_atoms) {
+      uint32_t unemitted_ast = d.syntax.ast_flags & ~emitted_ast_bits;
+      while (unemitted_ast != 0 && rec.evidence.size() < cfg.max_evidence_atoms) {
+        const uint32_t single_bit = unemitted_ast & (~unemitted_ast + 1u);
         EvidenceAtom atom;
         atom.source = LedgerSource::Tier2SyntaxAst;
         atom.rule_id = matched_rule_id;
         atom.signal_code = explain_detail::signalCodeForAstFlag(d.syntax.lang, single_bit);
         atom.signal_flag_bit = single_bit;
-        atom.canonical_offset = static_cast<uint32_t>(mapped_start);
-        atom.canonical_length = static_cast<uint32_t>(mapped_len);
-        atom.taxonomy = tax;
-        atom.snippet_redacted = snip_str;
+        atom.canonical_offset = 0;
+        atom.canonical_length = static_cast<uint32_t>(redacted_sv.size());
+        atom.taxonomy = explain_detail::taxonomyForAstFlag(d.syntax.lang, single_bit);
+        atom.snippet_redacted = makeDefaultSnippet();
         rec.evidence.push_back(std::move(atom));
-        rem_bits &= ~single_bit;
-      } while (rem_bits != 0 && rec.evidence.size() < cfg.max_evidence_atoms);
+        unemitted_ast &= ~single_bit;
+      }
     }
 
+    // 6c. Export active L1 SemanticScorer signals (especially PathTraversal/LFI which has no
+    // SyntaxEngine language, plus any non-overlapping or fallback L1 detections!)
+    auto emitSemanticCategory = [&](const CategoryScore& cs) {
+      if (cs.signals_mask == 0 && cs.evidence_spans.empty()) {
+        return;
+      }
+      uint32_t emitted_sem_bits = 0;
+      for (const auto& sp : cs.evidence_spans) {
+        if (rec.evidence.size() >= cfg.max_evidence_atoms) {
+          return;
+        }
+        const size_t orig_start = std::min<size_t>(sp.offset, current_view.size());
+        const size_t orig_end =
+            std::min<size_t>(static_cast<size_t>(sp.offset) + static_cast<size_t>(sp.length),
+                             current_view.size());
+        const size_t mapped_start = explain_detail::mapOffsetToRedacted(
+            orig_start, merged_spans, redacted_sv.size(), false);
+        const size_t mapped_end =
+            (orig_end > orig_start)
+                ? explain_detail::mapOffsetToRedacted(orig_end, merged_spans, redacted_sv.size(),
+                                                      true)
+                : mapped_start;
+        const size_t mapped_len = (mapped_end > mapped_start) ? (mapped_end - mapped_start) : 0;
+        const std::string snip_str = sliceSnippet(mapped_start, mapped_len);
+
+        uint32_t rem_bits = sp.signal_bit;
+        do {
+          const uint32_t single_bit = (rem_bits != 0) ? (rem_bits & (~rem_bits + 1u)) : 0u;
+          emitted_sem_bits |= single_bit;
+          EvidenceAtom atom;
+          atom.source = LedgerSource::Tier3L1Semantic;
+          atom.rule_id = matched_rule_id;
+          atom.signal_code = explain_detail::signalCodeForSemanticFlag(cs.category, single_bit);
+          atom.signal_flag_bit = single_bit;
+          atom.canonical_offset = static_cast<uint32_t>(mapped_start);
+          atom.canonical_length = static_cast<uint32_t>(mapped_len);
+          atom.taxonomy = explain_detail::taxonomyForSemanticFlag(cs.category, single_bit);
+          atom.snippet_redacted = snip_str;
+          rec.evidence.push_back(std::move(atom));
+          rem_bits &= ~single_bit;
+        } while (rem_bits != 0 && rec.evidence.size() < cfg.max_evidence_atoms);
+      }
+
+      uint32_t unemitted_sem = cs.signals_mask & ~emitted_sem_bits;
+      while (unemitted_sem != 0 && rec.evidence.size() < cfg.max_evidence_atoms) {
+        const uint32_t single_bit = unemitted_sem & (~unemitted_sem + 1u);
+        EvidenceAtom atom;
+        atom.source = LedgerSource::Tier3L1Semantic;
+        atom.rule_id = matched_rule_id;
+        atom.signal_code = explain_detail::signalCodeForSemanticFlag(cs.category, single_bit);
+        atom.signal_flag_bit = single_bit;
+        atom.canonical_offset = 0;
+        atom.canonical_length = static_cast<uint32_t>(redacted_sv.size());
+        atom.taxonomy = explain_detail::taxonomyForSemanticFlag(cs.category, single_bit);
+        atom.snippet_redacted = makeDefaultSnippet();
+        rec.evidence.push_back(std::move(atom));
+        unemitted_sem &= ~single_bit;
+      }
+    };
+
+    const bool has_ast_evidence = (emitted_ast_bits != 0 || d.syntax.evidence_count > 0);
+    if (d.semantic.path_traversal.score >= 20 ||
+        (d.semantic.path_traversal.score > 0 && !has_ast_evidence)) {
+      emitSemanticCategory(d.semantic.path_traversal);
+    }
+    if (d.semantic.sqli.score >= 20 &&
+        (!has_ast_evidence || (d.syntax.lang != Syntax::SyntaxLang::Sql &&
+                               d.syntax.lang != Syntax::SyntaxLang::DbSql))) {
+      emitSemanticCategory(d.semantic.sqli);
+    }
+    if (d.semantic.xss.score >= 20 &&
+        (!has_ast_evidence || d.syntax.lang != Syntax::SyntaxLang::HtmlJs)) {
+      emitSemanticCategory(d.semantic.xss);
+    }
+    if (d.semantic.cmd_injection.score >= 20 &&
+        (!has_ast_evidence || d.syntax.lang != Syntax::SyntaxLang::ShellCmd)) {
+      emitSemanticCategory(d.semantic.cmd_injection);
+    }
+    if (!has_ast_evidence) {
+      if (d.semantic.ssti.score >= 20) emitSemanticCategory(d.semantic.ssti);
+      if (d.semantic.ssrf.score >= 20) emitSemanticCategory(d.semantic.ssrf);
+      if (d.semantic.prompt_injection.score >= 20) emitSemanticCategory(d.semantic.prompt_injection);
+      if (d.semantic.mcp_tool_abuse.score >= 20) emitSemanticCategory(d.semantic.mcp_tool_abuse);
+    }
+
+    // 6d. Canonicalizer depth-limit bomb, Tier-0 contract, Tier-1 CVE, Session, and Rule evidence
+    if ((all_canon_flags & kCanonicalizeFlagDepthLimitHit) != 0 && !has_ast_evidence &&
+        rec.evidence.size() < cfg.max_evidence_atoms) {
+      EvidenceAtom atom;
+      atom.source = LedgerSource::Tier2SyntaxAst;
+      atom.rule_id = matched_rule_id;
+      atom.signal_code = "canonicalize.depth_limit_hit";
+      atom.signal_flag_bit = kCanonicalizeFlagDepthLimitHit;
+      atom.canonical_offset = 0;
+      atom.canonical_length = static_cast<uint32_t>(redacted_sv.size());
+      atom.taxonomy = {838, "A03:2021", "T1027", "evasion"};
+      atom.snippet_redacted = makeDefaultSnippet();
+      rec.evidence.push_back(std::move(atom));
+    }
+    if (rec.evidence.empty() && (d.reason_flags & kReasonContractViolation) != 0) {
+      EvidenceAtom atom;
+      atom.source = LedgerSource::Tier0Contract;
+      atom.rule_id = matched_rule_id;
+      atom.signal_code = "contract.field_violation";
+      atom.signal_flag_bit = kReasonContractViolation;
+      atom.taxonomy = {20, "API3:2023", "T1190", "contract"};
+      atom.snippet_redacted = makeDefaultSnippet();
+      rec.evidence.push_back(std::move(atom));
+    }
+    if (rec.evidence.empty() && (d.reason_flags & kReasonTier1CveHit) != 0) {
+      EvidenceAtom atom;
+      atom.source = LedgerSource::Tier1Cve;
+      atom.rule_id = matched_rule_id;
+      atom.signal_code = "tier1.cve.virtual_patch";
+      atom.signal_flag_bit = kReasonTier1CveHit;
+      atom.taxonomy = {0, "A06:2021", "T1190", "cve"};
+      atom.snippet_redacted = makeDefaultSnippet();
+      rec.evidence.push_back(std::move(atom));
+    }
     if (rec.evidence.empty() && in.rule_anomaly_score > 0) {
       EvidenceAtom atom;
       atom.source = LedgerSource::Tier2Rule;
       atom.rule_id = matched_rule_id;
       atom.signal_code = "rule.anomaly.hit";
-      atom.snippet_redacted = std::string(
-          redacted_canonical.substr(0, std::min(redacted_canonical.size(), cfg.max_snippet_bytes)));
+      atom.snippet_redacted = makeDefaultSnippet();
+      rec.evidence.push_back(std::move(atom));
+    }
+    if (rec.evidence.empty() && (d.reason_flags & kReasonSessionBehavior) != 0) {
+      EvidenceAtom atom;
+      atom.source = LedgerSource::Tier3SessionBehavior;
+      atom.rule_id = matched_rule_id;
+      atom.signal_code = "session.behavior.risk_boost";
+      atom.signal_flag_bit = kReasonSessionBehavior;
+      atom.taxonomy = {799, "API4:2023", "T1595", "session"};
+      atom.snippet_redacted = makeDefaultSnippet();
       rec.evidence.push_back(std::move(atom));
     }
 
@@ -831,7 +1887,8 @@ public:
     if (in.field_type == FieldType::Any && !rec.evidence.empty()) {
       rec.remediation_hint_codes.push_back("hint.candidate_field_contract_upgrade");
     }
-    if (in.session.probing_events_60s >= 3 || in.session.id_enum_velocity >= 20) {
+    if ((d.reason_flags & kReasonSessionBehavior) != 0 || in.session.probing_events_60s >= 3 ||
+        in.session.error_oracle_count >= 2 || in.session.id_enum_velocity >= 20) {
       rec.remediation_hint_codes.push_back("hint.escalate_session_block");
     }
     if (verdict.l2_fallback_used) {
@@ -848,230 +1905,321 @@ public:
 /**
  * Zero-dependency deterministic JSON serializer for ExplainRecord with hard byte cap
  * (anti Log-Amplification DoS).
+ * Uses zero `snprintf` calls, 256-entry LUT JSON/UTF-8 escaping, pre-sized single buffer, and
+ * zero-copy rollback to guarantee valid RFC 8259 UTF-8 JSON <= `max_bytes` on every input.
  */
 class ExplainSerializer final {
 public:
-  [[nodiscard]] static std::string toJson(const ExplainRecord& r,
-                                          size_t max_bytes = 4096) {
+  [[nodiscard]] static std::string toJson(const ExplainRecord& r, size_t max_bytes = 4096) {
+    using namespace explain_detail;
+    if (max_bytes < 2) {
+      return {};
+    }
     if (max_bytes < 64) {
       return "{}";
     }
-    std::string out;
-    out.reserve(std::min<size_t>(max_bytes, 2048));
-    char num[256];
 
-    // Reserve strict header-field caps so adversarial request_id/route_id cannot blow `max_bytes`.
-    const size_t hdr_cap = (max_bytes < 1024) ? 24 : 128;
+    auto buildMinimal = [&]() -> std::string {
+      char mbuf[256];
+      const size_t mcap = std::min<size_t>(max_bytes, sizeof(mbuf));
+      FastJsonWriter mw(mbuf, mcap);
+      mw.writeLit("{\"schema_version\":1,\"decision\":{\"final_action\":");
+      mw.writeJsonKnownSafe(actionName(r.final_action));
+      mw.writeLit(",\"primary_reason_code\":");
+      const size_t reason_end = (mcap > 20) ? (mcap - 19) : 0;
+      mw.writeJsonEscaped(r.primary_reason_code, 96, reason_end, true);
+      mw.writeLit("},\"truncated\":true}");
+      if (mw.overflowed() || mw.size() > max_bytes) {
+        return "{}";
+      }
+      return std::string(mbuf, mw.size());
+    };
 
-    out.append("{\"schema_version\":");
-    explain_detail::appendInt(out, r.schema_version);
-    out.append(",\"snapshot_version\":");
-    explain_detail::appendInt(out, r.engine_snapshot_version);
-    out.append(",\"request_id\":");
-    explain_detail::appendJsonEscaped(out, r.request_id, hdr_cap);
-    out.append(",\"route_id\":");
-    explain_detail::appendJsonEscaped(out, r.route_id, hdr_cap);
-    out.append(",\"protocol\":");
-    explain_detail::appendJsonEscaped(out, r.protocol, 32);
-    out.append(",\"matched_rule_id\":");
-    explain_detail::appendInt(out, r.matched_rule_id);
-    out.append(",\"field\":{\"name\":");
-    explain_detail::appendJsonEscaped(out, r.field_name, hdr_cap);
-    out.append(",\"type\":");
-    explain_detail::appendJsonEscaped(out, explain_detail::fieldTypeName(r.field_type));
-    out.append("},\"decision\":{\"final_action\":");
-    explain_detail::appendJsonEscaped(out, explain_detail::actionName(r.final_action));
-    out.append(",\"tri_route\":");
-    explain_detail::appendJsonEscaped(out, explain_detail::routeName(r.tri_route));
-    out.append(",\"l1_fused_score\":");
-    explain_detail::appendInt(out, r.l1_fused_score);
-    out.append(",\"primary_reason_code\":");
-    explain_detail::appendJsonEscaped(out, r.primary_reason_code);
-    out.append(",\"short_circuited\":");
-    out.append(r.short_circuited ? "true" : "false");
-    out.append(",\"anti_fp_capped\":");
-    out.append(r.anti_fp_capped ? "true" : "false");
-    out.append(",\"l2_escalated\":");
-    out.append(r.l2_escalated ? "true" : "false");
-    out.append(",\"l2_fallback_used\":");
-    out.append(r.l2_fallback_used ? "true" : "false");
-    out.append(",\"budget_exhausted\":");
-    out.append(r.budget_exhausted ? "true" : "false");
-    out.append(",\"redacted\":");
-    out.append(r.redacted ? "true" : "false");
-    std::snprintf(num, sizeof(num), ",\"reason_flags\":\"0x%x\"", r.reason_flags);
-    out.append(num);
+    char stack_buf[4096];
+    std::string heap_buf;
+    char* target_buf = stack_buf;
+    size_t target_cap = max_bytes;
+    if (max_bytes > sizeof(stack_buf)) [[unlikely]] {
+      size_t upper = 2048;
+      for (const auto& s : r.decode_lineage) upper += 128 + s.preview_redacted.size() * 6;
+      for (const auto& sc : r.score_ledger) upper += 96 + sc.detail_code.size() * 6;
+      for (const auto& e : r.evidence) upper += 192 + e.snippet_redacted.size() * 6;
+      upper += (r.evasion_codes.size() + r.redacted_categories.size() +
+                r.remediation_hint_codes.size()) *
+               128;
+      target_cap = std::min<size_t>(max_bytes, std::max<size_t>(upper, sizeof(stack_buf)));
+      heap_buf.resize(target_cap);
+      target_buf = heap_buf.data();
+    }
+
+    FastJsonWriter w(target_buf, target_cap);
+
+    // Strict raw + escaped caps on caller-controlled header fields so hostile control/non-UTF-8
+    // request_id/route_id cannot blow `max_bytes` or trigger unnecessary fallback.
+    const size_t hdr_raw_cap = (max_bytes < 1024) ? 24 : 128;
+    const size_t hdr_out_cap = (max_bytes < 1024) ? 40 : 192;
+
+    w.writeLit("{\"schema_version\":");
+    w.writeInt(r.schema_version);
+    w.writeLit(",\"snapshot_version\":");
+    w.writeInt(r.engine_snapshot_version);
+    w.writeLit(",\"request_id\":");
+    w.writeJsonEscaped(r.request_id, hdr_raw_cap, w.size() + hdr_out_cap, true);
+    w.writeLit(",\"route_id\":");
+    w.writeJsonEscaped(r.route_id, hdr_raw_cap, w.size() + hdr_out_cap, true);
+    w.writeLit(",\"protocol\":");
+    w.writeJsonEscaped(r.protocol, 32, w.size() + 48, true);
+    w.writeLit(",\"matched_rule_id\":");
+    w.writeInt(r.matched_rule_id);
+    w.writeLit(",\"field\":{\"name\":");
+    w.writeJsonEscaped(r.field_name, hdr_raw_cap, w.size() + hdr_out_cap, true);
+    w.writeLit(",\"type\":");
+    w.writeJsonKnownSafe(fieldTypeName(r.field_type));
+    w.writeLit("},\"decision\":{\"final_action\":");
+    w.writeJsonKnownSafe(actionName(r.final_action));
+    w.writeLit(",\"tri_route\":");
+    w.writeJsonKnownSafe(routeName(r.tri_route));
+    w.writeLit(",\"l1_fused_score\":");
+    w.writeInt(r.l1_fused_score);
+    w.writeLit(",\"primary_reason_code\":");
+    w.writeJsonEscaped(r.primary_reason_code, 96, w.size() + 128, true);
+    w.writeLit(",\"short_circuited\":");
+    w.writeBool(r.short_circuited);
+    w.writeLit(",\"anti_fp_capped\":");
+    w.writeBool(r.anti_fp_capped);
+    w.writeLit(",\"l2_escalated\":");
+    w.writeBool(r.l2_escalated);
+    w.writeLit(",\"l2_fallback_used\":");
+    w.writeBool(r.l2_fallback_used);
+    w.writeLit(",\"budget_exhausted\":");
+    w.writeBool(r.budget_exhausted);
+    w.writeLit(",\"redacted\":");
+    w.writeBool(r.redacted);
+    w.writeLit(",\"reason_flags\":\"");
+    w.writeHex32(r.reason_flags);
+    w.writeLit("\",\"canon_flags\":\"");
+    w.writeHex32(r.canonicalize_flags);
+    w.put('"');
 
     // Counterfactuals
-    out.append(",\"counterfactuals\":{\"would_have_blocked_without_anti_fp\":");
-    out.append(r.counterfactuals.would_have_blocked_without_anti_fp ? "true" : "false");
-    out.append(",\"would_have_passed_without_session_boost\":");
-    out.append(r.counterfactuals.would_have_passed_without_session_boost ? "true" : "false");
-    out.append(",\"distance_to_block_threshold\":");
-    explain_detail::appendInt(out, r.counterfactuals.distance_to_block_threshold);
-    out.append("}}");
+    w.writeLit(",\"counterfactuals\":{\"would_have_blocked_without_anti_fp\":");
+    w.writeBool(r.counterfactuals.would_have_blocked_without_anti_fp);
+    w.writeLit(",\"would_have_passed_without_session_boost\":");
+    w.writeBool(r.counterfactuals.would_have_passed_without_session_boost);
+    w.writeLit(",\"distance_to_block_threshold\":");
+    w.writeInt(r.counterfactuals.distance_to_block_threshold);
+    w.writeLit("}}");
 
-    // Fingerprint
-    std::snprintf(num, sizeof(num),
-                  ",\"fingerprint\":{\"raw_bytes\":%u,\"canonical_bytes\":%u,"
-                  "\"entropy_x100\":%u,\"non_ascii_pct\":%u,\"special_pct\":%u,"
-                  "\"hash\":\"%016llx\"}",
-                  r.fingerprint.raw_bytes, r.fingerprint.canonical_bytes,
-                  r.fingerprint.shannon_entropy_x100, r.fingerprint.non_ascii_ratio_pct,
-                  r.fingerprint.special_char_ratio_pct,
-                  static_cast<unsigned long long>(r.fingerprint.fnv1a_64_hash));
-    out.append(num);
+    // Fingerprint (zero snprintf)
+    w.writeLit(",\"fingerprint\":{\"raw_bytes\":");
+    w.writeInt(r.fingerprint.raw_bytes);
+    w.writeLit(",\"canonical_bytes\":");
+    w.writeInt(r.fingerprint.canonical_bytes);
+    w.writeLit(",\"entropy_x100\":");
+    w.writeInt(r.fingerprint.shannon_entropy_x100);
+    w.writeLit(",\"non_ascii_pct\":");
+    w.writeInt(r.fingerprint.non_ascii_ratio_pct);
+    w.writeLit(",\"special_pct\":");
+    w.writeInt(r.fingerprint.special_char_ratio_pct);
+    w.writeLit(",\"hash\":\"");
+    w.writeHex64Fixed16(r.fingerprint.fnv1a_64_hash);
+    w.writeLit("\"}");
 
-    // Cross-matrix (guarded against non-finite NaN/Inf floats so output is ALWAYS valid JSON)
-    const double safe_l2_prob =
-        std::isfinite(r.cross_matrix.l2_malicious_prob)
-            ? std::clamp(static_cast<double>(r.cross_matrix.l2_malicious_prob), 0.0, 1.0)
-            : 0.0;
-    std::snprintf(num, sizeof(num),
-                  ",\"cross_matrix\":{\"rule\":%u,\"ast_conf\":%u,\"ast_tokens\":%u,"
-                  "\"l1_max\":%u,\"l1_sqli\":%u,\"l1_xss\":%u,\"l1_cmdi\":%u,\"l1_lfi\":%u,"
-                  "\"l1_ssti\":%u,\"l1_ssrf\":%u,\"l1_prompt\":%u,\"l1_mcp\":%u,"
-                  "\"l2_called\":%s,\"l2_prob\":%.4f}",
-                  r.cross_matrix.rule_anomaly_score, r.cross_matrix.syntax_confidence,
-                  r.cross_matrix.syntax_tokens_consumed, r.cross_matrix.l1_max_score,
-                  r.cross_matrix.l1_sqli, r.cross_matrix.l1_xss, r.cross_matrix.l1_cmdi,
-                  r.cross_matrix.l1_lfi, r.cross_matrix.l1_ssti, r.cross_matrix.l1_ssrf,
-                  r.cross_matrix.l1_prompt, r.cross_matrix.l1_mcp,
-                  r.cross_matrix.l2_called ? "true" : "false", safe_l2_prob);
-    out.append(num);
+    // Cross-matrix (zero snprintf; guarded against non-finite NaN/Inf floats)
+    w.writeLit(",\"cross_matrix\":{\"rule\":");
+    w.writeInt(r.cross_matrix.rule_anomaly_score);
+    w.writeLit(",\"syntax_lang\":");
+    w.writeJsonKnownSafe(Syntax::langName(r.cross_matrix.syntax_lang));
+    w.writeLit(",\"syntax_context\":");
+    w.writeJsonKnownSafe(Syntax::contextName(r.cross_matrix.syntax_context));
+    w.writeLit(",\"ast_conf\":");
+    w.writeInt(r.cross_matrix.syntax_confidence);
+    w.writeLit(",\"ast_tokens\":");
+    w.writeInt(r.cross_matrix.syntax_tokens_consumed);
+    w.writeLit(",\"l1_top\":");
+    w.writeJsonKnownSafe(threatCategoryName(r.cross_matrix.l1_top_category));
+    w.writeLit(",\"l1_max\":");
+    w.writeInt(r.cross_matrix.l1_max_score);
+    w.writeLit(",\"l1_sqli\":");
+    w.writeInt(r.cross_matrix.l1_sqli);
+    w.writeLit(",\"l1_xss\":");
+    w.writeInt(r.cross_matrix.l1_xss);
+    w.writeLit(",\"l1_cmdi\":");
+    w.writeInt(r.cross_matrix.l1_cmdi);
+    w.writeLit(",\"l1_lfi\":");
+    w.writeInt(r.cross_matrix.l1_lfi);
+    w.writeLit(",\"l1_ssti\":");
+    w.writeInt(r.cross_matrix.l1_ssti);
+    w.writeLit(",\"l1_ssrf\":");
+    w.writeInt(r.cross_matrix.l1_ssrf);
+    w.writeLit(",\"l1_prompt\":");
+    w.writeInt(r.cross_matrix.l1_prompt);
+    w.writeLit(",\"l1_mcp\":");
+    w.writeInt(r.cross_matrix.l1_mcp);
+    w.writeLit(",\"l2_called\":");
+    w.writeBool(r.cross_matrix.l2_called);
+    w.writeLit(",\"l2_prob\":");
+    w.writeFixed4Clamped01(r.cross_matrix.l2_malicious_prob);
+    w.put('}');
 
     // Session snapshot
-    std::snprintf(num, sizeof(num),
-                  ",\"session_snapshot\":{\"probing_60s\":%u,\"error_oracle\":%u,"
-                  "\"id_enum_vel\":%u}",
-                  r.session_snapshot.probing_events_60s, r.session_snapshot.error_oracle_count,
-                  r.session_snapshot.id_enum_velocity);
-    out.append(num);
+    w.writeLit(",\"session_snapshot\":{\"probing_60s\":");
+    w.writeInt(r.session_snapshot.probing_events_60s);
+    w.writeLit(",\"error_oracle\":");
+    w.writeInt(r.session_snapshot.error_oracle_count);
+    w.writeLit(",\"id_enum_vel\":");
+    w.writeInt(r.session_snapshot.id_enum_velocity);
+    w.put('}');
 
-    // Exact reserved bytes needed to close all remaining empty arrays + eval_us + '}'
-    constexpr size_t kTailSkeletonReserve = 160;
-    if (out.size() + kTailSkeletonReserve > max_bytes) {
-      // Minimal valid JSON fallback when caller supplies a tiny `max_bytes`
-      std::string minimal;
-      minimal.reserve(std::min<size_t>(max_bytes, 256));
-      minimal.append("{\"schema_version\":1,\"decision\":{\"final_action\":");
-      explain_detail::appendJsonEscaped(minimal, explain_detail::actionName(r.final_action));
-      minimal.append(",\"primary_reason_code\":");
-      explain_detail::appendJsonEscaped(minimal, r.primary_reason_code);
-      minimal.append("},\"truncated\":true}");
-      return (minimal.size() <= max_bytes) ? minimal : std::string("{}");
+    // Exact per-section tail skeleton reserves (each strictly >= worst-case closing bytes).
+    // Worst-case empty tail after session_snapshot is 129 bytes; reserve 144 for safety margin.
+    constexpr size_t kReserveAfterHeader = 144;
+    constexpr size_t kReserveAfterLineage = 120;
+    constexpr size_t kReserveAfterLedger = 100;
+    constexpr size_t kReserveAfterEvidence = 84;
+    constexpr size_t kReserveAfterEvasion = 64;
+    constexpr size_t kReserveAfterRedacted = 40;
+    constexpr size_t kReserveAfterHints = 28;
+
+    if (w.overflowed() || w.size() + kReserveAfterHeader > max_bytes) [[unlikely]] {
+      return buildMinimal();
     }
 
-    std::string item;
-    item.reserve(384);
-
-    // Decode lineage (item-buffered so even 6x \u00xx JSON escaping NEVER exceeds max_bytes!)
-    out.append(",\"decode_lineage\":[");
+    // Decode lineage (direct stack write + O(1) pointer rollback on tight budget)
+    w.writeLit(",\"decode_lineage\":[");
+    const size_t lineage_lim = (max_bytes > kReserveAfterLineage) ? (max_bytes - kReserveAfterLineage) : 0;
     for (size_t i = 0; i < r.decode_lineage.size(); ++i) {
-      item.clear();
-      if (i > 0) item.push_back(',');
+      char* const cp = w.checkpoint();
+      if (i > 0) w.put(',');
       const auto& s = r.decode_lineage[i];
-      item.append("{\"layer\":");
-      explain_detail::appendInt(item, s.layer);
-      item.append(",\"transform\":");
-      explain_detail::appendJsonEscaped(item, s.transform_name);
-      item.append(",\"in_len\":");
-      explain_detail::appendInt(item, s.input_len);
-      item.append(",\"out_len\":");
-      explain_detail::appendInt(item, s.output_len);
-      item.append(",\"preview\":");
-      explain_detail::appendJsonEscaped(item, s.preview_redacted);
-      item.push_back('}');
-      if (out.size() + item.size() + kTailSkeletonReserve > max_bytes) break;
-      out.append(item);
+      w.writeLit("{\"layer\":");
+      w.writeInt(s.layer);
+      w.writeLit(",\"transform\":");
+      w.writeJsonEscaped(s.transform_name, 64, lineage_lim, false);
+      w.writeLit(",\"in_len\":");
+      w.writeInt(s.input_len);
+      w.writeLit(",\"out_len\":");
+      w.writeInt(s.output_len);
+      w.writeLit(",\"flags\":");
+      w.writeInt(s.flags);
+      w.writeLit(",\"preview\":");
+      w.writeJsonEscaped(s.preview_redacted, std::string_view::npos, lineage_lim, false);
+      w.put('}');
+      if (w.overflowed() || w.size() + kReserveAfterLineage > max_bytes) [[unlikely]] {
+        w.rollback(cp);
+        break;
+      }
     }
-    out.push_back(']');
+    w.put(']');
 
     // Score ledger
-    out.append(",\"score_ledger\":[");
+    w.writeLit(",\"score_ledger\":[");
+    const size_t ledger_lim = (max_bytes > kReserveAfterLedger) ? (max_bytes - kReserveAfterLedger) : 0;
     for (size_t i = 0; i < r.score_ledger.size(); ++i) {
-      item.clear();
-      if (i > 0) item.push_back(',');
+      char* const cp = w.checkpoint();
+      if (i > 0) w.put(',');
       const auto& sc = r.score_ledger[i];
-      item.append("{\"source\":");
-      explain_detail::appendJsonEscaped(item, explain_detail::ledgerSourceName(sc.source));
-      item.append(",\"raw\":");
-      explain_detail::appendInt(item, sc.raw_score);
-      item.append(",\"delta\":");
-      explain_detail::appendInt(item, sc.weighted_delta);
-      item.append(",\"code\":");
-      explain_detail::appendJsonEscaped(item, sc.detail_code);
-      item.push_back('}');
-      if (out.size() + item.size() + kTailSkeletonReserve > max_bytes) break;
-      out.append(item);
+      w.writeLit("{\"source\":");
+      w.writeJsonKnownSafe(ledgerSourceName(sc.source));
+      w.writeLit(",\"raw\":");
+      w.writeInt(sc.raw_score);
+      w.writeLit(",\"delta\":");
+      w.writeInt(sc.weighted_delta);
+      w.writeLit(",\"code\":");
+      w.writeJsonEscaped(sc.detail_code, 96, ledger_lim, false);
+      w.put('}');
+      if (w.overflowed() || w.size() + kReserveAfterLedger > max_bytes) [[unlikely]] {
+        w.rollback(cp);
+        break;
+      }
     }
-    out.push_back(']');
+    w.put(']');
 
     // Evidence atoms
-    out.append(",\"evidence\":[");
+    w.writeLit(",\"evidence\":[");
+    const size_t evidence_lim = (max_bytes > kReserveAfterEvidence) ? (max_bytes - kReserveAfterEvidence) : 0;
     for (size_t i = 0; i < r.evidence.size(); ++i) {
-      item.clear();
-      if (i > 0) item.push_back(',');
+      char* const cp = w.checkpoint();
+      if (i > 0) w.put(',');
       const auto& e = r.evidence[i];
-      item.append("{\"source\":");
-      explain_detail::appendJsonEscaped(item, explain_detail::ledgerSourceName(e.source));
-      item.append(",\"rule_id\":");
-      explain_detail::appendInt(item, e.rule_id);
-      item.append(",\"signal_code\":");
-      explain_detail::appendJsonEscaped(item, e.signal_code);
-      item.append(",\"offset\":");
-      explain_detail::appendInt(item, e.canonical_offset);
-      item.append(",\"length\":");
-      explain_detail::appendInt(item, e.canonical_length);
-      item.append(",\"snippet\":");
-      explain_detail::appendJsonEscaped(item, e.snippet_redacted);
-      item.append(",\"cwe\":");
-      explain_detail::appendInt(item, e.taxonomy.cwe_id);
-      item.append(",\"owasp\":");
-      explain_detail::appendJsonEscaped(item, e.taxonomy.owasp_code);
-      item.append(",\"mitre\":");
-      explain_detail::appendJsonEscaped(item, e.taxonomy.mitre_tid);
-      item.push_back('}');
-      if (out.size() + item.size() + kTailSkeletonReserve > max_bytes) break;
-      out.append(item);
+      w.writeLit("{\"source\":");
+      w.writeJsonKnownSafe(ledgerSourceName(e.source));
+      w.writeLit(",\"rule_id\":");
+      w.writeInt(e.rule_id);
+      w.writeLit(",\"signal_code\":");
+      w.writeJsonEscaped(e.signal_code, 96, evidence_lim, false);
+      w.writeLit(",\"offset\":");
+      w.writeInt(e.canonical_offset);
+      w.writeLit(",\"length\":");
+      w.writeInt(e.canonical_length);
+      w.writeLit(",\"snippet\":");
+      w.writeJsonEscaped(e.snippet_redacted, std::string_view::npos, evidence_lim, false);
+      w.writeLit(",\"cwe\":");
+      w.writeInt(e.taxonomy.cwe_id);
+      w.writeLit(",\"owasp\":");
+      w.writeJsonEscaped(e.taxonomy.owasp_code, 32, evidence_lim, false);
+      w.writeLit(",\"mitre\":");
+      w.writeJsonEscaped(e.taxonomy.mitre_tid, 32, evidence_lim, false);
+      w.put('}');
+      if (w.overflowed() || w.size() + kReserveAfterEvidence > max_bytes) [[unlikely]] {
+        w.rollback(cp);
+        break;
+      }
     }
-    out.push_back(']');
+    w.put(']');
 
     // Evasion codes
-    out.append(",\"evasion_codes\":[");
+    w.writeLit(",\"evasion_codes\":[");
+    const size_t evasion_lim = (max_bytes > kReserveAfterEvasion) ? (max_bytes - kReserveAfterEvasion) : 0;
     for (size_t i = 0; i < r.evasion_codes.size(); ++i) {
-      item.clear();
-      if (i > 0) item.push_back(',');
-      explain_detail::appendJsonEscaped(item, r.evasion_codes[i]);
-      if (out.size() + item.size() + 96 > max_bytes) break;
-      out.append(item);
+      char* const cp = w.checkpoint();
+      if (i > 0) w.put(',');
+      w.writeJsonEscaped(r.evasion_codes[i], 96, evasion_lim, false);
+      if (w.overflowed() || w.size() + kReserveAfterEvasion > max_bytes) [[unlikely]] {
+        w.rollback(cp);
+        break;
+      }
     }
-    out.push_back(']');
+    w.put(']');
 
     // Redacted categories
-    out.append(",\"redacted_categories\":[");
+    w.writeLit(",\"redacted_categories\":[");
+    const size_t red_lim = (max_bytes > kReserveAfterRedacted) ? (max_bytes - kReserveAfterRedacted) : 0;
     for (size_t i = 0; i < r.redacted_categories.size(); ++i) {
-      item.clear();
-      if (i > 0) item.push_back(',');
-      explain_detail::appendJsonEscaped(item, r.redacted_categories[i]);
-      if (out.size() + item.size() + 64 > max_bytes) break;
-      out.append(item);
+      char* const cp = w.checkpoint();
+      if (i > 0) w.put(',');
+      w.writeJsonEscaped(r.redacted_categories[i], 64, red_lim, false);
+      if (w.overflowed() || w.size() + kReserveAfterRedacted > max_bytes) [[unlikely]] {
+        w.rollback(cp);
+        break;
+      }
     }
-    out.push_back(']');
+    w.put(']');
 
     // Remediation hints
-    out.append(",\"hints\":[");
+    w.writeLit(",\"hints\":[");
+    const size_t hints_lim = (max_bytes > kReserveAfterHints) ? (max_bytes - kReserveAfterHints) : 0;
     for (size_t i = 0; i < r.remediation_hint_codes.size(); ++i) {
-      item.clear();
-      if (i > 0) item.push_back(',');
-      explain_detail::appendJsonEscaped(item, r.remediation_hint_codes[i]);
-      if (out.size() + item.size() + 32 > max_bytes) break;
-      out.append(item);
+      char* const cp = w.checkpoint();
+      if (i > 0) w.put(',');
+      w.writeJsonEscaped(r.remediation_hint_codes[i], 96, hints_lim, false);
+      if (w.overflowed() || w.size() + kReserveAfterHints > max_bytes) [[unlikely]] {
+        w.rollback(cp);
+        break;
+      }
     }
-    out.append("],\"eval_us\":");
-    explain_detail::appendInt(out, r.total_eval_us);
-    out.push_back('}');
-    return out;
+    w.writeLit("],\"eval_us\":");
+    w.writeInt(r.total_eval_us);
+    w.put('}');
+
+    if (w.overflowed() || w.size() > max_bytes) [[unlikely]] {
+      return buildMinimal();
+    }
+    if (!heap_buf.empty()) [[unlikely]] {
+      heap_buf.resize(w.size());
+      return heap_buf;
+    }
+    return std::string(stack_buf, w.size());
   }
 };
 

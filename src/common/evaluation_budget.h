@@ -229,8 +229,11 @@ public:
       return false;
     }
 
-    steps_consumed_ = saturatingAdd(steps_consumed_, steps);
-    if (config_.max_steps > 0 && steps_consumed_ > config_.max_steps) [[unlikely]] {
+    const bool step_overflow = (steps > std::numeric_limits<uint64_t>::max() - steps_consumed_);
+    steps_consumed_ =
+        step_overflow ? std::numeric_limits<uint64_t>::max() : (steps_consumed_ + steps);
+    if (config_.max_steps > 0 && (step_overflow || steps_consumed_ > config_.max_steps))
+        [[unlikely]] {
       trip(BudgetTripReason::StepLimit, phase);
       return false;
     }
@@ -266,7 +269,7 @@ public:
     if (tripped_) [[unlikely]] {
       return false;
     }
-    ++pending_steps;
+    pending_steps = saturatingAdd(pending_steps, 1);
     if (pending_steps >= static_cast<uint64_t>(config_.effectiveCheckInterval())) [[unlikely]] {
       const uint64_t batch = pending_steps;
       pending_steps = 0;
@@ -299,8 +302,11 @@ public:
       return false;
     }
 
-    steps_consumed_ = saturatingAdd(steps_consumed_, steps);
-    if (config_.max_steps > 0 && steps_consumed_ > config_.max_steps) [[unlikely]] {
+    const bool step_overflow = (steps > std::numeric_limits<uint64_t>::max() - steps_consumed_);
+    steps_consumed_ =
+        step_overflow ? std::numeric_limits<uint64_t>::max() : (steps_consumed_ + steps);
+    if (config_.max_steps > 0 && (step_overflow || steps_consumed_ > config_.max_steps))
+        [[unlikely]] {
       trip(BudgetTripReason::StepLimit, phase);
       return false;
     }
@@ -341,13 +347,9 @@ public:
       return true;
     }
 
-    if (now > start_time_) {
-      const auto elapsed =
-          std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time_).count();
-      if (elapsed >= 0 && static_cast<uint64_t>(elapsed) >= config_.max_duration_ns) [[unlikely]] {
-        trip(BudgetTripReason::TimeLimit, phase);
-        return false;
-      }
+    if (safeElapsedNs(start_time_, now) >= config_.max_duration_ns) [[unlikely]] {
+      trip(BudgetTripReason::TimeLimit, phase);
+      return false;
     }
     return true;
   }
@@ -382,15 +384,35 @@ public:
     return steps_consumed_ >= config_.max_steps ? 0 : (config_.max_steps - steps_consumed_);
   }
   [[nodiscard]] uint64_t elapsedNs(TimePoint now = Clock::now()) const noexcept {
-    if (!started_ || now <= start_time_) {
+    if (!started_) {
       return 0;
     }
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(now - start_time_).count());
+    return safeElapsedNs(start_time_, now);
   }
   [[nodiscard]] const EvaluationBudgetConfig& config() const noexcept { return config_; }
 
 private:
+  /**
+   * Overflow-free and clock-regression-safe elapsed nanosecond delta.
+   * Returns 0 if `now <= start`, and computes `(now - start)` via unsigned epoch-count arithmetic
+   * so extreme TimePoints (e.g., TimePoint::min() / TimePoint::max()) never trigger signed
+   * int64_t overflow UB.
+   */
+  [[nodiscard]] static uint64_t safeElapsedNs(TimePoint start, TimePoint now) noexcept {
+    if (now <= start) {
+      return 0;
+    }
+    using Rep = std::chrono::nanoseconds::rep;
+    const Rep s_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count();
+    const Rep n_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    if (n_ns <= s_ns) {
+      return 0;
+    }
+    return static_cast<uint64_t>(n_ns) - static_cast<uint64_t>(s_ns);
+  }
+
   static uint64_t saturatingAdd(uint64_t a, uint64_t b) noexcept {
     if (a > std::numeric_limits<uint64_t>::max() - b) {
       return std::numeric_limits<uint64_t>::max();

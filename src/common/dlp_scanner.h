@@ -22,12 +22,17 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#if defined(__SSE2__) && !defined(WGE_FORCE_SWAR_FOR_TEST)
+#include <emmintrin.h>
+#endif
 
 #include "redaction.h"
 #include "syntax/syntax_types.h"
@@ -204,22 +209,13 @@ public:
       res.truncated = true;
     }
 
-    // Single-pass 256-bit byte-presence summary for O(1) trigger gating of all 10 detectors.
-    std::array<uint64_t, 4> bmask{};
-    for (char c : input) {
-      const unsigned char u = static_cast<unsigned char>(c);
-      bmask[u >> 6] |= (1ULL << (u & 63u));
-    }
-    auto hasChar = [&](unsigned char u) noexcept -> bool {
-      return (bmask[u >> 6] & (1ULL << (u & 63u))) != 0;
-    };
-    const bool has_digit = ((bmask[0] & (((1ULL << 10) - 1ULL) << '0')) != 0);
+    const uint32_t en = cfg.enabled_categories;
+    const char* const p = input.data();
+    const size_t n = input.size();
 
-    bool stopped = false;
     auto emit = [&](DlpCategory cat, size_t s, size_t e, uint8_t conf, bool csum) -> bool {
       if (res.findings.size() >= cfg.max_findings) {
         res.truncated = true;
-        stopped = true;
         return false;
       }
       res.categories_mask |= cat;
@@ -227,115 +223,118 @@ public:
       return true;
     };
 
-    const uint32_t en = cfg.enabled_categories;
+    const uint16_t anchor_mask = buildAnchorMask(en);
+    ScanState st{};
+    size_t i = 0;
 
-    // 1. PEM Private Keys (handles both complete and truncated PEM blocks up to 4096B)
-    if ((en & kDlpPrivateKeyPem) != 0 && hasChar('-') && hasChar('B')) {
-      size_t pos = 0;
-      while ((pos = input.find("-----BEGIN ", pos)) != std::string_view::npos) {
-        const size_t hdr_end = input.find("PRIVATE KEY-----", pos);
-        if (hdr_end != std::string_view::npos && (hdr_end - pos) <= 48) {
-          size_t block_end = input.find("PRIVATE KEY-----", hdr_end + 16);
-          if (block_end != std::string_view::npos) {
-            block_end += 16;
-          } else {
-            // Truncated PEM without END marker: redact the full Base64 key body up to 4096B
-            // (stopping only at blank line or non-PEM delimiter like JSON quote/brace).
-            const size_t cap = std::min(input.size(), hdr_end + 16 + 4096);
-            size_t p = hdr_end + 16;
-            while (p < cap) {
-              const char c = input[p];
-              if (Syntax::detail::isAsciiAlnum(c) || c == '+' || c == '/' || c == '=' ||
-                  c == '-' || c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-                if (c == '\n' && p + 1 < cap && (input[p + 1] == '\n' || input[p + 1] == '\r')) {
-                  break;
-                }
-                ++p;
-              } else {
-                break;
-              }
+#if defined(__SSE2__) && !defined(WGE_FORCE_SWAR_FOR_TEST)
+    if (n >= 16) {
+      const __m128i v_dash = _mm_set1_epi8('-');
+      const __m128i v_und = _mm_set1_epi8('_');
+      const __m128i v_eq = _mm_set1_epi8('=');
+      const __m128i v_col = _mm_set1_epi8(':');
+      const __m128i v_at = _mm_set1_epi8('@');
+      const __m128i v_A = _mm_set1_epi8('A');
+      const __m128i v_L = _mm_set1_epi8('L');
+      const __m128i v_J = _mm_set1_epi8('J');
+      const __m128i v_dsub = _mm_set1_epi8(static_cast<char>('1' - 128));
+      const __m128i v_dcmp = _mm_set1_epi8(static_cast<char>(8 - 128));
+
+      if ((en & kDlpAllMask) == kDlpAllMask) [[likely]] {
+        for (; i + 16 <= n; i += 16) {
+          const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+          const __m128i m1 = _mm_or_si128(
+              _mm_or_si128(_mm_cmpeq_epi8(v, v_dash), _mm_cmpeq_epi8(v, v_und)),
+              _mm_or_si128(_mm_cmpeq_epi8(v, v_eq), _mm_cmpeq_epi8(v, v_col)));
+          const __m128i m2 = _mm_or_si128(
+              _mm_or_si128(_mm_cmpeq_epi8(v, v_at), _mm_cmpeq_epi8(v, v_A)),
+              _mm_or_si128(_mm_cmpeq_epi8(v, v_L), _mm_cmpeq_epi8(v, v_J)));
+          const __m128i md = _mm_cmplt_epi8(_mm_sub_epi8(v, v_dsub), v_dcmp);
+          int mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m1, m2), md));
+          while (mask != 0) {
+            const int bit = std::countr_zero(static_cast<unsigned>(mask));
+            mask &= (mask - 1);
+            if (!maybeHandleAnchor(input, i + static_cast<size_t>(bit), en, st, emit)) {
+              return res;
             }
-            block_end = std::max(p, std::min(input.size(), hdr_end + 16));
-          }
-          if (!emit(kDlpPrivateKeyPem, pos, block_end, 100, false)) return res;
-          pos = block_end;
-        } else {
-          pos += 11;
-        }
-      }
-    }
-
-    // 2. AWS Access Keys (AKIA / ASIA + 16 uppercase alnum)
-    if (!stopped && (en & kDlpAwsKey) != 0 && hasChar('A')) {
-      if (hasChar('K')) scanPrefixedKey(input, "AKIA", 16, 16, true, kDlpAwsKey, emit);
-      if (!stopped && hasChar('S')) scanPrefixedKey(input, "ASIA", 16, 16, true, kDlpAwsKey, emit);
-    }
-
-    // 3. Alibaba Cloud Access Keys (LTAI + 12..24 alnum)
-    if (!stopped && (en & kDlpAlibabaKey) != 0 && hasChar('L') && hasChar('T')) {
-      scanPrefixedKey(input, "LTAI", 12, 24, false, kDlpAlibabaKey, emit);
-    }
-
-    // 4. API Secret Keys (sk-, ghp_, gho_, github_pat_, xoxb-/xoxp-, AIza)
-    if (!stopped && (en & kDlpApiSecretKey) != 0) {
-      if (hasChar('s') && hasChar('-')) {
-        scanPrefixedKey(input, "sk-", 16, 128, false, kDlpApiSecretKey, emit);
-      }
-      if (!stopped && hasChar('g') && hasChar('_')) {
-        scanPrefixedKey(input, "ghp_", 32, 64, false, kDlpApiSecretKey, emit);
-        if (!stopped) scanPrefixedKey(input, "gho_", 32, 64, false, kDlpApiSecretKey, emit);
-        if (!stopped) scanPrefixedKey(input, "github_pat_", 24, 128, false, kDlpApiSecretKey, emit);
-      }
-      if (!stopped && hasChar('x') && hasChar('-')) {
-        scanPrefixedKey(input, "xoxb-", 20, 128, false, kDlpApiSecretKey, emit);
-        if (!stopped) scanPrefixedKey(input, "xoxp-", 20, 128, false, kDlpApiSecretKey, emit);
-      }
-      if (!stopped && hasChar('A') && hasChar('I')) {
-        scanPrefixedKey(input, "AIza", 35, 35, false, kDlpApiSecretKey, emit);
-      }
-    }
-
-    // 5. JWT Tokens (eyJ... . eyJ... . ...)
-    if (!stopped && (en & kDlpJwtToken) != 0 && hasChar('e') && hasChar('y') && hasChar('J') &&
-        hasChar('.')) {
-      for (size_t pos = 0; (pos = input.find("eyJ", pos)) != std::string_view::npos;) {
-        size_t end = pos;
-        int dots = 0;
-        while (end < input.size()) {
-          const char c = input[end];
-          if (Syntax::detail::isAsciiAlnum(c) || c == '-' || c == '_') {
-            ++end;
-          } else if (c == '.') {
-            ++dots;
-            ++end;
-          } else {
-            break;
           }
         }
-        if (dots == 2 && (end - pos) >= 24) {
-          if (!emit(kDlpJwtToken, pos, end, 98, false)) return res;
-          pos = end;
-        } else {
-          pos += 3;
+      } else {
+        const __m128i e_dash = _mm_set1_epi8((anchor_mask & kAncDash) ? -1 : 0);
+        const __m128i e_und = _mm_set1_epi8((anchor_mask & kAncUnder) ? -1 : 0);
+        const __m128i e_eq = _mm_set1_epi8((anchor_mask & kAncEq) ? -1 : 0);
+        const __m128i e_col = _mm_set1_epi8((anchor_mask & kAncColon) ? -1 : 0);
+        const __m128i e_at = _mm_set1_epi8((anchor_mask & kAncAt) ? -1 : 0);
+        const __m128i e_A = _mm_set1_epi8((anchor_mask & kAncA) ? -1 : 0);
+        const __m128i e_L = _mm_set1_epi8((anchor_mask & kAncL) ? -1 : 0);
+        const __m128i e_J = _mm_set1_epi8((anchor_mask & kAncJ) ? -1 : 0);
+        const __m128i e_dig = _mm_set1_epi8((anchor_mask & kAncDigit) ? -1 : 0);
+
+        for (; i + 16 <= n; i += 16) {
+          const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+          const __m128i m1 = _mm_or_si128(
+              _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_dash), e_dash),
+                           _mm_and_si128(_mm_cmpeq_epi8(v, v_und), e_und)),
+              _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_eq), e_eq),
+                           _mm_and_si128(_mm_cmpeq_epi8(v, v_col), e_col)));
+          const __m128i m2 = _mm_or_si128(
+              _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_at), e_at),
+                           _mm_and_si128(_mm_cmpeq_epi8(v, v_A), e_A)),
+              _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_L), e_L),
+                           _mm_and_si128(_mm_cmpeq_epi8(v, v_J), e_J)));
+          const __m128i md = _mm_and_si128(_mm_cmplt_epi8(_mm_sub_epi8(v, v_dsub), v_dcmp), e_dig);
+          int mask = _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m1, m2), md));
+          while (mask != 0) {
+            const int bit = std::countr_zero(static_cast<unsigned>(mask));
+            mask &= (mask - 1);
+            if (!maybeHandleAnchor(input, i + static_cast<size_t>(bit), en, st, emit)) {
+              return res;
+            }
+          }
         }
       }
     }
-
-    // 6. Secret Assignments (`password=`, `passwd=`, `secret=`, `api_key=`, `access_token=`,
-    //    and JSON `"password":"..."`, `"secret":"..."`, `"api_key":"..."`)
-    if (!stopped && (en & kDlpSecretAssignment) != 0 &&
-        (hasChar('=') || (hasChar('"') && hasChar(':')))) {
-      scanSecretAssignments(input, hasChar('='), hasChar('"') && hasChar(':'), emit);
+#else
+    auto hasZeroByte = [](uint64_t x) noexcept -> uint64_t {
+      return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+    };
+    for (; i + 8 <= n; i += 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, sizeof(w));
+      uint64_t hit = 0;
+      if (anchor_mask & kAncDash) hit |= hasZeroByte(w ^ 0x2D2D2D2D2D2D2D2DULL);
+      if (anchor_mask & kAncUnder) hit |= hasZeroByte(w ^ 0x5F5F5F5F5F5F5F5FULL);
+      if (anchor_mask & kAncEq) hit |= hasZeroByte(w ^ 0x3D3D3D3D3D3D3D3DULL);
+      if (anchor_mask & kAncColon) hit |= hasZeroByte(w ^ 0x3A3A3A3A3A3A3A3AULL);
+      if (anchor_mask & kAncAt) hit |= hasZeroByte(w ^ 0x4040404040404040ULL);
+      if (anchor_mask & kAncA) hit |= hasZeroByte(w ^ 0x4141414141414141ULL);
+      if (anchor_mask & kAncL) hit |= hasZeroByte(w ^ 0x4C4C4C4C4C4C4C4CULL);
+      if (anchor_mask & kAncJ) hit |= hasZeroByte(w ^ 0x4A4A4A4A4A4A4A4AULL);
+      if (anchor_mask & kAncDigit) {
+        // Detect any byte in ['1', '8']: (b - '1') < 8 without borrowing across lanes.
+        const uint64_t hi_clear = ~w & 0x8080808080808080ULL;
+        const uint64_t ge1 = ((w & 0x7F7F7F7F7F7F7F7FULL) + 0x4F4F4F4F4F4F4F4FULL); // >= '1' sets bit 7
+        const uint64_t lt9 = ((w & 0x7F7F7F7F7F7F7F7FULL) + 0x4747474747474747ULL); // >= '9' sets bit 7
+        hit |= hi_clear & ge1 & ~lt9;
+      }
+      if (hit != 0) {
+        for (size_t k = 0; k < 8; ++k) {
+          if ((kAnchorLut[static_cast<uint8_t>(p[i + k])] & anchor_mask) != 0) {
+            if (!maybeHandleAnchor(input, i + k, en, st, emit)) {
+              return res;
+            }
+          }
+        }
+      }
     }
+#endif
 
-    // 7. Numeric PII & Payment Cards (China 18-digit ID, Luhn Credit Card, China 11-digit Mobile)
-    if (!stopped && has_digit && (en & (kDlpCnIdCard | kDlpCreditCard | kDlpCnMobile)) != 0) {
-      scanNumericPii(input, en, emit);
-    }
-
-    // 8. Email Addresses
-    if (!stopped && (en & kDlpEmail) != 0 && hasChar('@') && hasChar('.')) {
-      scanEmails(input, emit);
+    for (; i < n; ++i) {
+      if ((kAnchorLut[static_cast<uint8_t>(p[i])] & anchor_mask) != 0) {
+        if (!maybeHandleAnchor(input, i, en, st, emit)) {
+          return res;
+        }
+      }
     }
 
     return res;
@@ -389,45 +388,147 @@ public:
   }
 
 private:
-  [[nodiscard]] static bool isBoundaryBefore(std::string_view s, size_t pos) noexcept {
-    if (pos == 0) return true;
-    const char c = s[pos - 1];
-    return !Syntax::detail::isAsciiAlnum(c) && c != '_';
+  static constexpr uint16_t kAncDash = 1u << 0;
+  static constexpr uint16_t kAncUnder = 1u << 1;
+  static constexpr uint16_t kAncEq = 1u << 2;
+  static constexpr uint16_t kAncColon = 1u << 3;
+  static constexpr uint16_t kAncAt = 1u << 4;
+  static constexpr uint16_t kAncA = 1u << 5;
+  static constexpr uint16_t kAncL = 1u << 6;
+  static constexpr uint16_t kAncJ = 1u << 7;
+  static constexpr uint16_t kAncDigit = 1u << 8;
+
+  static constexpr uint8_t kCcDigit = 1u << 0;
+  static constexpr uint8_t kCcUpper = 1u << 1;
+  static constexpr uint8_t kCcLower = 1u << 2;
+  static constexpr uint8_t kCcAlnum = kCcDigit | kCcUpper | kCcLower;
+  static constexpr uint8_t kCcIdent = kCcAlnum | (1u << 3);     // + '_'
+  static constexpr uint8_t kCcKeyTail = kCcIdent | (1u << 4);   // + '-' (also Base64URL)
+  static constexpr uint8_t kCcSpace = 1u << 5;
+  static constexpr uint8_t kCcEmailLoc = 1u << 6;
+  static constexpr uint8_t kCcSecStop = 1u << 7;
+
+  static constexpr std::array<uint16_t, 256> kAnchorLut = []() constexpr {
+    std::array<uint16_t, 256> t{};
+    t[static_cast<uint8_t>('-')] = kAncDash;
+    t[static_cast<uint8_t>('_')] = kAncUnder;
+    t[static_cast<uint8_t>('=')] = kAncEq;
+    t[static_cast<uint8_t>(':')] = kAncColon;
+    t[static_cast<uint8_t>('@')] = kAncAt;
+    t[static_cast<uint8_t>('A')] = kAncA;
+    t[static_cast<uint8_t>('L')] = kAncL;
+    t[static_cast<uint8_t>('J')] = kAncJ;
+    for (int c = '1'; c <= '8'; ++c) {
+      t[static_cast<size_t>(c)] = kAncDigit;
+    }
+    return t;
+  }();
+
+  static constexpr std::array<uint8_t, 256> kCharClass = []() constexpr {
+    std::array<uint8_t, 256> t{};
+    for (int c = '0'; c <= '9'; ++c) t[c] |= kCcDigit | kCcEmailLoc;
+    for (int c = 'A'; c <= 'Z'; ++c) t[c] |= kCcUpper | kCcEmailLoc;
+    for (int c = 'a'; c <= 'z'; ++c) t[c] |= kCcLower | kCcEmailLoc;
+    t[static_cast<uint8_t>('_')] |= (1u << 3) | kCcEmailLoc;
+    t[static_cast<uint8_t>('-')] |= (1u << 4) | kCcEmailLoc;
+    t[static_cast<uint8_t>('.')] |= kCcEmailLoc;
+    t[static_cast<uint8_t>('%')] |= kCcEmailLoc;
+    t[static_cast<uint8_t>('+')] |= kCcEmailLoc;
+    t[static_cast<uint8_t>(' ')] |= kCcSpace | kCcSecStop;
+    t[static_cast<uint8_t>('\t')] |= kCcSpace;
+    t[static_cast<uint8_t>('\n')] |= kCcSpace | kCcSecStop;
+    t[static_cast<uint8_t>('\r')] |= kCcSpace | kCcSecStop;
+    t[static_cast<uint8_t>('\f')] |= kCcSpace;
+    t[static_cast<uint8_t>('\v')] |= kCcSpace;
+    t[static_cast<uint8_t>('&')] |= kCcSecStop;
+    t[static_cast<uint8_t>('"')] |= kCcSecStop;
+    t[static_cast<uint8_t>('\'')] |= kCcSecStop;
+    t[static_cast<uint8_t>(';')] |= kCcSecStop;
+    return t;
+  }();
+
+  struct ScanState {
+    size_t pem_skip{0};
+    size_t aws_akia_skip{0};
+    size_t aws_asia_skip{0};
+    size_t ali_skip{0};
+    size_t api_sk_skip{0};
+    size_t api_ghp_skip{0};
+    size_t api_gho_skip{0};
+    size_t api_ghpat_skip{0};
+    size_t api_xoxb_skip{0};
+    size_t api_xoxp_skip{0};
+    size_t api_aiza_skip{0};
+    size_t jwt_skip{0};
+    size_t sec_eq_skip{0};
+    size_t sec_json_skip{0};
+    size_t num_skip{0};
+    size_t email_skip{0};
+  };
+
+  [[nodiscard]] static constexpr uint16_t buildAnchorMask(uint32_t en) noexcept {
+    uint16_t m = 0;
+    if (en & (kDlpPrivateKeyPem | kDlpApiSecretKey)) m |= kAncDash;
+    if (en & kDlpApiSecretKey) m |= kAncUnder;
+    if (en & kDlpSecretAssignment) m |= kAncEq | kAncColon;
+    if (en & kDlpEmail) m |= kAncAt;
+    if (en & (kDlpAwsKey | kDlpApiSecretKey)) m |= kAncA;
+    if (en & kDlpAlibabaKey) m |= kAncL;
+    if (en & kDlpJwtToken) m |= kAncJ;
+    if (en & (kDlpCnIdCard | kDlpCreditCard | kDlpCnMobile)) m |= kAncDigit;
+    return m;
   }
 
-  [[nodiscard]] static bool isBoundaryAfter(std::string_view s, size_t end) noexcept {
-    if (end >= s.size()) return true;
-    const char c = s[end];
-    return !Syntax::detail::isAsciiAlnum(c) && c != '_';
+  [[nodiscard]] static inline bool isDigitFast(char c) noexcept {
+    return (kCharClass[static_cast<uint8_t>(c)] & kCcDigit) != 0;
+  }
+
+  [[nodiscard]] static inline bool isAlnumFast(char c) noexcept {
+    return (kCharClass[static_cast<uint8_t>(c)] & kCcAlnum) != 0;
+  }
+
+  [[nodiscard]] static inline bool isIdentFast(char c) noexcept {
+    return (kCharClass[static_cast<uint8_t>(c)] & kCcIdent) != 0;
+  }
+
+  [[nodiscard]] static inline bool isSpaceFast(char c) noexcept {
+    return (kCharClass[static_cast<uint8_t>(c)] & kCcSpace) != 0;
+  }
+
+  [[nodiscard]] static inline bool isBoundaryBefore(const char* p, size_t pos) noexcept {
+    return pos == 0 || !isIdentFast(p[pos - 1]);
+  }
+
+  [[nodiscard]] static inline bool isBoundaryAfter(const char* p, size_t n, size_t end) noexcept {
+    return end >= n || !isIdentFast(p[end]);
   }
 
   template <typename EmitFn>
-  static void scanPrefixedKey(std::string_view input, std::string_view prefix, size_t min_tail,
-                              size_t max_tail, bool upper_alnum_only, DlpCategory cat,
-                              EmitFn& emit) {
-    for (size_t pos = 0; (pos = input.find(prefix, pos)) != std::string_view::npos;) {
-      if (!isBoundaryBefore(input, pos)) {
-        pos += prefix.size();
-        continue;
-      }
-      size_t end = pos + prefix.size();
-      while (end < input.size() && (end - pos - prefix.size()) < max_tail) {
-        const char c = input[end];
-        const bool valid =
-            upper_alnum_only
-                ? ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-                : (Syntax::detail::isAsciiAlnum(c) || c == '_' || c == '-');
-        if (!valid) break;
+  static inline bool tryPrefixedKeyAt(const char* p, size_t n, size_t start, size_t prefix_len,
+                                      size_t min_tail, size_t max_tail, bool upper_alnum_only,
+                                      DlpCategory cat, size_t& skip_until, EmitFn& emit) {
+    if (!isBoundaryBefore(p, start)) {
+      skip_until = start + prefix_len;
+      return true;
+    }
+    size_t end = start + prefix_len;
+    const size_t max_end = std::min(n, end + max_tail);
+    if (upper_alnum_only) {
+      while (end < max_end && (kCharClass[static_cast<uint8_t>(p[end])] & (kCcUpper | kCcDigit))) {
         ++end;
       }
-      const size_t tail_len = end - pos - prefix.size();
-      if (tail_len >= min_tail && isBoundaryAfter(input, end)) {
-        if (!emit(cat, pos, end, 98, false)) return;
-        pos = end;
-      } else {
-        pos += prefix.size();
+    } else {
+      while (end < max_end && (kCharClass[static_cast<uint8_t>(p[end])] & kCcKeyTail)) {
+        ++end;
       }
     }
+    const size_t tail_len = end - (start + prefix_len);
+    if (tail_len >= min_tail && isBoundaryAfter(p, n, end)) {
+      skip_until = end;
+      return emit(cat, start, end, 98, false);
+    }
+    skip_until = start + prefix_len;
+    return true;
   }
 
   [[nodiscard]] static bool isSecretKeyName(std::string_view key, bool allow_passwd) noexcept {
@@ -443,91 +544,6 @@ private:
       return Syntax::detail::iequals(key, "access_token");
     default:
       return false;
-    }
-  }
-
-  template <typename EmitFn>
-  static void scanSecretAssignments(std::string_view input, bool has_eq, bool has_json,
-                                    EmitFn& emit) {
-    const char* data = input.data();
-    const size_t n = input.size();
-
-    // Form A: `key=value` anchored on SIMD `std::memchr('=')` (1 pass instead of 5 full scans!)
-    if (has_eq) {
-      size_t pos = 0;
-      while (pos < n) {
-        const void* found = std::memchr(data + pos, '=', n - pos);
-        if (found == nullptr) break;
-        const size_t eq = static_cast<size_t>(static_cast<const char*>(found) - data);
-        size_t ks = eq;
-        const size_t min_ks = (eq > 14) ? (eq - 14) : 0;
-        while (ks > min_ks &&
-               (Syntax::detail::isAsciiAlnum(input[ks - 1]) || input[ks - 1] == '_')) {
-          --ks;
-        }
-        const std::string_view key = input.substr(ks, eq - ks);
-        if (isSecretKeyName(key, true) && isBoundaryBefore(input, ks)) {
-          const size_t vs = eq + 1;
-          size_t ve = vs;
-          while (ve < n && input[ve] != '&' && input[ve] != ' ' && input[ve] != '"' &&
-                 input[ve] != '\'' && input[ve] != ';' && input[ve] != '\r' && input[ve] != '\n') {
-            ++ve;
-          }
-          if (ve > vs + 3) {
-            if (!emit(kDlpSecretAssignment, vs, ve, 90, false)) return;
-          }
-          pos = ve;
-        } else {
-          pos = eq + 1;
-        }
-      }
-    }
-
-    // Form B: JSON `"key" : "value"` anchored on SIMD `std::memchr(':')` (1 pass instead of 4!)
-    // Handles escaped quotes `\"` inside JSON strings so trailing secret bytes never leak!
-    if (has_json) {
-      size_t pos = 0;
-      while (pos < n) {
-        const void* found = std::memchr(data + pos, ':', n - pos);
-        if (found == nullptr) break;
-        const size_t colon = static_cast<size_t>(static_cast<const char*>(found) - data);
-
-        // Walk backward over optional whitespace to closing `"` of the JSON key
-        size_t qend = colon;
-        while (qend > 0 && Syntax::detail::isAsciiSpace(input[qend - 1])) --qend;
-        if (qend > 1 && input[qend - 1] == '"') {
-          const size_t key_end = qend - 1;
-          size_t key_start = key_end;
-          const size_t min_ks = (key_end > 14) ? (key_end - 14) : 0;
-          while (key_start > min_ks && input[key_start - 1] != '"') {
-            --key_start;
-          }
-          if (key_start > 0 && input[key_start - 1] == '"' &&
-              isSecretKeyName(input.substr(key_start, key_end - key_start), false)) {
-            size_t p = colon + 1;
-            while (p < n && Syntax::detail::isAsciiSpace(input[p])) ++p;
-            if (p < n && input[p] == '"') {
-              const size_t vs = ++p;
-              while (p < n && input[p] != '\r' && input[p] != '\n') {
-                if (input[p] == '\\' && p + 1 < n) {
-                  p += 2; // Skip escaped character (including `\"`) inside JSON string
-                  continue;
-                }
-                if (input[p] == '"') {
-                  break;
-                }
-                ++p;
-              }
-              if (p > vs + 3 && p < n && input[p] == '"') {
-                if (!emit(kDlpSecretAssignment, vs, p, 92, false)) return;
-              }
-              pos = (p < n) ? (p + 1) : n;
-              continue;
-            }
-          }
-        }
-        pos = colon + 1;
-      }
     }
   }
 
@@ -552,43 +568,189 @@ private:
     }
   }
 
-  template <typename EmitFn>
-  static void scanNumericPii(std::string_view input, uint32_t enabled, EmitFn& emit) {
-    const size_t n = input.size();
-    for (size_t i = 0; i < n; ++i) {
-      if (!Syntax::detail::isAsciiDigit(input[i])) continue;
-      if (i > 0 && Syntax::detail::isAsciiAlnum(input[i - 1])) continue;
+  [[nodiscard]] static bool isAssetFileExt(std::string_view tld) noexcept {
+    if (tld.size() == 3) {
+      return Syntax::detail::iequals(tld, "png") || Syntax::detail::iequals(tld, "jpg") ||
+             Syntax::detail::iequals(tld, "gif") || Syntax::detail::iequals(tld, "svg") ||
+             Syntax::detail::iequals(tld, "ico") || Syntax::detail::iequals(tld, "bmp") ||
+             Syntax::detail::iequals(tld, "ttf") || Syntax::detail::iequals(tld, "otf");
+    }
+    if (tld.size() == 4) {
+      return Syntax::detail::iequals(tld, "jpeg") || Syntax::detail::iequals(tld, "webp") ||
+             Syntax::detail::iequals(tld, "avif") || Syntax::detail::iequals(tld, "tiff") ||
+             Syntax::detail::iequals(tld, "woff");
+    }
+    return false;
+  }
 
-      // A) Check 18-char China Resident ID first (17 digits + digit/X/x)
-      if ((enabled & kDlpCnIdCard) != 0 && i + 18 <= n && isBoundaryAfter(input, i + 18)) {
-        const std::string_view cand = input.substr(i, 18);
-        if (verifyCnId18(cand)) {
-          if (!emit(kDlpCnIdCard, i, i + 18, 99, true)) return;
-          i += 17;
-          continue;
+  template <typename EmitFn>
+  static inline bool maybeHandleAnchor(std::string_view input, size_t pos, uint32_t en,
+                                       ScanState& st, EmitFn& emit) {
+    const char* const p = input.data();
+    const size_t n = input.size();
+    const char c = p[pos];
+
+    if (c >= '1' && c <= '8') {
+      if (pos < st.num_skip || pos + 11 > n) return true;
+      if (pos > 0 && isAlnumFast(p[pos - 1])) return true;
+      if (c == '1') {
+        if (!isDigitFast(p[pos + 1]) || !isDigitFast(p[pos + 4]) || !isDigitFast(p[pos + 10])) {
+          return true;
+        }
+      } else if (c == '7' || c == '8') {
+        if ((en & kDlpCnIdCard) == 0 || pos + 18 > n ||
+            (p[pos + 1] != '1' && p[pos + 1] != '2') || !isDigitFast(p[pos + 10])) {
+          return true;
+        }
+      } else {
+        const char next1 = p[pos + 1];
+        if (!isDigitFast(next1) &&
+            !((next1 == '-' || next1 == ' ') && isDigitFast(p[pos + 2]))) {
+          return true;
+        }
+        if (!isDigitFast(p[pos + 4]) && !isDigitFast(p[pos + 5])) {
+          return true;
+        }
+      }
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == ':') {
+      if (pos < st.sec_json_skip || pos < 8 || pos + 6 >= n) return true;
+      const char after = p[pos + 1];
+      if (after != '"' && !isSpaceFast(after)) return true;
+      if (p[pos - 1] == '"') {
+        const unsigned char last_ch = static_cast<unsigned char>(p[pos - 2]) | 32u;
+        if (last_ch == 't') {
+          if (p[pos - 8] != '"') return true;
+        } else if (last_ch == 'y') {
+          if (pos < 9 || p[pos - 9] != '"') return true;
+        } else if (last_ch == 'd') {
+          if (pos < 10 || p[pos - 10] != '"') return true;
+        } else if (last_ch == 'n') {
+          if (pos < 14 || p[pos - 14] != '"') return true;
+        } else {
+          return true;
+        }
+      } else if (!isSpaceFast(p[pos - 1])) {
+        return true;
+      }
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == '-') {
+      const bool maybe_pem = (pos + 11 <= n && p[pos + 1] == '-');
+      const bool maybe_api =
+          (pos >= 2 && (p[pos - 1] == 'k' || p[pos - 1] == 'b' || p[pos - 1] == 'p'));
+      if (!maybe_pem && !maybe_api) return true;
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == 'A') {
+      if (pos + 20 > n) return true;
+      const char next1 = p[pos + 1];
+      if (next1 != 'K' && next1 != 'S' && next1 != 'I') return true;
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == '=') {
+      if (pos < st.sec_eq_skip || pos < 6) return true;
+      const unsigned char last_ch = static_cast<unsigned char>(p[pos - 1]) | 32u;
+      if (last_ch != 't' && last_ch != 'd' && last_ch != 'y' && last_ch != 'n') return true;
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == '_') {
+      if (pos < 3) return true;
+      const char prev = p[pos - 1];
+      if (prev != 'p' && prev != 'o' && prev != 't') return true;
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == 'L') {
+      if (pos + 16 > n || p[pos + 1] != 'T') return true;
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == 'J') {
+      if (pos < 2 || p[pos - 1] != 'y' || p[pos - 2] != 'e') return true;
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    if (c == '@') {
+      if (pos == 0 || pos < st.email_skip) return true;
+      return handleAnchorAt(input, pos, en, st, emit);
+    }
+
+    return true;
+  }
+
+  template <typename EmitFn>
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  static bool handleAnchorAt(std::string_view input, size_t pos, uint32_t en, ScanState& st,
+                             EmitFn& emit) {
+    const char* const p = input.data();
+    const size_t n = input.size();
+    const char c = p[pos];
+
+    // Fast path for the most frequent anchors in benign JSON/HTTP payloads: digits and ':'
+    if (c >= '1' && c <= '8') {
+      if (pos < st.num_skip || pos + 11 > n) return true;
+      if (pos > 0 && isAlnumFast(p[pos - 1])) return true;
+
+      // Quick length/shape rejection before invoking full checksum validators.
+      if (c == '1') {
+        if (!isDigitFast(p[pos + 1]) || !isDigitFast(p[pos + 4]) || !isDigitFast(p[pos + 10])) {
+          size_t end = pos + 1;
+          while (end < n && isDigitFast(p[end])) ++end;
+          st.num_skip = end;
+          return true;
+        }
+      } else if (c == '7' || c == '8') {
+        if ((en & kDlpCnIdCard) == 0 || pos + 18 > n ||
+            (p[pos + 1] != '1' && p[pos + 1] != '2') || !isDigitFast(p[pos + 10])) {
+          size_t end = pos + 1;
+          while (end < n && isDigitFast(p[end])) ++end;
+          st.num_skip = end;
+          return true;
+        }
+      } else {
+        // '2'..'6': requires either a second digit or '-'/' ' followed by a digit.
+        const char next1 = p[pos + 1];
+        if (!isDigitFast(next1) &&
+            !((next1 == '-' || next1 == ' ') && isDigitFast(p[pos + 2]))) {
+          st.num_skip = pos + 1;
+          return true;
         }
       }
 
-      // B) Check Luhn Credit Card (Visa 4, Mastercard 5 & 2221-2720, Amex/Diners/JCB 3, Discover/UnionPay 6)
-      if ((enabled & kDlpCreditCard) != 0 &&
-          (input[i] == '2' || input[i] == '3' || input[i] == '4' || input[i] == '5' ||
-           input[i] == '6')) {
+      // A) 18-char China Resident ID (GB 11643-1999)
+      if ((en & kDlpCnIdCard) != 0 && pos + 18 <= n && isBoundaryAfter(p, n, pos + 18)) {
+        if (verifyCnId18(input.substr(pos, 18))) {
+          st.num_skip = pos + 18;
+          return emit(kDlpCnIdCard, pos, pos + 18, 99, true);
+        }
+      }
+
+      // B) Luhn Credit Card (Visa 4, Mastercard 5 & 2221-2720, Amex/Diners/JCB 3, Discover/UnionPay 6)
+      if ((en & kDlpCreditCard) != 0 && c >= '2' && c <= '6') {
         std::array<char, 20> digits{};
         size_t dlen = 0;
-        size_t p = i;
-        while (p < n && dlen < 20) {
-          if (Syntax::detail::isAsciiDigit(input[p])) {
-            digits[dlen++] = input[p++];
-          } else if ((input[p] == '-' || input[p] == ' ') && p + 1 < n &&
-                     Syntax::detail::isAsciiDigit(input[p + 1]) && dlen > 0 && dlen < 19) {
-            ++p;
+        size_t q = pos;
+        while (q < n && dlen < 20) {
+          if (isDigitFast(p[q])) {
+            digits[dlen++] = p[q++];
+          } else if ((p[q] == '-' || p[q] == ' ') && q + 1 < n && isDigitFast(p[q + 1]) &&
+                     dlen > 0 && dlen < 19) {
+            ++q;
           } else {
             break;
           }
         }
         bool valid_iin = true;
-        if (input[i] == '2') {
-          // Mastercard 2-series BIN range: strictly 16 digits starting with 2221..2720
+        if (c == '2') {
           if (dlen != 16) {
             valid_iin = false;
           } else {
@@ -597,90 +759,270 @@ private:
             valid_iin = (bin4 >= 2221 && bin4 <= 2720);
           }
         }
-        if (valid_iin && dlen >= 13 && dlen <= 19 && isBoundaryAfter(input, p)) {
+        if (valid_iin && dlen >= 13 && dlen <= 19 && isBoundaryAfter(p, n, q)) {
           if (verifyLuhn(std::string_view(digits.data(), dlen))) {
-            if (!emit(kDlpCreditCard, i, p, 97, true)) return;
-            i = p - 1;
-            continue;
+            st.num_skip = q;
+            return emit(kDlpCreditCard, pos, q, 97, true);
           }
         }
       }
 
-      // C) Check 11-digit China Mobile number with strict MIIT prefix validation
-      if ((enabled & kDlpCnMobile) != 0 && i + 11 <= n && input[i] == '1' &&
-          isValidCnMobilePrefix(input[i + 1], input[i + 2]) && isBoundaryAfter(input, i + 11)) {
+      // C) 11-digit China Mobile number with strict MIIT prefix validation
+      if ((en & kDlpCnMobile) != 0 && c == '1' && isValidCnMobilePrefix(p[pos + 1], p[pos + 2]) &&
+          isBoundaryAfter(p, n, pos + 11)) {
         bool all_digits = true;
         for (size_t k = 3; k < 11; ++k) {
-          if (!Syntax::detail::isAsciiDigit(input[i + k])) {
+          if (!isDigitFast(p[pos + k])) {
             all_digits = false;
             break;
           }
         }
         if (all_digits) {
-          if (!emit(kDlpCnMobile, i, i + 11, 88, false)) return;
-          i += 10;
-          continue;
+          st.num_skip = pos + 11;
+          return emit(kDlpCnMobile, pos, pos + 11, 88, false);
         }
       }
 
-      // Skip remainder of current digit run to stay O(n)
-      while (i + 1 < n && Syntax::detail::isAsciiDigit(input[i + 1])) ++i;
+      // Skip remainder of current contiguous digit run to stay O(n).
+      size_t end = pos + 1;
+      while (end < n && isDigitFast(p[end])) ++end;
+      st.num_skip = end;
+      return true;
     }
-  }
 
-  [[nodiscard]] static bool isAssetFileExt(std::string_view tld) noexcept {
-    static constexpr std::array<std::string_view, 13> kAssetExts = {
-        "png", "jpg", "jpeg", "webp", "gif", "svg", "avif",
-        "ico", "bmp", "tiff", "woff", "ttf", "otf",
-    };
-    for (std::string_view ext : kAssetExts) {
-      if (Syntax::detail::iequals(tld, ext)) {
-        return true;
+    switch (c) {
+    case ':': {
+      // JSON Secret Assignment: `"key" : "value"`
+      if (pos < st.sec_json_skip || pos < 8 || pos + 6 >= n) return true;
+      const char after = p[pos + 1];
+      if (after != '"' && !isSpaceFast(after)) return true;
+
+      size_t qend = pos;
+      if (p[qend - 1] != '"') {
+        while (qend > 0 && isSpaceFast(p[qend - 1])) --qend;
       }
+      if (qend < 8 || p[qend - 1] != '"') return true;
+      const unsigned char last_ch = static_cast<unsigned char>(p[qend - 2]) | 32u;
+      if (last_ch != 't' && last_ch != 'd' && last_ch != 'y' && last_ch != 'n') return true;
+
+      const size_t key_end = qend - 1;
+      size_t key_start = key_end;
+      const size_t min_ks = (key_end > 14) ? (key_end - 14) : 0;
+      while (key_start > min_ks && p[key_start - 1] != '"') {
+        --key_start;
+      }
+      if (key_start > 0 && p[key_start - 1] == '"' &&
+          isSecretKeyName(input.substr(key_start, key_end - key_start), false)) {
+        size_t vp = pos + 1;
+        while (vp < n && isSpaceFast(p[vp])) ++vp;
+        if (vp < n && p[vp] == '"') {
+          const size_t vs = ++vp;
+          while (vp < n && p[vp] != '\r' && p[vp] != '\n') {
+            if (p[vp] == '\\' && vp + 1 < n) {
+              vp += 2; // Skip escaped character (including `\"`) inside JSON string
+              continue;
+            }
+            if (p[vp] == '"') break;
+            ++vp;
+          }
+          st.sec_json_skip = (vp < n) ? (vp + 1) : n;
+          if (vp > vs + 3 && vp < n && p[vp] == '"') {
+            return emit(kDlpSecretAssignment, vs, vp, 92, false);
+          }
+        }
+      }
+      return true;
     }
-    return false;
-  }
 
-  template <typename EmitFn>
-  static void scanEmails(std::string_view input, EmitFn& emit) {
-    const size_t n = input.size();
-    for (size_t at = 1; (at = input.find('@', at)) != std::string_view::npos; ++at) {
-      // Bounded backward walk (<= 65 bytes) prevents O(N^2) under pathological `@` floods
-      const size_t min_ls = (at > 65) ? (at - 65) : 0;
-      size_t ls = at;
-      while (ls > min_ls &&
-             (Syntax::detail::isAsciiAlnum(input[ls - 1]) || input[ls - 1] == '.' ||
-              input[ls - 1] == '_' || input[ls - 1] == '%' || input[ls - 1] == '+' ||
-              input[ls - 1] == '-')) {
-        --ls;
-      }
-      if (ls == at || (at - ls) > 64) continue;
+    case '=': {
+      // Query/Form Secret Assignment: `key=value`
+      if (pos < st.sec_eq_skip || pos < 6) return true;
+      const unsigned char last_ch = static_cast<unsigned char>(p[pos - 1]) | 32u;
+      if (last_ch != 't' && last_ch != 'd' && last_ch != 'y' && last_ch != 'n') return true;
 
-      size_t de = at + 1;
-      size_t last_dot = std::string_view::npos;
-      const size_t max_de = std::min(n, at + 256);
-      while (de < max_de && (Syntax::detail::isAsciiAlnum(input[de]) || input[de] == '.' ||
-                             input[de] == '-')) {
-        if (input[de] == '.') last_dot = de;
-        ++de;
+      size_t ks = pos;
+      const size_t min_ks = (pos > 14) ? (pos - 14) : 0;
+      while (ks > min_ks && isIdentFast(p[ks - 1])) {
+        --ks;
       }
-      if (last_dot == std::string_view::npos || last_dot <= at + 1 || (de - last_dot - 1) < 2 ||
-          (de - last_dot - 1) > 16) {
-        continue;
+      const std::string_view key = input.substr(ks, pos - ks);
+      if (isSecretKeyName(key, true) && isBoundaryBefore(p, ks)) {
+        const size_t vs = pos + 1;
+        size_t ve = vs;
+        while (ve < n && (kCharClass[static_cast<uint8_t>(p[ve])] & kCcSecStop) == 0) {
+          ++ve;
+        }
+        st.sec_eq_skip = ve;
+        if (ve > vs + 3) {
+          return emit(kDlpSecretAssignment, vs, ve, 90, false);
+        }
       }
-      const std::string_view tld = input.substr(last_dot + 1, de - last_dot - 1);
-      bool alpha_tld = true;
-      for (char c : tld) {
-        if (!Syntax::detail::isAsciiAlpha(c)) {
-          alpha_tld = false;
+      return true;
+    }
+
+    case '-': {
+      // 1. PEM Private Keys (`-----BEGIN ... PRIVATE KEY-----`)
+      if ((en & kDlpPrivateKeyPem) != 0 && pos >= st.pem_skip && pos + 11 <= n &&
+          p[pos + 1] == '-' && std::memcmp(p + pos, "-----BEGIN ", 11) == 0) {
+        const size_t hdr_end = input.find("PRIVATE KEY-----", pos);
+        if (hdr_end != std::string_view::npos && (hdr_end - pos) <= 48) {
+          size_t block_end = input.find("PRIVATE KEY-----", hdr_end + 16);
+          if (block_end != std::string_view::npos) {
+            block_end += 16;
+          } else {
+            const size_t cap = std::min(n, hdr_end + 16 + 4096);
+            size_t bp = hdr_end + 16;
+            while (bp < cap) {
+              const char bc = p[bp];
+              if (isAlnumFast(bc) || bc == '+' || bc == '/' || bc == '=' || bc == '-' ||
+                  bc == ' ' || bc == '\t' || bc == '\r' || bc == '\n') {
+                if (bc == '\n' && bp + 1 < cap && (p[bp + 1] == '\n' || p[bp + 1] == '\r')) {
+                  break;
+                }
+                ++bp;
+              } else {
+                break;
+              }
+            }
+            block_end = std::max(bp, std::min(n, hdr_end + 16));
+          }
+          st.pem_skip = block_end;
+          if (!emit(kDlpPrivateKeyPem, pos, block_end, 100, false)) return false;
+        } else {
+          st.pem_skip = pos + 11;
+        }
+      }
+
+      // 2. Dash-anchored API keys (`sk-`, `xoxb-`, `xoxp-`)
+      if ((en & kDlpApiSecretKey) != 0 && pos >= 2) {
+        const char prev = p[pos - 1];
+        if (prev == 'k' && p[pos - 2] == 's') {
+          const size_t start = pos - 2;
+          if (start >= st.api_sk_skip) {
+            if (!tryPrefixedKeyAt(p, n, start, 3, 16, 128, false, kDlpApiSecretKey, st.api_sk_skip,
+                                  emit)) {
+              return false;
+            }
+          }
+        } else if ((prev == 'b' || prev == 'p') && pos >= 4 && p[pos - 2] == 'x' &&
+                   p[pos - 3] == 'o' && p[pos - 4] == 'x') {
+          const size_t start = pos - 4;
+          size_t& skip = (prev == 'b') ? st.api_xoxb_skip : st.api_xoxp_skip;
+          if (start >= skip) {
+            if (!tryPrefixedKeyAt(p, n, start, 5, 20, 128, false, kDlpApiSecretKey, skip, emit)) {
+              return false;
+            }
+          }
+        }
+      }
+      return true;
+    }
+
+    case '_': {
+      // Underscore-anchored API keys (`ghp_`, `gho_`, `github_pat_`)
+      if (pos < 3) return true;
+      const char prev = p[pos - 1];
+      if ((prev == 'p' || prev == 'o') && p[pos - 2] == 'h' && p[pos - 3] == 'g') {
+        const size_t start = pos - 3;
+        size_t& skip = (prev == 'p') ? st.api_ghp_skip : st.api_gho_skip;
+        if (start >= skip) {
+          return tryPrefixedKeyAt(p, n, start, 4, 32, 64, false, kDlpApiSecretKey, skip, emit);
+        }
+      } else if (prev == 't' && pos >= 10 && pos - 10 >= st.api_ghpat_skip &&
+                 std::memcmp(p + pos - 10, "github_pat_", 11) == 0) {
+        return tryPrefixedKeyAt(p, n, pos - 10, 11, 24, 128, false, kDlpApiSecretKey,
+                                st.api_ghpat_skip, emit);
+      }
+      return true;
+    }
+
+    case 'A': {
+      if (pos + 20 > n) return true;
+      const char next1 = p[pos + 1];
+      if ((en & kDlpAwsKey) != 0 && (next1 == 'K' || next1 == 'S') && p[pos + 2] == 'I' &&
+          p[pos + 3] == 'A') {
+        size_t& skip = (next1 == 'K') ? st.aws_akia_skip : st.aws_asia_skip;
+        if (pos >= skip) {
+          return tryPrefixedKeyAt(p, n, pos, 4, 16, 16, true, kDlpAwsKey, skip, emit);
+        }
+      } else if ((en & kDlpApiSecretKey) != 0 && next1 == 'I' && pos >= st.api_aiza_skip &&
+                 pos + 39 <= n && p[pos + 2] == 'z' && p[pos + 3] == 'a') {
+        return tryPrefixedKeyAt(p, n, pos, 4, 35, 35, false, kDlpApiSecretKey, st.api_aiza_skip,
+                                emit);
+      }
+      return true;
+    }
+
+    case 'L': {
+      if (pos >= st.ali_skip && pos + 16 <= n && p[pos + 1] == 'T' && p[pos + 2] == 'A' &&
+          p[pos + 3] == 'I') {
+        return tryPrefixedKeyAt(p, n, pos, 4, 12, 24, false, kDlpAlibabaKey, st.ali_skip, emit);
+      }
+      return true;
+    }
+
+    case 'J': {
+      // JWT Token (`eyJ... . eyJ... . ...`)
+      if (pos < 2 || p[pos - 1] != 'y' || p[pos - 2] != 'e') return true;
+      const size_t start = pos - 2;
+      if (start < st.jwt_skip) return true;
+      size_t end = start;
+      int dots = 0;
+      while (end < n) {
+        const char bc = p[end];
+        if ((kCharClass[static_cast<uint8_t>(bc)] & kCcKeyTail) != 0) {
+          ++end;
+        } else if (bc == '.') {
+          ++dots;
+          ++end;
+        } else {
           break;
         }
       }
-      if (!alpha_tld || isAssetFileExt(tld)) {
-        continue;
+      if (dots == 2 && (end - start) >= 24) {
+        st.jwt_skip = end;
+        return emit(kDlpJwtToken, start, end, 98, false);
       }
-      if (!emit(kDlpEmail, ls, de, 92, false)) return;
-      at = de;
+      st.jwt_skip = start + 3;
+      return true;
+    }
+
+    case '@': {
+      // Email Address
+      if (pos == 0 || pos < st.email_skip) return true;
+      const size_t min_ls = (pos > 65) ? (pos - 65) : 0;
+      size_t ls = pos;
+      while (ls > min_ls && (kCharClass[static_cast<uint8_t>(p[ls - 1])] & kCcEmailLoc) != 0) {
+        --ls;
+      }
+      if (ls == pos || (pos - ls) > 64) return true;
+
+      size_t de = pos + 1;
+      size_t last_dot = std::string_view::npos;
+      const size_t max_de = std::min(n, pos + 256);
+      while (de < max_de && (isAlnumFast(p[de]) || p[de] == '.' || p[de] == '-')) {
+        if (p[de] == '.') last_dot = de;
+        ++de;
+      }
+      if (last_dot == std::string_view::npos || last_dot <= pos + 1 ||
+          (de - last_dot - 1) < 2 || (de - last_dot - 1) > 16) {
+        return true;
+      }
+      const std::string_view tld = input.substr(last_dot + 1, de - last_dot - 1);
+      for (char tc : tld) {
+        if ((kCharClass[static_cast<uint8_t>(tc)] & (kCcUpper | kCcLower)) == 0) {
+          return true;
+        }
+      }
+      if (isAssetFileExt(tld)) {
+        return true;
+      }
+      st.email_skip = de + 1;
+      return emit(kDlpEmail, ls, de, 92, false);
+    }
+
+    default:
+      return true;
     }
   }
 };

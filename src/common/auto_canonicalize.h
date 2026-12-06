@@ -22,10 +22,16 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
+
+#if defined(__SSE2__) && !defined(WGE_FORCE_SWAR_FOR_TEST)
+#include <emmintrin.h>
+#endif
 
 namespace Wge {
 namespace Common {
@@ -40,6 +46,7 @@ enum CanonicalizeFlag : uint32_t {
   kCanonicalizeFlagMultiLayer = 1u << 5,
   kCanonicalizeFlagDepthLimitHit = 1u << 6,
   kCanonicalizeFlagTruncated = 1u << 7,
+  kCanonicalizeFlagOverlongUtf8 = 1u << 8,
 };
 
 struct CanonicalizeConfig {
@@ -50,6 +57,7 @@ struct CanonicalizeConfig {
   bool decode_url{true};
   bool decode_html_entities{true};
   bool decode_backslash_escapes{true};
+  bool decode_overlong_utf8{true};
 };
 
 struct CanonicalizeResult {
@@ -71,7 +79,8 @@ struct CanonicalizeResult {
 /**
  * Bounded iterative fixed-point canonicalizer with a zero-allocation fast path.
  * Unwraps nested URL (%XX, %uXXXX), HTML numeric/named entities, JS/CSS backslash/hex/unicode/
- * octal escapes, full-width ASCII homoglyphs (U+FF01..U+FF5E), and embedded NUL bytes.
+ * octal escapes, overlong UTF-8 ASCII encodings (%c0%af, %e0%80%af, ...), full-width ASCII
+ * homoglyphs (U+FF01..U+FF5E), and embedded NUL bytes.
  */
 class AutoCanonicalize {
 public:
@@ -84,9 +93,9 @@ public:
     }
 
     const size_t cap = config.max_output_bytes == 0 ? 65536 : config.max_output_bytes;
+    const uint8_t trig_mask = buildTriggerMask(config);
 
-    // Zero-allocation fast path: scan for any trigger byte before allocating.
-    if (!hasTriggerByte(input, config)) {
+    if (config.max_depth == 0 || trig_mask == 0) {
       if (input.size() > cap) {
         res.original_view_ = input.substr(0, cap);
         res.truncated_ = true;
@@ -97,32 +106,46 @@ public:
       return res;
     }
 
-    if (config.max_depth == 0) {
-      if (input.size() > cap) {
-        res.original_view_ = input.substr(0, cap);
-        res.truncated_ = true;
-        res.flags_ |= kCanonicalizeFlagTruncated;
-      } else {
-        res.original_view_ = input;
-      }
-      return res;
-    }
-
-    std::string_view current_view = input;
-    std::string buf_a;
-    std::string buf_b;
+    // Pass 0 decodes directly into res.owned_ with lazy allocation:
+    // benign inputs (including query strings with literal '&' or '%') incur ZERO heap allocations.
     uint32_t flags = kCanonicalizeFlagNone;
     bool truncated = false;
-    uint32_t layers = 0;
+    {
+      uint32_t pass_flags = kCanonicalizeFlagNone;
+      bool pass_truncated = false;
+      const bool changed =
+          decodePass</*ProbeOnly=*/false>(input, res.owned_, config, trig_mask, cap, pass_flags,
+                                          pass_truncated);
+      if (!changed) {
+        if (input.size() > cap) {
+          res.original_view_ = input.substr(0, cap);
+          res.truncated_ = true;
+          res.flags_ |= kCanonicalizeFlagTruncated;
+        } else {
+          res.original_view_ = input;
+        }
+        return res;
+      }
+      flags |= pass_flags;
+      if (pass_truncated) {
+        truncated = true;
+        flags |= kCanonicalizeFlagTruncated;
+      }
+    }
 
-    for (uint32_t depth = 0; depth < config.max_depth; ++depth) {
-      std::string& next = (depth % 2 == 0) ? buf_a : buf_b;
+    uint32_t layers = 1;
+    std::string_view current_view = res.owned_;
+    std::string alt_buf;
+
+    for (uint32_t depth = 1; depth < config.max_depth; ++depth) {
+      std::string& next = (depth % 2 == 1) ? alt_buf : res.owned_;
       next.clear();
-      next.reserve(std::min(current_view.size(), cap));
 
       uint32_t pass_flags = kCanonicalizeFlagNone;
       bool pass_truncated = false;
-      const bool changed = decodePass(current_view, next, config, cap, pass_flags, pass_truncated);
+      const bool changed =
+          decodePass</*ProbeOnly=*/false>(current_view, next, config, trig_mask, cap, pass_flags,
+                                          pass_truncated);
       flags |= pass_flags;
       if (pass_truncated) {
         truncated = true;
@@ -135,40 +158,27 @@ public:
 
       ++layers;
       current_view = next;
-      if (!hasTriggerByte(current_view, config)) {
-        break;
-      }
-    }
-
-    if (layers == 0) {
-      // Trigger bytes were present (e.g. literal '%' or '&'), but nothing actually decoded.
-      if (input.size() > cap) {
-        res.original_view_ = input.substr(0, cap);
-        res.truncated_ = true;
-        res.flags_ |= kCanonicalizeFlagTruncated;
-      } else {
-        res.original_view_ = input;
-      }
-      return res;
     }
 
     if (layers >= 2) {
       flags |= kCanonicalizeFlagMultiLayer;
     }
 
-    // Check if another pass would still decode (depth limit reached before fixed point).
-    if (layers == config.max_depth && hasTriggerByte(current_view, config)) {
-      std::string probe;
-      probe.reserve(std::min(current_view.size(), cap));
+    // Check if another pass would still decode (zero-allocation probe).
+    if (layers == config.max_depth) {
       uint32_t probe_flags = 0;
       bool probe_trunc = false;
-      if (decodePass(current_view, probe, config, cap, probe_flags, probe_trunc)) {
+      std::string dummy;
+      if (decodePass</*ProbeOnly=*/true>(current_view, dummy, config, trig_mask, cap, probe_flags,
+                                         probe_trunc)) {
         flags |= kCanonicalizeFlagDepthLimitHit;
       }
     }
 
     res.uses_owned_ = true;
-    res.owned_ = (layers % 2 == 1) ? std::move(buf_a) : std::move(buf_b);
+    if (layers % 2 == 0) {
+      res.owned_ = std::move(alt_buf);
+    }
     res.layers_decoded_ = layers;
     res.truncated_ = truncated;
     res.flags_ = flags;
@@ -176,6 +186,29 @@ public:
   }
 
 private:
+  static constexpr uint8_t kTrigNull = 1u << 0;
+  static constexpr uint8_t kTrigUrl = 1u << 1;
+  static constexpr uint8_t kTrigHtml = 1u << 2;
+  static constexpr uint8_t kTrigPlus = 1u << 3;
+  static constexpr uint8_t kTrigBs = 1u << 4;
+  static constexpr uint8_t kTrigOverlong = 1u << 5;
+  static constexpr uint8_t kTrigAll =
+      kTrigNull | kTrigUrl | kTrigHtml | kTrigPlus | kTrigBs | kTrigOverlong;
+
+  static constexpr std::array<uint8_t, 256> kTriggerLut = []() constexpr {
+    std::array<uint8_t, 256> t{};
+    t[0x00] = kTrigNull;
+    t[static_cast<uint8_t>('%')] = kTrigUrl;
+    t[static_cast<uint8_t>('&')] = kTrigHtml;
+    t[static_cast<uint8_t>('+')] = kTrigPlus;
+    t[static_cast<uint8_t>('\\')] = kTrigBs;
+    t[0xC0] = kTrigOverlong;
+    t[0xC1] = kTrigOverlong;
+    t[0xE0] = kTrigOverlong;
+    t[0xF0] = kTrigOverlong;
+    return t;
+  }();
+
   static constexpr std::array<int8_t, 256> kHexTable = []() constexpr {
     std::array<int8_t, 256> t{};
     for (int i = 0; i < 256; ++i) t[i] = -1;
@@ -184,6 +217,17 @@ private:
     for (int c = 'A'; c <= 'F'; ++c) t[c] = static_cast<int8_t>(10 + (c - 'A'));
     return t;
   }();
+
+  static inline uint8_t buildTriggerMask(const CanonicalizeConfig& config) noexcept {
+    uint8_t m = 0;
+    if (config.strip_null_bytes) m |= kTrigNull;
+    if (config.decode_url) m |= kTrigUrl;
+    if (config.decode_html_entities) m |= kTrigHtml;
+    if (config.decode_plus_as_space) m |= kTrigPlus;
+    if (config.decode_backslash_escapes) m |= kTrigBs;
+    if (config.decode_overlong_utf8) m |= kTrigOverlong;
+    return m;
+  }
 
   static inline int hexVal(char c) noexcept {
     return kHexTable[static_cast<unsigned char>(c)];
@@ -204,25 +248,124 @@ private:
     return (u >= 'A' && u <= 'Z') ? static_cast<char>(u + ('a' - 'A')) : c;
   }
 
-  static bool hasTriggerByte(std::string_view input, const CanonicalizeConfig& config) noexcept {
-    uint64_t w0 = 0;
-    if (config.strip_null_bytes) w0 |= (1ULL << 0);
-    if (config.decode_url) w0 |= (1ULL << static_cast<unsigned>('%'));
-    if (config.decode_html_entities) w0 |= (1ULL << static_cast<unsigned>('&'));
-    if (config.decode_plus_as_space) w0 |= (1ULL << static_cast<unsigned>('+'));
-    const bool check_bs = config.decode_backslash_escapes;
-    if (w0 == 0 && !check_bs) {
-      return false;
-    }
-    const auto* p = reinterpret_cast<const uint8_t*>(input.data());
-    const size_t n = input.size();
-    for (size_t i = 0; i < n; ++i) {
-      const uint8_t u = p[i];
-      if ((u < 64 && ((w0 >> u) & 1ULL) != 0) || (check_bs && u == '\\')) {
-        return true;
+  static inline size_t findNextTrigger(const char* p, size_t pos, size_t limit,
+                                       uint8_t trig_mask) noexcept {
+    size_t i = pos;
+#if defined(__SSE2__) && !defined(WGE_FORCE_SWAR_FOR_TEST)
+    if (trig_mask == kTrigAll) [[likely]] {
+      const __m128i v_nul = _mm_setzero_si128();
+      const __m128i v_pct = _mm_set1_epi8('%');
+      const __m128i v_amp = _mm_set1_epi8('&');
+      const __m128i v_pls = _mm_set1_epi8('+');
+      const __m128i v_bs = _mm_set1_epi8('\\');
+      const __m128i v_fe = _mm_set1_epi8(static_cast<char>(0xFE));
+      const __m128i v_c0 = _mm_set1_epi8(static_cast<char>(0xC0));
+      const __m128i v_ef = _mm_set1_epi8(static_cast<char>(0xEF));
+      const __m128i v_e0 = _mm_set1_epi8(static_cast<char>(0xE0));
+
+      for (; i + 16 <= limit; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i m = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_nul), _mm_cmpeq_epi8(v, v_pct)),
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_amp),
+                         _mm_or_si128(_mm_cmpeq_epi8(v, v_pls), _mm_cmpeq_epi8(v, v_bs))));
+        int mask = _mm_movemask_epi8(_mm_or_si128(m, v));
+        if (mask != 0) [[unlikely]] {
+          const int ascii_mask = _mm_movemask_epi8(m);
+          if (ascii_mask != mask) {
+            const __m128i m_c01 = _mm_cmpeq_epi8(_mm_and_si128(v, v_fe), v_c0);
+            const __m128i m_ef0 = _mm_cmpeq_epi8(_mm_and_si128(v, v_ef), v_e0);
+            mask = ascii_mask | _mm_movemask_epi8(_mm_or_si128(m_c01, m_ef0));
+            if (mask == 0) {
+              continue;
+            }
+          }
+          return i + static_cast<size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+        }
+      }
+    } else if (i + 16 <= limit) {
+      const __m128i v_nul = _mm_setzero_si128();
+      const __m128i v_pct = _mm_set1_epi8('%');
+      const __m128i v_amp = _mm_set1_epi8('&');
+      const __m128i v_pls = _mm_set1_epi8('+');
+      const __m128i v_bs = _mm_set1_epi8('\\');
+      const __m128i e_nul = _mm_set1_epi8((trig_mask & kTrigNull) ? -1 : 0);
+      const __m128i e_pct = _mm_set1_epi8((trig_mask & kTrigUrl) ? -1 : 0);
+      const __m128i e_amp = _mm_set1_epi8((trig_mask & kTrigHtml) ? -1 : 0);
+      const __m128i e_pls = _mm_set1_epi8((trig_mask & kTrigPlus) ? -1 : 0);
+      const __m128i e_bs = _mm_set1_epi8((trig_mask & kTrigBs) ? -1 : 0);
+      const bool check_ov = (trig_mask & kTrigOverlong) != 0;
+      const __m128i v_fe = _mm_set1_epi8(static_cast<char>(0xFE));
+      const __m128i v_c0 = _mm_set1_epi8(static_cast<char>(0xC0));
+      const __m128i v_ef = _mm_set1_epi8(static_cast<char>(0xEF));
+      const __m128i v_e0 = _mm_set1_epi8(static_cast<char>(0xE0));
+
+      for (; i + 16 <= limit; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        __m128i m = _mm_or_si128(
+            _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_nul), e_nul),
+                         _mm_and_si128(_mm_cmpeq_epi8(v, v_pct), e_pct)),
+            _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_amp), e_amp),
+                         _mm_or_si128(_mm_and_si128(_mm_cmpeq_epi8(v, v_pls), e_pls),
+                                      _mm_and_si128(_mm_cmpeq_epi8(v, v_bs), e_bs))));
+        int mask = _mm_movemask_epi8(check_ov ? _mm_or_si128(m, v) : m);
+        if (mask != 0) [[unlikely]] {
+          if (check_ov) {
+            const int ascii_mask = _mm_movemask_epi8(m);
+            if (ascii_mask != mask) {
+              const __m128i m_c01 = _mm_cmpeq_epi8(_mm_and_si128(v, v_fe), v_c0);
+              const __m128i m_ef0 = _mm_cmpeq_epi8(_mm_and_si128(v, v_ef), v_e0);
+              mask = ascii_mask | _mm_movemask_epi8(_mm_or_si128(m_c01, m_ef0));
+              if (mask == 0) {
+                continue;
+              }
+            }
+          }
+          return i + static_cast<size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+        }
       }
     }
-    return false;
+#else
+    auto hasZeroByte = [](uint64_t x) noexcept -> uint64_t {
+      return (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+    };
+    const bool check_ov = (trig_mask & kTrigOverlong) != 0;
+    for (; i + 8 <= limit; i += 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, sizeof(w));
+      uint64_t hit = 0;
+      if (trig_mask & kTrigNull) hit |= hasZeroByte(w);
+      if (trig_mask & kTrigUrl) hit |= hasZeroByte(w ^ 0x2525252525252525ULL);
+      if (trig_mask & kTrigHtml) hit |= hasZeroByte(w ^ 0x2626262626262626ULL);
+      if (trig_mask & kTrigPlus) hit |= hasZeroByte(w ^ 0x2B2B2B2B2B2B2B2BULL);
+      if (trig_mask & kTrigBs) hit |= hasZeroByte(w ^ 0x5C5C5C5C5C5C5C5CULL);
+      if (check_ov && (w & 0x8080808080808080ULL) != 0) {
+        hit |= hasZeroByte((w & 0xFEFEFEFEFEFEFEFEULL) ^ 0xC0C0C0C0C0C0C0C0ULL);
+        hit |= hasZeroByte((w & 0xEFEFEFEFEFEFEFEFULL) ^ 0xE0E0E0E0E0E0E0E0ULL);
+      }
+      if (hit != 0) {
+        for (size_t k = 0; k < 8; ++k) {
+          if ((kTriggerLut[static_cast<uint8_t>(p[i + k])] & trig_mask) != 0) {
+            return i + k;
+          }
+        }
+      }
+    }
+#endif
+    for (; i < limit; ++i) {
+      if ((kTriggerLut[static_cast<uint8_t>(p[i])] & trig_mask) != 0) {
+        return i;
+      }
+    }
+    return limit;
+  }
+
+  static bool hasTriggerByte(std::string_view input, const CanonicalizeConfig& config) noexcept {
+    const uint8_t trig_mask = buildTriggerMask(config);
+    if (trig_mask == 0) {
+      return false;
+    }
+    return findNextTrigger(input.data(), 0, input.size(), trig_mask) < input.size();
   }
 
   static inline bool appendByte(std::string& out, char b, size_t cap, bool strip_null,
@@ -360,47 +503,95 @@ private:
     }
   }
 
+  template <bool ProbeOnly>
   static bool decodePass(std::string_view in, std::string& out, const CanonicalizeConfig& config,
-                         size_t cap, uint32_t& flags, bool& truncated) {
+                         uint8_t trig_mask, size_t cap, uint32_t& flags, bool& truncated) {
     bool changed = false;
+    const char* const data = in.data();
     const size_t n = in.size();
+    const size_t pre_limit = std::min(n, cap);
     size_t i = 0;
+    size_t chunk_start = 0;
+
+    auto ensureStarted = [&]() {
+      if (!changed) {
+        out.reserve(std::min(n, cap));
+        if (i > 0) {
+          out.append(data, i);
+        }
+        changed = true;
+      }
+    };
 
     while (i < n) {
-      if (out.size() >= cap) {
-        truncated = true;
-        break;
+      if (!changed) {
+        const size_t next_trig = findNextTrigger(data, i, pre_limit, trig_mask);
+        if (next_trig >= pre_limit) {
+          if (n > cap) {
+            truncated = true;
+          }
+          return false;
+        }
+        i = next_trig;
+      } else {
+        const size_t next_trig = findNextTrigger(data, i, n, trig_mask);
+        if (next_trig > chunk_start) {
+          const size_t avail = cap - out.size();
+          const size_t copy_len = next_trig - chunk_start;
+          if (copy_len > avail) {
+            out.append(data + chunk_start, avail);
+            truncated = true;
+            return true;
+          }
+          out.append(data + chunk_start, copy_len);
+        }
+        i = next_trig;
+        chunk_start = i;
+        if (i >= n) {
+          break;
+        }
+        if (out.size() >= cap) {
+          truncated = true;
+          break;
+        }
       }
 
-      const char c = in[i];
+      const char c = data[i];
+      const uint8_t u = static_cast<uint8_t>(c);
 
       // 1. Raw NUL byte stripping.
       if (c == '\0' && config.strip_null_bytes) {
+        if constexpr (ProbeOnly) return true;
+        ensureStarted();
         flags |= kCanonicalizeFlagNullStripped;
-        changed = true;
         ++i;
+        chunk_start = i;
         continue;
       }
 
       // 2. '+' -> ' ' (application/x-www-form-urlencoded).
       if (c == '+' && config.decode_plus_as_space) {
+        if constexpr (ProbeOnly) return true;
+        ensureStarted();
         if (!appendByte(out, ' ', cap, config.strip_null_bytes, flags, truncated)) {
           break;
         }
         flags |= kCanonicalizeFlagUrlDecoded;
-        changed = true;
         ++i;
+        chunk_start = i;
         continue;
       }
 
       // 3. URL & IIS %uXXXX decoding.
       if (c == '%' && config.decode_url) {
-        if (i + 5 < n && (in[i + 1] == 'u' || in[i + 1] == 'U')) {
-          const int h0 = hexVal(in[i + 2]);
-          const int h1 = hexVal(in[i + 3]);
-          const int h2 = hexVal(in[i + 4]);
-          const int h3 = hexVal(in[i + 5]);
+        if (i + 5 < n && (data[i + 1] == 'u' || data[i + 1] == 'U')) {
+          const int h0 = hexVal(data[i + 2]);
+          const int h1 = hexVal(data[i + 3]);
+          const int h2 = hexVal(data[i + 4]);
+          const int h3 = hexVal(data[i + 5]);
           if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
             const uint32_t cp = (static_cast<uint32_t>(h0) << 12) |
                                 (static_cast<uint32_t>(h1) << 8) |
                                 (static_cast<uint32_t>(h2) << 4) | static_cast<uint32_t>(h3);
@@ -408,22 +599,24 @@ private:
               break;
             }
             flags |= kCanonicalizeFlagUnicodeUrlDecoded;
-            changed = true;
             i += 6;
+            chunk_start = i;
             continue;
           }
         }
         if (i + 2 < n) {
-          const int h0 = hexVal(in[i + 1]);
-          const int h1 = hexVal(in[i + 2]);
+          const int h0 = hexVal(data[i + 1]);
+          const int h1 = hexVal(data[i + 2]);
           if (h0 >= 0 && h1 >= 0) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
             const char byte_val = static_cast<char>((h0 << 4) | h1);
             if (!appendByte(out, byte_val, cap, config.strip_null_bytes, flags, truncated)) {
               break;
             }
             flags |= kCanonicalizeFlagUrlDecoded;
-            changed = true;
             i += 3;
+            chunk_start = i;
             continue;
           }
         }
@@ -431,23 +624,23 @@ private:
 
       // 4. HTML numeric & named entity decoding.
       if (c == '&' && config.decode_html_entities && i + 2 < n) {
-        if (in[i + 1] == '#') {
+        if (data[i + 1] == '#') {
           size_t j = i + 2;
           bool is_hex = false;
-          if (j < n && (in[j] == 'x' || in[j] == 'X')) {
+          if (j < n && (data[j] == 'x' || data[j] == 'X')) {
             is_hex = true;
             ++j;
           }
           // Skip leading zeros so "&#0000060;" decodes just like browsers do.
           const size_t digits_start = j;
-          while (j < n && in[j] == '0') {
+          while (j < n && data[j] == '0') {
             ++j;
           }
           uint32_t cp = 0;
           size_t sig_digits = 0;
           bool overflow = false;
           while (j < n) {
-            int d = is_hex ? hexVal(in[j]) : (isAsciiDigit(in[j]) ? (in[j] - '0') : -1);
+            int d = is_hex ? hexVal(data[j]) : (isAsciiDigit(data[j]) ? (data[j] - '0') : -1);
             if (d < 0) {
               break;
             }
@@ -463,31 +656,35 @@ private:
             ++j;
           }
           if (j > digits_start && !overflow) {
-            if (j < n && in[j] == ';') {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
+            if (j < n && data[j] == ';') {
               ++j;
             }
             if (!appendCodePoint(out, cp, cap, config.strip_null_bytes, flags, truncated)) {
               break;
             }
             flags |= kCanonicalizeFlagHtmlEntityDecoded;
-            changed = true;
             i = j;
+            chunk_start = i;
             continue;
           }
-        } else if (isAsciiAlpha(in[i + 1])) {
+        } else if (isAsciiAlpha(data[i + 1])) {
           size_t j = i + 1;
-          while (j < n && isAsciiAlpha(in[j]) && (j - (i + 1)) < 13) {
+          while (j < n && isAsciiAlpha(data[j]) && (j - (i + 1)) < 13) {
             ++j;
           }
-          const bool has_semi = (j < n && in[j] == ';');
+          const bool has_semi = (j < n && data[j] == ';');
           char decoded_char = 0;
           if (lookupNamedHtmlEntity(in.substr(i + 1, j - (i + 1)), has_semi, decoded_char)) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
             if (!appendByte(out, decoded_char, cap, config.strip_null_bytes, flags, truncated)) {
               break;
             }
             flags |= kCanonicalizeFlagHtmlEntityDecoded;
-            changed = true;
             i = has_semi ? (j + 1) : j;
+            chunk_start = i;
             continue;
           }
         }
@@ -495,29 +692,31 @@ private:
 
       // 5. Backslash / JS / hex / unicode / CSS-zero-padded / octal escapes.
       if (c == '\\' && config.decode_backslash_escapes && i + 1 < n) {
-        const char next_c = in[i + 1];
+        const char next_c = data[i + 1];
         if ((next_c == 'x' || next_c == 'X') && i + 3 < n) {
-          const int h0 = hexVal(in[i + 2]);
-          const int h1 = hexVal(in[i + 3]);
+          const int h0 = hexVal(data[i + 2]);
+          const int h1 = hexVal(data[i + 3]);
           if (h0 >= 0 && h1 >= 0) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
             const char byte_val = static_cast<char>((h0 << 4) | h1);
             if (!appendByte(out, byte_val, cap, config.strip_null_bytes, flags, truncated)) {
               break;
             }
             flags |= kCanonicalizeFlagBackslashDecoded;
-            changed = true;
             i += 4;
+            chunk_start = i;
             continue;
           }
         } else if (next_c == 'u' || next_c == 'U') {
-          if (i + 2 < n && in[i + 2] == '{') {
+          if (i + 2 < n && data[i + 2] == '{') {
             // ES6 \u{H..H}
             size_t j = i + 3;
             uint32_t cp = 0;
             size_t digits = 0;
             bool valid = true;
-            while (j < n && in[j] != '}' && digits < 8) {
-              int d = hexVal(in[j]);
+            while (j < n && data[j] != '}' && digits < 8) {
+              int d = hexVal(data[j]);
               if (d < 0) {
                 valid = false;
                 break;
@@ -526,21 +725,25 @@ private:
               ++digits;
               ++j;
             }
-            if (valid && digits >= 1 && j < n && in[j] == '}' && cp <= 0x10FFFF) {
+            if (valid && digits >= 1 && j < n && data[j] == '}' && cp <= 0x10FFFF) {
+              if constexpr (ProbeOnly) return true;
+              ensureStarted();
               if (!appendCodePoint(out, cp, cap, config.strip_null_bytes, flags, truncated)) {
                 break;
               }
               flags |= kCanonicalizeFlagBackslashDecoded;
-              changed = true;
               i = j + 1;
+              chunk_start = i;
               continue;
             }
           } else if (i + 5 < n) {
-            const int h0 = hexVal(in[i + 2]);
-            const int h1 = hexVal(in[i + 3]);
-            const int h2 = hexVal(in[i + 4]);
-            const int h3 = hexVal(in[i + 5]);
+            const int h0 = hexVal(data[i + 2]);
+            const int h1 = hexVal(data[i + 3]);
+            const int h2 = hexVal(data[i + 4]);
+            const int h3 = hexVal(data[i + 5]);
             if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
+              if constexpr (ProbeOnly) return true;
+              ensureStarted();
               const uint32_t cp = (static_cast<uint32_t>(h0) << 12) |
                                   (static_cast<uint32_t>(h1) << 8) |
                                   (static_cast<uint32_t>(h2) << 4) | static_cast<uint32_t>(h3);
@@ -548,18 +751,20 @@ private:
                 break;
               }
               flags |= kCanonicalizeFlagBackslashDecoded;
-              changed = true;
               i += 6;
+              chunk_start = i;
               continue;
             }
           }
-        } else if (next_c == '0' && i + 3 < n && in[i + 2] == '0' && hexVal(in[i + 3]) >= 0) {
+        } else if (next_c == '0' && i + 3 < n && data[i + 2] == '0' && hexVal(data[i + 3]) >= 0) {
           // Zero-padded CSS hex escape like \00003c or \00ff21 (up to 6 hex digits + optional ws).
+          if constexpr (ProbeOnly) return true;
+          ensureStarted();
           size_t j = i + 1;
           uint32_t cp = 0;
           size_t digits = 0;
           while (j < n && digits < 6) {
-            int d = hexVal(in[j]);
+            int d = hexVal(data[j]);
             if (d < 0) {
               break;
             }
@@ -567,23 +772,25 @@ private:
             ++digits;
             ++j;
           }
-          if (j < n && (in[j] == ' ' || in[j] == '\t' || in[j] == '\n' || in[j] == '\r')) {
+          if (j < n && (data[j] == ' ' || data[j] == '\t' || data[j] == '\n' || data[j] == '\r')) {
             ++j;
           }
           if (!appendCodePoint(out, cp, cap, config.strip_null_bytes, flags, truncated)) {
             break;
           }
           flags |= kCanonicalizeFlagBackslashDecoded;
-          changed = true;
           i = j;
+          chunk_start = i;
           continue;
         } else if (next_c >= '0' && next_c <= '7') {
           // Octal escape \0..\377 (1..3 octal digits).
+          if constexpr (ProbeOnly) return true;
+          ensureStarted();
           size_t j = i + 1;
           uint32_t val = 0;
           size_t digits = 0;
-          while (j < n && digits < 3 && in[j] >= '0' && in[j] <= '7') {
-            uint32_t next_val = (val << 3) | static_cast<uint32_t>(in[j] - '0');
+          while (j < n && digits < 3 && data[j] >= '0' && data[j] <= '7') {
+            uint32_t next_val = (val << 3) | static_cast<uint32_t>(data[j] - '0');
             if (next_val > 255) {
               break;
             }
@@ -596,8 +803,8 @@ private:
             break;
           }
           flags |= kCanonicalizeFlagBackslashDecoded;
-          changed = true;
           i = j;
+          chunk_start = i;
           continue;
         } else {
           char mapped = 0;
@@ -638,21 +845,94 @@ private:
             break;
           }
           if (is_escape) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
             if (!appendByte(out, mapped, cap, config.strip_null_bytes, flags, truncated)) {
               break;
             }
             flags |= kCanonicalizeFlagBackslashDecoded;
-            changed = true;
             i += 2;
+            chunk_start = i;
             continue;
           }
         }
       }
 
-      if (!appendByte(out, c, cap, config.strip_null_bytes, flags, truncated)) {
-        break;
+      // 6. Overlong UTF-8 ASCII encodings (strictly invalid RFC 3629 UTF-8; never matches valid
+      //    UTF-8 text such as CJK, European diacritics, Indic/Thai, or Emoji):
+      //    - 2-byte: 0xC0..0xC1 + 0x80..0xBF  (e.g. %c0%af -> '/', %c1%9c -> '\', %c0%ae -> '.')
+      //    - 3-byte: 0xE0 + 0x80..0x81 + 0x80..0xBF (e.g. %e0%80%af -> '/')
+      //    - 4-byte: 0xF0 + 0x80 + 0x80..0x81 + 0x80..0xBF (e.g. %f0%80%80%af -> '/')
+      if (u >= 0xC0u && config.decode_overlong_utf8) {
+        if ((u == 0xC0u || u == 0xC1u) && i + 1 < n) {
+          const uint8_t b1 = static_cast<uint8_t>(data[i + 1]);
+          if ((b1 & 0xC0u) == 0x80u) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
+            const uint32_t cp =
+                (static_cast<uint32_t>(u & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu);
+            if (!appendByte(out, static_cast<char>(cp), cap, config.strip_null_bytes, flags,
+                            truncated)) {
+              break;
+            }
+            flags |= kCanonicalizeFlagOverlongUtf8;
+            i += 2;
+            chunk_start = i;
+            continue;
+          }
+        } else if (u == 0xE0u && i + 2 < n) {
+          const uint8_t b1 = static_cast<uint8_t>(data[i + 1]);
+          const uint8_t b2 = static_cast<uint8_t>(data[i + 2]);
+          if ((b1 == 0x80u || b1 == 0x81u) && (b2 & 0xC0u) == 0x80u) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
+            const uint32_t cp =
+                (static_cast<uint32_t>(b1 & 0x3Fu) << 6) | static_cast<uint32_t>(b2 & 0x3Fu);
+            if (!appendByte(out, static_cast<char>(cp), cap, config.strip_null_bytes, flags,
+                            truncated)) {
+              break;
+            }
+            flags |= kCanonicalizeFlagOverlongUtf8;
+            i += 3;
+            chunk_start = i;
+            continue;
+          }
+        } else if (u == 0xF0u && i + 3 < n) {
+          const uint8_t b1 = static_cast<uint8_t>(data[i + 1]);
+          const uint8_t b2 = static_cast<uint8_t>(data[i + 2]);
+          const uint8_t b3 = static_cast<uint8_t>(data[i + 3]);
+          if (b1 == 0x80u && (b2 == 0x80u || b2 == 0x81u) && (b3 & 0xC0u) == 0x80u) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
+            const uint32_t cp =
+                (static_cast<uint32_t>(b2 & 0x3Fu) << 6) | static_cast<uint32_t>(b3 & 0x3Fu);
+            if (!appendByte(out, static_cast<char>(cp), cap, config.strip_null_bytes, flags,
+                            truncated)) {
+              break;
+            }
+            flags |= kCanonicalizeFlagOverlongUtf8;
+            i += 4;
+            chunk_start = i;
+            continue;
+          }
+        }
       }
+
+      // Literal trigger byte did not decode; leave chunk_start intact so it bulk-copies later.
       ++i;
+    }
+
+    if constexpr (!ProbeOnly) {
+      if (changed && !truncated && chunk_start < n) {
+        const size_t avail = cap - out.size();
+        const size_t rem = n - chunk_start;
+        if (rem > avail) {
+          out.append(data + chunk_start, avail);
+          truncated = true;
+        } else {
+          out.append(data + chunk_start, rem);
+        }
+      }
     }
 
     return changed;

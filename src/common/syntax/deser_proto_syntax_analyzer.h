@@ -45,6 +45,16 @@ namespace Syntax {
  *   `!!python/object/new`, `cos\nsystem`, `cposix\nsystem`)
  */
 class DeserProtoSyntaxAnalyzer final {
+private:
+  [[nodiscard]] static constexpr uint32_t alphaMaskOf(std::string_view s) noexcept {
+    uint32_t m = 0;
+    for (char c : s) {
+      if (c >= 'a' && c <= 'z') m |= (1u << (c - 'a'));
+      else if (c >= 'A' && c <= 'Z') m |= (1u << (c - 'A'));
+    }
+    return m;
+  }
+
 public:
   [[nodiscard]] static SyntaxVerdict analyze(std::string_view raw,
                                              const SyntaxConfig& cfg = {}) noexcept {
@@ -57,7 +67,7 @@ public:
     const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
     const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
 
-    // Single-pass sound byte-presence pre-gate: avoids 17 naive scans on benign strings.
+    // Single-pass sound byte-presence + 26-bit alpha bitmask pre-gate.
     bool has_underscore = false;
     bool has_bracket = false;
     bool has_dot = false;
@@ -70,7 +80,19 @@ public:
     bool has_at = false;
     bool has_lbrace = false;
     bool has_r_or_a = false;
+    uint32_t alpha_mask = 0;
     for (char c : input) {
+      const unsigned char u = static_cast<unsigned char>(c);
+      if (u >= 'a' && u <= 'z') {
+        alpha_mask |= (1u << (u - 'a'));
+        if (c == 'r' || c == 'a') has_r_or_a = true;
+        continue;
+      }
+      if (u >= 'A' && u <= 'Z') {
+        alpha_mask |= (1u << (u - 'A'));
+        if (c == 'A') has_r_or_a = true;
+        continue;
+      }
       switch (c) {
       case '_': has_underscore = true; break;
       case '[': has_bracket = true; break;
@@ -83,9 +105,6 @@ public:
       case '\n': has_nl = true; break;
       case '@': has_at = true; break;
       case '{': has_lbrace = true; break;
-      case 'r':
-      case 'a':
-      case 'A': has_r_or_a = true; break;
       default: break;
       }
     }
@@ -97,42 +116,87 @@ public:
     uint8_t score = 0;
     bool confirmed = false;
 
+    static constexpr uint32_t kMaskProto = alphaMaskOf("proto");
+    static constexpr uint32_t kMaskPrototype = alphaMaskOf("prototype");
+    static constexpr uint32_t kMaskCtorProto = alphaMaskOf("constructorprototype");
+    static constexpr uint32_t kMaskObjProto = alphaMaskOf("objectprototype");
+
     // 1. JS Prototype Pollution (`__proto__`, `constructor.prototype`, `[constructor][prototype]`)
-    if (has_underscore && (has_quote || has_squote || has_bracket || has_dot || has_colon || has_eq) &&
+    if (has_underscore && (alpha_mask & kMaskProto) == kMaskProto &&
+        (has_quote || has_squote || has_bracket || has_dot || has_colon || has_eq) &&
         detail::icontains(input, "__proto__")) {
       verdict.dialect_mask |= kDialectJs;
       verdict.addFlag(kDeserAstProtoPollution, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 94);
       confirmed = true;
     }
-    if ((has_dot || has_bracket || has_quote) &&
-        (detail::icontains(input, "constructor.prototype") ||
-         detail::icontains(input, "constructor[\"prototype\"]") ||
-         detail::icontains(input, "constructor['prototype']") ||
-         detail::icontains(input, "constructor[prototype]") ||
-         detail::icontains(input, "[constructor][prototype]") ||
-         detail::icontains(input, "[\"constructor\"][\"prototype\"]") ||
-         detail::icontains(input, "['constructor']['prototype']") ||
-         (has_quote && detail::icontains(input, "\"constructor\"") &&
-          detail::icontains(input, "\"prototype\"")))) {
-      verdict.dialect_mask |= kDialectJs;
-      verdict.addFlag(kDeserAstProtoPollution, 0, static_cast<uint32_t>(input.size()));
-      score = std::max<uint8_t>(score, 93);
-      confirmed = true;
+    if ((has_dot || has_bracket || has_quote) && (alpha_mask & kMaskPrototype) == kMaskPrototype) {
+      const bool ctor_hit =
+          (alpha_mask & kMaskCtorProto) == kMaskCtorProto &&
+          (detail::icontains(input, "constructor.prototype") ||
+           detail::icontains(input, "constructor[\"prototype\"]") ||
+           detail::icontains(input, "constructor['prototype']") ||
+           detail::icontains(input, "constructor[prototype]") ||
+           detail::icontains(input, "[constructor][prototype]") ||
+           detail::icontains(input, "[\"constructor\"][\"prototype\"]") ||
+           detail::icontains(input, "['constructor']['prototype']") ||
+           (has_quote && detail::icontains(input, "\"constructor\"") &&
+            detail::icontains(input, "\"prototype\"")));
+      const bool obj_hit =
+          !ctor_hit && (alpha_mask & kMaskObjProto) == kMaskObjProto &&
+          (detail::icontains(input, "object.prototype.") ||
+           detail::icontains(input, "object.prototype[") ||
+           detail::icontains(input, "object[\"prototype\"]") ||
+           detail::icontains(input, "object['prototype']"));
+      if (ctor_hit || obj_hit) {
+        verdict.dialect_mask |= kDialectJs;
+        verdict.addFlag(kDeserAstProtoPollution, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 93);
+        confirmed = true;
+      }
     }
 
-    // 2. Java Serialization magic & Fastjson/Jackson polymorphic @type gadget chains
+    // 2. Java Serialization magic & Fastjson/Jackson/SnakeYAML gadget chains
+    static constexpr uint32_t kMaskAced = alphaMaskOf("aced");
+    static constexpr uint32_t kMaskRoab = alphaMaskOf("roab");
     const bool has_java_magic =
-        has_r_or_a && (input.find("rO0AB") != std::string_view::npos ||
-                       detail::icontains(input, "aced0005"));
+        has_r_or_a &&
+        (((alpha_mask & kMaskRoab) == kMaskRoab && input.find("rO0AB") != std::string_view::npos) ||
+         ((alpha_mask & kMaskAced) == kMaskAced && detail::icontains(input, "aced0005")));
+
+    static constexpr uint32_t kMaskApacheColl = alphaMaskOf("orgapachecommonscollections");
+    static constexpr uint32_t kMaskJdbcRowSet = alphaMaskOf("comsunrowsetjdbcrowsetimpl");
+    static constexpr uint32_t kMaskInitialCtx = alphaMaskOf("javaxnaminginitialcontext");
+    static constexpr uint32_t kMaskXalan = alphaMaskOf("comsunorgapachexalan");
+    static constexpr uint32_t kMaskBcel = alphaMaskOf("orgapachebcelinternal");
+    static constexpr uint32_t kMaskC3p0 = alphaMaskOf("commchangevcp");
+    static constexpr uint32_t kMaskType = alphaMaskOf("type");
+    static constexpr uint32_t kMaskJava = alphaMaskOf("java");
     const bool has_java_class =
-        has_dot && (detail::icontains(input, "org.apache.commons.collections") ||
-                    detail::icontains(input, "com.sun.rowset.jdbcrowsetimpl") ||
-                    detail::icontains(input, "javax.naming.initialcontext") ||
-                    (has_at && has_quote && detail::icontains(input, "\"@type\"") &&
-                     (detail::icontains(input, "java.") || detail::icontains(input, "javax.") ||
-                      detail::icontains(input, "com.sun.") ||
-                      detail::icontains(input, "org.apache."))));
+        has_dot &&
+        (((alpha_mask & kMaskApacheColl) == kMaskApacheColl &&
+          detail::icontains(input, "org.apache.commons.collections")) ||
+         ((alpha_mask & kMaskJdbcRowSet) == kMaskJdbcRowSet &&
+          detail::icontains(input, "com.sun.rowset.jdbcrowsetimpl")) ||
+         ((alpha_mask & kMaskInitialCtx) == kMaskInitialCtx &&
+          detail::icontains(input, "javax.naming.initialcontext")) ||
+         ((alpha_mask & kMaskXalan) == kMaskXalan &&
+          detail::icontains(input, "com.sun.org.apache.xalan")) ||
+         ((alpha_mask & kMaskBcel) == kMaskBcel &&
+          detail::icontains(input, "org.apache.bcel.internal")) ||
+         ((alpha_mask & kMaskC3p0) == kMaskC3p0 &&
+          detail::icontains(input, "com.mchange.v2.c3p0")) ||
+         (has_bang && (alpha_mask & kMaskJava) == kMaskJava &&
+          (detail::icontains(input, "!!javax.script.") ||
+           detail::icontains(input, "!!java.net.urlclassloader") ||
+           detail::icontains(input, "!!java.lang.processbuilder") ||
+           detail::icontains(input, "!!java.lang.runtime"))) ||
+         (has_at && has_quote && (alpha_mask & kMaskType) == kMaskType &&
+          detail::icontains(input, "\"@type\"") &&
+          (detail::icontains(input, "java.") || detail::icontains(input, "javax.") ||
+           detail::icontains(input, "com.sun.") || detail::icontains(input, "org.apache.") ||
+           detail::icontains(input, "org.springframework.") ||
+           detail::icontains(input, "ch.qos.logback."))));
     if (has_java_magic || has_java_class) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstJavaGadget, 0, static_cast<uint32_t>(input.size()));
@@ -140,7 +204,7 @@ public:
       confirmed = true;
     }
 
-    // 3. PHP Object Serialization grammar: `O:<digits>:"<class>":<digits>:{` or `C:<digits>:"`
+    // 3. PHP Object Serialization grammar: `O:[+]<digits>:"<class>":[+]<digits>:{` or `C:...`
     if (has_colon && has_quote && has_lbrace && matchesPhpSerializedObject(input)) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstPhpObject, 0, static_cast<uint32_t>(input.size()));
@@ -148,13 +212,25 @@ public:
       confirmed = true;
     }
 
-    // 4. PyYAML / Python Pickle unsafe instantiation
+    // 4. PyYAML / Ruby YAML / Python Pickle unsafe instantiation
     const bool has_yaml = has_bang && (detail::icontains(input, "!!python/object/apply") ||
                                        detail::icontains(input, "!!python/object/new") ||
-                                       detail::icontains(input, "!!python/name:"));
+                                       detail::icontains(input, "!!python/object:") ||
+                                       detail::icontains(input, "!!python/name:") ||
+                                       detail::icontains(input, "!!python/module:") ||
+                                       detail::icontains(input, "!ruby/object:gem::") ||
+                                       detail::icontains(input, "!ruby/object:net::writeadapter"));
     const bool has_pickle = has_nl && (detail::icontains(input, "cos\nsystem") ||
+                                       detail::icontains(input, "cos\r\nsystem") ||
+                                       detail::icontains(input, "cos\npopen") ||
                                        detail::icontains(input, "cposix\nsystem") ||
-                                       detail::icontains(input, "csubprocess\npopen"));
+                                       detail::icontains(input, "cposix\r\nsystem") ||
+                                       detail::icontains(input, "cnt\nsystem") ||
+                                       detail::icontains(input, "csubprocess\npopen") ||
+                                       detail::icontains(input, "cbuiltins\neval") ||
+                                       detail::icontains(input, "cbuiltins\nexec") ||
+                                       detail::icontains(input, "c__builtin__\neval") ||
+                                       detail::icontains(input, "c__builtin__\nexec"));
     if (has_yaml || has_pickle) {
       verdict.dialect_mask |= kDialectDeser;
       verdict.addFlag(kDeserAstYamlPickle, 0, static_cast<uint32_t>(input.size()));
@@ -174,20 +250,24 @@ public:
 
 private:
   /**
-   * Strictly checks PHP serialize() object header syntax:
-   *   `O:<len>:"<classname>":<propcount>:{`  or  `C:<len>:"<classname>":<len>:{`
+   * Strictly checks PHP serialize() object header syntax, including CVE-2016-7124 `+` sign bypass:
+   *   `O:[+]<len>:"<classname>":[+]<propcount>:{`  or  `C:[+]<len>:"<classname>":[+]<len>:{`
    */
   [[nodiscard]] static bool matchesPhpSerializedObject(std::string_view s) noexcept {
     for (size_t i = 0; i + 8 < s.size(); ++i) {
-      if ((s[i] == 'O' || s[i] == 'C') && s[i + 1] == ':' && detail::isAsciiDigit(s[i + 2])) {
+      if ((s[i] == 'O' || s[i] == 'C') && s[i + 1] == ':') {
         size_t p = i + 2;
+        if (p < s.size() && (s[p] == '+' || s[p] == ' ')) ++p;
+        if (p >= s.size() || !detail::isAsciiDigit(s[p])) continue;
         while (p < s.size() && detail::isAsciiDigit(s[p])) ++p;
         if (p + 2 < s.size() && s[p] == ':' && s[p + 1] == '"') {
           p += 2;
           const size_t cls_start = p;
           while (p < s.size() && s[p] != '"' && (p - cls_start) < 128) ++p;
-          if (p + 3 < s.size() && s[p] == '"' && s[p + 1] == ':' && detail::isAsciiDigit(s[p + 2])) {
+          if (p + 3 < s.size() && s[p] == '"' && s[p + 1] == ':') {
             p += 2;
+            if (p < s.size() && (s[p] == '+' || s[p] == ' ')) ++p;
+            if (p >= s.size() || !detail::isAsciiDigit(s[p])) continue;
             while (p < s.size() && detail::isAsciiDigit(s[p])) ++p;
             if (p + 1 < s.size() && s[p] == ':' && s[p + 1] == '{') {
               return true;
@@ -251,29 +331,30 @@ public:
       }
     }
 
-    // 2. GraphQL Introspection / Deep Nesting / Alias Batching DoS
-    //    Supports BOTH explicit (`query { ... }`) and shorthand (`{ a1:login ... }`,
-    //    `{a{b{c{...}}}}`) GraphQL while excluding JSON objects (`{"query":{"a":...}}`).
-    if (has_lbrace && has_rbrace && looksLikeGraphQl(input)) {
-      if (detail::icontains(input, "__schema") || detail::icontains(input, "__type(")) {
-        verdict.dialect_mask |= kDialectGraphQl;
-        verdict.addFlag(kProtoAstGraphqlIntrospection, 0, static_cast<uint32_t>(input.size()));
-        score = std::max<uint8_t>(score, 84);
-        confirmed = true;
-      }
-      const uint32_t max_depth = measureBraceDepth(input);
-      if (max_depth >= 9) {
-        verdict.dialect_mask |= kDialectGraphQl;
-        verdict.addFlag(kProtoAstGraphqlDeepNest, 0, static_cast<uint32_t>(input.size()));
-        score = std::max<uint8_t>(score, 90);
-        confirmed = true;
-      }
-      const uint32_t alias_count = countGraphQlAliases(input);
-      if (alias_count >= 7) {
-        verdict.dialect_mask |= kDialectGraphQl;
-        verdict.addFlag(kProtoAstGraphqlAliasBatch, 0, static_cast<uint32_t>(input.size()));
-        score = std::max<uint8_t>(score, 88);
-        confirmed = true;
+    // 2. GraphQL Introspection / Deep Nesting / Alias Batching / Directive / Array Batch DoS
+    //    Supports raw (`query { ... }`, `{ a1:login ... }`, `{a{b{c{...}}}}`) AND JSON-wrapped
+    //    (`{"query": "{ __schema { ... } }"}`, `[{"query":"..."}, ...]`) while keeping pure
+    //    nested JSON objects (`{"query":{"a":...}}`) 0-FP.
+    if (has_lbrace && has_rbrace) {
+      if (looksLikeGraphQl(input)) {
+        inspectGraphQlDocument(input, verdict, score, confirmed);
+      } else if (has_quote && input.find("\"query\"") != std::string_view::npos) {
+        // Check JSON-wrapped GraphQL `"query": "..."` (only if value is a JSON string, never `{`).
+        std::array<char, 2048> gql_buf;
+        const size_t gql_len = extractJsonQueryString(input, gql_buf);
+        if (gql_len >= 4) {
+          const std::string_view gql_doc(gql_buf.data(), gql_len);
+          if (looksLikeGraphQl(gql_doc)) {
+            inspectGraphQlDocument(gql_doc, verdict, score, confirmed);
+          }
+        }
+        // Check GraphQL JSON array query batching DoS (`[{"query":...}, ...]` >= 10 entries).
+        if (countJsonGraphQlBatch(input) >= 10) {
+          verdict.dialect_mask |= kDialectGraphQl;
+          verdict.addFlag(kProtoAstGraphqlAliasBatch, 0, static_cast<uint32_t>(input.size()));
+          score = std::max<uint8_t>(score, 86);
+          confirmed = true;
+        }
       }
     }
 
@@ -317,10 +398,11 @@ public:
 
 private:
   [[nodiscard]] static size_t findCrlfHeaderInjection(std::string_view s) noexcept {
-    static constexpr std::array<std::string_view, 9> kInjectedHeaders = {
+    static constexpr std::array<std::string_view, 11> kInjectedHeaders = {
         "set-cookie:",        "location:",       "content-length:",
-        "transfer-encoding:", "content-type:",   "x-forwarded-",
-        "access-control-",    "http/1.",         "http/2",
+        "transfer-encoding:", "content-type:",   "content-disposition:",
+        "refresh:",           "x-forwarded-",    "access-control-",
+        "http/1.",            "http/2",
     };
     for (size_t i = 0; i < s.size(); ++i) {
       if (s[i] == '\r' || s[i] == '\n') {
@@ -386,14 +468,151 @@ private:
       score = std::max<uint8_t>(score, 92);
       confirmed = true;
     }
+    // Embedded attacker JWK (`{"alg":"RS256","jwk":{"kty":"RSA",...}}`, CVE-2018-0114) or x5c
+    if (detail::icontains(json, "\"alg\"") &&
+        ((detail::icontains(json, "\"jwk\"") && detail::icontains(json, "\"kty\"")) ||
+         (detail::icontains(json, "\"x5c\"") && json.find('[') != std::string_view::npos))) {
+      verdict.dialect_mask |= kDialectJwt;
+      verdict.addFlag(kProtoAstJwtHeaderAbuse, 0, static_cast<uint32_t>(json.size()));
+      score = std::max<uint8_t>(score, 90);
+      confirmed = true;
+    }
     if (detail::icontains(json, "\"kid\"") &&
         (detail::icontains(json, "../") || detail::icontains(json, "' union ") ||
-         detail::icontains(json, "/dev/null"))) {
+         detail::icontains(json, "/dev/null") || detail::icontains(json, "||") ||
+         detail::icontains(json, "$(") ||
+         (detail::icontains(json, "\"alg\"") &&
+          (json.find(';') != std::string_view::npos || json.find('|') != std::string_view::npos ||
+           json.find('`') != std::string_view::npos)))) {
       verdict.dialect_mask |= kDialectJwt;
       verdict.addFlag(kProtoAstJwtHeaderAbuse, 0, static_cast<uint32_t>(json.size()));
       score = std::max<uint8_t>(score, 94);
       confirmed = true;
     }
+  }
+
+  static void inspectGraphQlDocument(std::string_view doc, SyntaxVerdict& verdict, uint8_t& score,
+                                     bool& confirmed) noexcept {
+    if (detail::icontains(doc, "__schema") || detail::icontains(doc, "__type(")) {
+      verdict.dialect_mask |= kDialectGraphQl;
+      verdict.addFlag(kProtoAstGraphqlIntrospection, 0, static_cast<uint32_t>(doc.size()));
+      score = std::max<uint8_t>(score, 84);
+      confirmed = true;
+    }
+    const uint32_t max_depth = measureBraceDepth(doc);
+    if (max_depth >= 9) {
+      verdict.dialect_mask |= kDialectGraphQl;
+      verdict.addFlag(kProtoAstGraphqlDeepNest, 0, static_cast<uint32_t>(doc.size()));
+      score = std::max<uint8_t>(score, 90);
+      confirmed = true;
+    }
+    const uint32_t alias_count = countGraphQlAliases(doc);
+    if (alias_count >= 7) {
+      verdict.dialect_mask |= kDialectGraphQl;
+      verdict.addFlag(kProtoAstGraphqlAliasBatch, 0, static_cast<uint32_t>(doc.size()));
+      score = std::max<uint8_t>(score, 88);
+      confirmed = true;
+    }
+    const uint32_t dir_count = countGraphQlDirectives(doc);
+    if (dir_count >= 8) {
+      verdict.dialect_mask |= kDialectGraphQl;
+      verdict.addFlag(kProtoAstGraphqlAliasBatch, 0, static_cast<uint32_t>(doc.size()));
+      score = std::max<uint8_t>(score, 86);
+      confirmed = true;
+    }
+  }
+
+  /**
+   * Stack-extracts the JSON string value of `"query": "..."` (unescaping `\"`, `\n`, `\t`, `\\`)
+   * without heap allocation. Tracks `{`/`}` depth so quotes already unescaped by AutoCanonicalize
+   * inside GraphQL arguments (`a1:login(u:"a")`) do not prematurely truncate the query string.
+   */
+  [[nodiscard]] static size_t extractJsonQueryString(std::string_view s,
+                                                     std::array<char, 2048>& out) noexcept {
+    size_t pos = 0;
+    while ((pos = s.find("\"query\"", pos)) != std::string_view::npos) {
+      size_t p = pos + 7;
+      while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+      if (p < s.size() && s[p] == ':') {
+        ++p;
+        while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+        if (p < s.size() && s[p] == '"') {
+          ++p;
+          size_t out_len = 0;
+          int brace_depth = 0;
+          while (p < s.size() && out_len < out.size()) {
+            if (s[p] == '\\' && p + 1 < s.size()) {
+              const char esc = s[p + 1];
+              if (esc == 'n' || esc == 'r' || esc == 't') {
+                out[out_len++] = ' ';
+              } else {
+                out[out_len++] = esc;
+              }
+              p += 2;
+              continue;
+            }
+            if (s[p] == '{') {
+              ++brace_depth;
+            } else if (s[p] == '}' && brace_depth > 0) {
+              --brace_depth;
+            } else if (s[p] == '"' && brace_depth == 0) {
+              return out_len;
+            }
+            out[out_len++] = s[p++];
+          }
+          return out_len;
+        }
+      }
+      pos += 7;
+    }
+    return 0;
+  }
+
+  [[nodiscard]] static uint32_t countJsonGraphQlBatch(std::string_view s) noexcept {
+    // Only consider JSON arrays starting with `[` (after optional whitespace).
+    size_t start = 0;
+    while (start < s.size() && detail::isAsciiSpace(s[start])) ++start;
+    if (start >= s.size() || s[start] != '[') {
+      return 0;
+    }
+    uint32_t count = 0;
+    size_t pos = start + 1;
+    while ((pos = s.find("\"query\"", pos)) != std::string_view::npos) {
+      size_t p = pos + 7;
+      while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+      if (p < s.size() && s[p] == ':') {
+        ++p;
+        while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+        if (p < s.size() && s[p] == '"') {
+          if (++count >= 10) {
+            return count;
+          }
+        }
+      }
+      pos += 7;
+    }
+    return count;
+  }
+
+  [[nodiscard]] static uint32_t countGraphQlDirectives(std::string_view s) noexcept {
+    uint32_t count = 0;
+    bool in_str = false;
+    for (size_t i = 0; i + 1 < s.size(); ++i) {
+      if (s[i] == '\\' && in_str && i + 1 < s.size()) {
+        ++i;
+        continue;
+      }
+      if (s[i] == '"') {
+        in_str = !in_str;
+        continue;
+      }
+      if (!in_str && s[i] == '@' && detail::isAsciiAlpha(s[i + 1])) {
+        if (++count >= 8) {
+          return count;
+        }
+      }
+    }
+    return count;
   }
 
   [[nodiscard]] static int base64UrlVal(char c) noexcept {

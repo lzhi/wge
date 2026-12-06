@@ -127,4 +127,5 @@ message ExplainRecord {
   repeated string redacted_categories = 28;
   uint32 total_eval_us = 29;
   SessionRiskSnapshot session_snapshot = 30;
+  uint32 canonicalize_flags = 31;
 }

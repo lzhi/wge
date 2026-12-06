@@ -29,9 +29,54 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #include "engine.h"
 
 namespace Wge {
+
+namespace detail {
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+extern "C" {
+// Weak runtime probes for alternative allocators / sanitizers that may interpose malloc in host
+// processes (e.g. Envoy linked with gperftools or Abseil TCMalloc, jemalloc, ASan, or TSan).
+__attribute__((weak)) const char* tc_version(int*, int*, const char**);
+__attribute__((weak)) void* TCMallocInternalMalloc(size_t);
+__attribute__((weak)) int mallctl(const char*, void*, size_t*, void*, size_t);
+__attribute__((weak)) void __asan_init(void);
+__attribute__((weak)) void __tsan_init(void);
+}
+#endif
+
+/**
+ * Safely release free glibc arena pages back to the OS via malloc_trim(0).
+ * Automatically a no-op on non-glibc platforms, under ASan/TSan, or when the host binary links
+ * TCMalloc or jemalloc.
+ */
+inline bool trimHeapIfSupported() noexcept {
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+  return false;
+#endif
+#endif
+  if (reinterpret_cast<const void*>(&tc_version) != nullptr ||
+      reinterpret_cast<const void*>(&TCMallocInternalMalloc) != nullptr ||
+      reinterpret_cast<const void*>(&mallctl) != nullptr ||
+      reinterpret_cast<const void*>(&__asan_init) != nullptr ||
+      reinterpret_cast<const void*>(&__tsan_init) != nullptr) {
+    return false;
+  }
+  return ::malloc_trim(0) != 0;
+#else
+  return false;
+#endif
+}
+
+} // namespace detail
 
 /**
  * Lock-free RCU-style hot-reload manager for immutable Engine snapshots.
@@ -42,12 +87,20 @@ namespace Wge {
  *   mutex contention.
  * - In-flight transactions safely retain a shared_ptr<const Engine> via TransactionLease (or manual
  *   EnginePtr pin) so old engines stay alive until the last in-flight transaction finishes.
- * - Control-plane reloads are serialized via reload_mutex_ and fail atomically without disturbing
- *   the active snapshot.
+ * - Control-plane reloads are serialized via reload_mutex_, fail atomically without disturbing the
+ *   active snapshot, and retire the replaced snapshot outside reload_mutex_ (with optional glibc
+ *   arena trimming to prevent RSS fragmentation drift across rapid reloads).
  */
 class EngineSnapshotManager final {
 public:
   using EnginePtr = std::shared_ptr<const Engine>;
+
+  struct Config {
+    // Release freed glibc arena pages on the control-plane thread after retiring an old Engine
+    // snapshot outside reload_mutex_. Automatically a no-op on non-glibc, TCMalloc, jemalloc, and
+    // sanitizer builds.
+    bool trim_heap_on_reload{true};
+  };
 
   struct SnapshotInfo {
     uint64_t version{0};
@@ -103,7 +156,14 @@ public:
 public:
   EngineSnapshotManager() = default;
 
-  explicit EngineSnapshotManager(EnginePtr initial_engine) noexcept {
+  explicit EngineSnapshotManager(Config cfg) noexcept
+      : trim_heap_on_reload_(cfg.trim_heap_on_reload) {}
+
+  explicit EngineSnapshotManager(EnginePtr initial_engine) noexcept
+      : EngineSnapshotManager(std::move(initial_engine), Config{}) {}
+
+  EngineSnapshotManager(EnginePtr initial_engine, Config cfg) noexcept
+      : trim_heap_on_reload_(cfg.trim_heap_on_reload) {
     if (initial_engine) {
       current_.store(std::move(initial_engine), std::memory_order_release);
       version_.store(1, std::memory_order_release);
@@ -131,6 +191,9 @@ public:
       return {};
     }
     TransactionPtr tx = eng->makeTransaction();
+    if (!tx) {
+      return {};
+    }
     return TransactionLease(std::move(eng), std::move(tx));
   }
 
@@ -149,34 +212,75 @@ public:
   EnginePtr reset() noexcept { return swap(nullptr); }
 
   /**
+   * Enable or disable automatic post-retirement glibc heap trimming on control-plane reloads.
+   */
+  void setTrimHeapOnReload(bool enable) noexcept {
+    trim_heap_on_reload_.store(enable, std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool trimHeapOnReload() const noexcept {
+    return trim_heap_on_reload_.load(std::memory_order_relaxed);
+  }
+
+  /**
+   * Explicitly trigger allocator-safe heap trimming (no-op on non-glibc/TCMalloc/jemalloc/sanitizers).
+   */
+  static bool trimHeap() noexcept { return detail::trimHeapIfSupported(); }
+
+  /**
    * Build and atomically publish a new Engine snapshot using `builder`.
    *
    * `builder` must be invocable with zero arguments and return either
    * `std::expected<std::shared_ptr<Engine>, std::string>` or
    * `std::expected<std::shared_ptr<const Engine>, std::string>`.
    *
-   * On failure or null result, the previously active Engine snapshot remains intact.
+   * On failure, null result, or exception, the previously active Engine snapshot remains intact.
+   * The replaced snapshot is released outside `reload_mutex_` so large Engine destruction and
+   * optional glibc arena trimming never stall concurrent control-plane reloads.
    * @return New monotonically increasing snapshot version on success, or error string on failure.
    */
   template <typename Builder>
   std::expected<uint64_t, std::string> reloadFrom(Builder&& builder) {
-    std::lock_guard<std::mutex> lock(reload_mutex_);
+    EnginePtr prev;
+    uint64_t new_version = 0;
+    {
+      std::lock_guard<std::mutex> lock(reload_mutex_);
 
-    auto built = builder();
-    if (!built.has_value()) {
-      reload_failure_count_.fetch_add(1, std::memory_order_relaxed);
-      return std::unexpected<std::string>(std::move(built.error()));
+      bool succeeded = false;
+      struct FailureCounterGuard {
+        std::atomic<uint64_t>& counter;
+        bool& succeeded;
+        ~FailureCounterGuard() {
+          if (!succeeded) {
+            counter.fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+      } failure_guard{reload_failure_count_, succeeded};
+
+      auto built = builder();
+      if (!built.has_value()) {
+        return std::unexpected<std::string>(std::move(built.error()));
+      }
+
+      EnginePtr next = std::move(*built);
+      if (!next) {
+        return std::unexpected<std::string>("Engine snapshot builder returned nullptr");
+      }
+
+      prev = current_.exchange(std::move(next), std::memory_order_acq_rel);
+      new_version = version_.fetch_add(1, std::memory_order_acq_rel) + 1;
+      reload_success_count_.fetch_add(1, std::memory_order_relaxed);
+      succeeded = true;
     }
 
-    EnginePtr next = std::move(*built);
-    if (!next) {
-      reload_failure_count_.fetch_add(1, std::memory_order_relaxed);
-      return std::unexpected<std::string>("Engine snapshot builder returned nullptr");
+    // Retire the replaced Engine snapshot outside reload_mutex_ so destroying large Hyperscan /
+    // PCRE2 / ANTLR4 graphs never blocks subsequent reloads.
+    if (prev) {
+      prev.reset();
+      if (trim_heap_on_reload_.load(std::memory_order_relaxed)) {
+        (void)detail::trimHeapIfSupported();
+      }
     }
-
-    current_.store(std::move(next), std::memory_order_release);
-    const uint64_t new_version = version_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    reload_success_count_.fetch_add(1, std::memory_order_relaxed);
     return new_version;
   }
 
@@ -237,6 +341,7 @@ private:
   std::atomic<uint64_t> version_{0};
   std::atomic<uint64_t> reload_success_count_{0};
   std::atomic<uint64_t> reload_failure_count_{0};
+  std::atomic<bool> trim_heap_on_reload_{true};
   mutable std::mutex reload_mutex_;
 };
 
