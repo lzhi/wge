@@ -631,6 +631,7 @@ private:
       if (detail::iequals(word, "json_valid")) return TokKind::KwFuncSqlOnly;
       break;
     case 11:
+      if (detail::iequals(word, "distinctrow")) return TokKind::KwDistinct;
       if (detail::iequals(word, "gtid_subset")) return TokKind::KwFuncErr;
       if (detail::iequals(word, "system_user")) return TokKind::KwFuncStr;
       if (detail::iequals(word, "find_in_set")) return TokKind::KwFuncSqlOnly;
@@ -1568,6 +1569,12 @@ private:
           verdict.addFlag(kSqlAstStackedQuery, tok.offset, tok.length);
           score = std::max<uint8_t>(score, quote_broken ? 95 : 88);
           confirmed_ast = true;
+        } else if (nk == TokKind::Ident && detail::iequals(tokenText(input, ts.tokens[i + 1]), "shutdown") &&
+                   (quote_broken || has_eol_comment || i + 2 == ts.count ||
+                    ts.tokens[i + 2].kind == TokKind::Semicolon)) {
+          verdict.addFlag(kSqlAstStackedQuery, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, quote_broken ? 94 : 86);
+          confirmed_ast = true;
         } else if (nk == TokKind::Ident && i + 2 < ts.count &&
                    ts.tokens[i + 2].kind == TokKind::LParen) {
           const std::string_view fn = tokenText(input, ts.tokens[i + 1]);
@@ -1604,13 +1611,20 @@ private:
         }
       }
 
-      // 3b. Conditional SQL functions `ELT(<tautology>, ...)` / `IIF(<tautology>, ...)` in SQL
-      //     context, and MySQL `PROCEDURE ANALYSE(...)` error-based injection
+      // 3b. Conditional SQL functions `ELT(<tautology>, ...)` / `IIF(<tautology>, ...)`
+      //     and MySQL `PROCEDURE ANALYSE(...)`
+      const bool has_logical_prev =
+          (i > 0 && (ts.tokens[i - 1].kind == TokKind::KwAnd ||
+                     ts.tokens[i - 1].kind == TokKind::KwOr ||
+                     ts.tokens[i - 1].kind == TokKind::OpLogicalAnd ||
+                     ts.tokens[i - 1].kind == TokKind::KwSelect ||
+                     ts.tokens[i - 1].kind == TokKind::KwExec));
       if (tok.kind == TokKind::Ident && i + 1 < ts.count) {
         const std::string_view fn = tokenText(input, tok);
         if ((detail::iequals(fn, "elt") || detail::iequals(fn, "iif")) &&
             ts.tokens[i + 1].kind == TokKind::LParen &&
-            (quote_broken || has_eol_comment || has_sql_clause_kw || has_semicolon)) {
+            (quote_broken || has_eol_comment || has_sql_clause_kw || has_semicolon ||
+             has_logical_prev)) {
           uint16_t pos = static_cast<uint16_t>(i + 2);
           if (parseBooleanTautology(input, ts, pos, 0, cfg.max_recursion_depth, false,
                                     quote_broken, has_sql_terminator)) {
@@ -1624,6 +1638,31 @@ private:
           verdict.dialect_mask |= kDialectMySql;
           verdict.addFlag(kSqlAstErrorBased, tok.offset, tok.length);
           score = std::max<uint8_t>(score, 92);
+          confirmed_ast = true;
+        }
+      }
+      // 3c. SQL `CASE WHEN <cond> THEN ... END` boolean/error-based blind expression
+      if (tok.kind == TokKind::KwCase && i + 3 < ts.count &&
+          ts.tokens[i + 1].kind == TokKind::KwWhen &&
+          (quote_broken || has_eol_comment || has_sql_clause_kw || has_semicolon ||
+           has_logical_prev)) {
+        uint16_t cond_pos = static_cast<uint16_t>(i + 2);
+        const bool cond_taut = parseBooleanTautology(input, ts, cond_pos, 0,
+                                                     cfg.max_recursion_depth, false, quote_broken,
+                                                     has_sql_terminator);
+        bool has_then = false;
+        bool has_end = false;
+        const uint16_t scan_lim = static_cast<uint16_t>(std::min<uint32_t>(ts.count, i + 40u));
+        for (uint16_t s = static_cast<uint16_t>(i + 2); s < scan_lim; ++s) {
+          if (ts.tokens[s].kind == TokKind::KwThen) has_then = true;
+          else if (has_then && ts.tokens[s].kind == TokKind::KwEnd) {
+            has_end = true;
+            break;
+          }
+        }
+        if (has_then && has_end && (cond_taut || has_logical_prev || has_semicolon)) {
+          verdict.addFlag(kSqlAstTautology, tok.offset, tok.length);
+          score = std::max<uint8_t>(score, quote_broken ? 92 : 86);
           confirmed_ast = true;
         }
       }

@@ -62,7 +62,9 @@ public:
     const bool has_script_key = has_quote && detail::icontains(input, "\"script\"");
     const bool has_dot_paren =
         (input.find('.') != std::string_view::npos && input.find('(') != std::string_view::npos);
-    if (!has_dollar && !has_script_key && !has_dot_paren) {
+    const bool has_semi_paren =
+        (input.find(';') != std::string_view::npos && input.find('(') != std::string_view::npos);
+    if (!has_dollar && !has_script_key && !has_dot_paren && !has_semi_paren) {
       return verdict;
     }
 
@@ -155,6 +157,16 @@ public:
           }
         }
       }
+    }
+
+    // 2b. JavaScript busy-wait timing-blind NoSQL injection:
+    //     e.g. `0;var date=new Date(); do{curDate = new Date();}while(curDate-date<10000)`
+    if (!confirmed && input.find('(') != std::string_view::npos &&
+        detail::icontains(input, "new date()") && detail::icontains(input, "while(")) {
+      verdict.dialect_mask |= kDialectMongoNoSql;
+      verdict.addFlag(kNoSqlAstJsExec, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
     }
 
     // 3. Elasticsearch script injection (`"script"` + dangerous runtime/exec primitives)
@@ -425,7 +437,11 @@ public:
           (detail::icontains(input, " or ") || detail::icontains(input, " and ")) &&
           (detail::icontains(input, "count(") || detail::icontains(input, "string-length(") ||
            detail::icontains(input, "name()=") || detail::icontains(input, "local-name(") ||
-           detail::icontains(input, "position()=") || detail::icontains(input, "substring("));
+           detail::icontains(input, "position()=") || detail::icontains(input, "substring(") ||
+           detail::icontains(input, "contains(../") ||
+           detail::icontains(input, "starts-with(../") ||
+           detail::icontains(input, "contains(//") ||
+           detail::icontains(input, "starts-with(//"));
       if ((detail::icontains(input, "| //") || detail::icontains(input, "|//") ||
            detail::icontains(input, "']|") || detail::icontains(input, "\"]|")) &&
           (input.find('*') != std::string_view::npos ||
@@ -438,11 +454,13 @@ public:
       } else if (has_xpath_axis || has_quote_xpath_fn ||
                  detail::icontains(input, "count(//") ||
                  detail::icontains(input, "string-length(//") ||
+                 detail::icontains(input, "string(//") ||
                  detail::icontains(input, "substring(//") ||
                  detail::icontains(input, "starts-with(//") ||
                  detail::icontains(input, "contains(//") ||
                  detail::icontains(input, "normalize-space(//") ||
-                 detail::icontains(input, "local-name(//")) {
+                 detail::icontains(input, "local-name(//") ||
+                 (detail::icontains(input, "//") && detail::icontains(input, "/text()="))) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstXpathBreakout, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 88);

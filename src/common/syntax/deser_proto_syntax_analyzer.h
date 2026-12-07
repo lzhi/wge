@@ -1012,17 +1012,20 @@ public:
     bool has_dot = false;
     bool has_paren = false;
     bool has_ldap_op = false;
+    bool has_colon = false;
     for (char c : input) {
-      if (c == '\r' || c == '\n') has_crlf = true;
+      const unsigned char uc = static_cast<unsigned char>(c);
+      if (c == '\r' || c == '\n' || uc == 0xE5u) has_crlf = true;
       else if (c == '{') has_lbrace = true;
       else if (c == '}') has_rbrace = true;
       else if (c == '"') has_quote = true;
       else if (c == '.') has_dot = true;
       else if (c == '(' || c == ')') has_paren = true;
       else if (c == '*' || c == '|' || c == '&' || c == '=') has_ldap_op = true;
+      else if (c == ':') has_colon = true;
     }
     if (!has_crlf && !(has_lbrace && has_rbrace) && !has_quote && !has_dot &&
-        !(has_paren && has_ldap_op)) {
+        !(has_paren && has_ldap_op) && !(has_colon && has_ldap_op)) {
       return verdict;
     }
 
@@ -1095,8 +1098,9 @@ public:
       }
     }
 
-    // 4. RFC 4515 LDAP Filter Breakout (`*(|(mail=*))`, `*)(uid=*))(|(uid=*`, `*)(&`, `)(cn=))`)
-    if (has_paren && has_ldap_op) {
+    // 4. RFC 4515 LDAP Filter Breakout (`*(|(mail=*))`, `*)(uid=*))(|(uid=*`, `*)(&`, `)(cn=))`,
+    //    and extensible matching OID `:2.5.13.18:=`)
+    if ((has_paren || has_colon) && has_ldap_op) {
       if (const size_t lpos = findLdapFilterBreakout(input); lpos != std::string_view::npos) {
         verdict.dialect_mask |= kDialectHttpProto;
         verdict.addFlag(kProtoAstLdapFilterBreakout, static_cast<uint32_t>(lpos),
@@ -1180,17 +1184,30 @@ private:
         }
       }
     }
+    // Form D: RFC 4515 LDAP extensible matching rule OID (e.g. `userPassword:2.5.13.18:=123`)
+    const size_t oid_pos = s.find(":2.5.13.");
+    if (oid_pos != std::string_view::npos && oid_pos > 0 &&
+        detail::isAsciiAlpha(s[oid_pos - 1])) {
+      size_t q = oid_pos + 8;
+      while (q < n && (detail::isAsciiDigit(s[q]) || s[q] == '.')) ++q;
+      if (q + 1 < n && s[q] == ':' && s[q + 1] == '=') {
+        return oid_pos;
+      }
+    }
     return std::string_view::npos;
   }
 
   [[nodiscard]] static size_t findCrlfHeaderInjection(std::string_view s) noexcept {
-    static constexpr std::array<std::string_view, 11> kInjectedHeaders = {
+    static constexpr std::array<std::string_view, 18> kInjectedHeaders = {
         "set-cookie:",        "location:",       "content-length:",
         "transfer-encoding:", "content-type:",   "content-disposition:",
         "refresh:",           "x-forwarded-",    "access-control-",
-        "http/1.",            "http/2",
+        "http/1.",            "http/2",          "rcpt to:",
+        "mail from:",         "bcc:",            "v100 capability",
+        "quit\r",             "quit\n",          "fetch ",
     };
     for (size_t i = 0; i < s.size(); ++i) {
+      const unsigned char b0 = static_cast<unsigned char>(s[i]);
       if (s[i] == '\r' || s[i] == '\n') {
         size_t p = i + 1;
         while (p < s.size() && (s[p] == '\r' || s[p] == '\n')) ++p;
@@ -1204,6 +1221,18 @@ private:
         }
         // Advance past the entire CRLF run so repeated `\r\n\r\n...` stays strictly O(N).
         i = p - 1;
+      } else if (b0 == 0xE5u && i + 3 < s.size() &&
+                 static_cast<unsigned char>(s[i + 1]) == 0x98u &&
+                 (static_cast<unsigned char>(s[i + 2]) == 0x8Du ||
+                  static_cast<unsigned char>(s[i + 2]) == 0x8Au)) {
+        // Unicode CRLF low-byte truncation (`U+560D` %e5%98%8d -> '\r', `U+560A` %e5%98%8a -> '\n')
+        // ONLY flagged when immediately followed by an HTTP response header (0 FP on CJK text).
+        const std::string_view tail = s.substr(i + 3);
+        for (size_t h = 0; h < 11; ++h) {
+          if (detail::istartsWith(tail, kInjectedHeaders[h])) {
+            return i;
+          }
+        }
       }
     }
     return std::string_view::npos;
@@ -1279,7 +1308,18 @@ private:
 
   static void inspectGraphQlDocument(std::string_view doc, SyntaxVerdict& verdict, uint8_t& score,
                                      bool& confirmed) noexcept {
-    if (detail::icontains(doc, "__schema") || detail::icontains(doc, "__type(")) {
+    bool has_type_intro = false;
+    for (size_t tp = 0; tp + 7 <= doc.size(); ++tp) {
+      if (doc[tp] == '_' && doc[tp + 1] == '_' && detail::istartsWith(doc.substr(tp), "__type")) {
+        size_t q = tp + 6;
+        while (q < doc.size() && detail::isAsciiSpace(doc[q])) ++q;
+        if (q < doc.size() && doc[q] == '(') {
+          has_type_intro = true;
+          break;
+        }
+      }
+    }
+    if (detail::icontains(doc, "__schema") || has_type_intro) {
       verdict.dialect_mask |= kDialectGraphQl;
       verdict.addFlag(kProtoAstGraphqlIntrospection, 0, static_cast<uint32_t>(doc.size()));
       score = std::max<uint8_t>(score, 84);

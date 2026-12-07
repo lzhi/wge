@@ -219,7 +219,12 @@ public:
             inner = inner.substr(1, inner.size() - 2);
           }
           if (startsWithShellCommand(inner, nullptr, false, /*allow_subshell_cmds=*/true) ||
-              containsSensitiveShellTarget(inner)) {
+              containsSensitiveShellTarget(inner) ||
+              ((detail::istartsWith(inner, "printf ") || detail::istartsWith(inner, "echo ")) &&
+               (detail::icontains(inner, "|rev") || detail::icontains(inner, "| rev") ||
+                detail::icontains(inner, "|base64") || detail::icontains(inner, "| base64") ||
+                detail::icontains(inner, "|sh") || detail::icontains(inner, "| sh") ||
+                detail::icontains(inner, "|bash") || detail::icontains(inner, "| bash")))) {
             verdict.dialect_mask |= kDialectPosixShell;
             verdict.addFlag(kCmdAstSubshell, static_cast<uint32_t>(i),
                             static_cast<uint32_t>(close - i + 1));
@@ -228,14 +233,25 @@ public:
           }
         }
       } else if (input[i] == '`') {
-        // Skip Markdown triple-backtick fenced code blocks (```` ```lang\n...\n``` ````) so the 3rd
-        // backtick of ```` ```sh ```` is never mis-parsed as a POSIX `` `sh ...` `` subshell!
+        // Skip Markdown triple-backtick fenced code blocks (```` ```lang\n...\n``` ````) and
+        // RST/Markdown double-backtick inline code spans (```` ``code`` ````) so documentation
+        // like ```` ``run`` id, such as ``plugin_cache`` ```` is never mis-parsed as a POSIX
+        // single-backtick subshell (in POSIX shell, adjacent `` is an empty substitution!).
         if (i + 2 < n && input[i + 1] == '`' && input[i + 2] == '`') {
           const size_t fence_close = input.find("```", i + 3);
           if (fence_close != std::string_view::npos) {
             i = fence_close + 2;
           } else {
             i += 2;
+          }
+          continue;
+        }
+        if (i + 1 < n && input[i + 1] == '`') {
+          const size_t dbl_close = input.find("``", i + 2);
+          if (dbl_close != std::string_view::npos) {
+            i = dbl_close + 1;
+          } else {
+            i += 1;
           }
           continue;
         }
@@ -252,6 +268,29 @@ public:
           }
           i = close;
         }
+      }
+
+      // 3b. Obfuscated Bash ANSI-C here-string (`$0<<<$'\\...'`), Perl `@{[system ...]}`,
+      //     Ruby `Kernel.exec(...)`/`Kernel.system(...)`, Python `__import__('os'|'subprocess')`
+      //     and `eval(compile(...))` code execution primitives.
+      if (!confirmed && i == 0 &&
+          (input.find("<<<$'") != std::string_view::npos ||
+           input.find("<<<$\\'") != std::string_view::npos ||
+           (input.find("@{[") != std::string_view::npos &&
+            (detail::icontains(input, "system") || detail::icontains(input, "exec") ||
+             input.find('`') != std::string_view::npos)) ||
+           detail::icontains(input, "kernel.exec(") ||
+           detail::icontains(input, "kernel.system(") ||
+           (detail::icontains(input, "__import__(") &&
+            (detail::icontains(input, "'os'") || detail::icontains(input, "\"os\"") ||
+             detail::icontains(input, "subprocess"))) ||
+           (detail::icontains(input, "eval(compile(") &&
+            (detail::icontains(input, "popen") || detail::icontains(input, "system") ||
+             detail::icontains(input, "import os"))))) {
+        verdict.dialect_mask |= kDialectPosixShell;
+        verdict.addFlag(kCmdAstSubshell, 0, static_cast<uint32_t>(n));
+        score = std::max<uint8_t>(score, 94);
+        confirmed = true;
       }
 
       // 4. Command separators: `;`, `|`, `||`, `&&`, single `&` (Windows cmd.exe / bg), `\n`
@@ -455,6 +494,8 @@ public:
       if (detail::icontains(input, "org.apache.velocity.") ||
           detail::icontains(input, "$class.inspect(") ||
           detail::icontains(input, "$class.type") ||
+          detail::icontains(input, ".getclassloader(") ||
+          detail::icontains(input, ".listfiles()") ||
           (detail::icontains(input, "#set(") &&
            (detail::icontains(input, ".forname") || detail::icontains(input, ".getruntime") ||
             detail::icontains(input, ".exec(") || detail::icontains(input, ".class")))) {
@@ -489,21 +530,23 @@ public:
     }
 
     // Extract expressions inside template delimiters: {{...}}, {%...%}, ${...}, #{...}, %{...},
-    // *{...}, <%=...%>, <%...%>, <#...>, [#...]
+    // *{...}, !{...} (Pug/Jade), <%=...%>, <%-...%>, <%...%>, <#...>, [#...]
     struct Delim {
       std::string_view open;
       std::string_view close;
       uint32_t dialect;
       bool brace_nested;
     };
-    static constexpr std::array<Delim, 10> kDelims = {{
+    static constexpr std::array<Delim, 12> kDelims = {{
         {"{{", "}}", kDialectJinja2, false},
         {"{%", "%}", kDialectJinja2, false},
         {"${", "}", kDialectSpelOgnl, true},
         {"#{", "}", kDialectSpelOgnl, true},
         {"%{", "}", kDialectSpelOgnl, true},
         {"*{", "}", kDialectSpelOgnl, true},
+        {"!{", "}", kDialectJinja2, true},
         {"<%=", "%>", kDialectSpelOgnl, false},
+        {"<%-", "%>", kDialectSpelOgnl, false},
         {"<%", "%>", kDialectSpelOgnl, false},
         {"<#", ">", kDialectSpelOgnl, false},
         {"[#", "]", kDialectSpelOgnl, false},
@@ -513,7 +556,8 @@ public:
     for (const auto& d : kDelims) {
       size_t pos = 0;
       while ((pos = input.find(d.open, pos)) != std::string_view::npos) {
-        if (d.open == "<%" && pos + 2 < input.size() && input[pos + 2] == '=') {
+        if (d.open == "<%" && pos + 2 < input.size() &&
+            (input[pos + 2] == '=' || input[pos + 2] == '-')) {
           pos += 3;
           continue;
         }
@@ -591,7 +635,7 @@ public:
           confirmed = true;
         }
 
-        // 2. Java SpEL / OGNL / EL / Freemarker / Thymeleaf / Mako / JNDI / PHP / Ruby ERB
+        // 2. Java SpEL / OGNL / EL / Freemarker / Thymeleaf / Mako / JNDI / PHP / Ruby ERB / EJS
         const bool is_nested_jndi_obf =
             d.brace_nested &&
             ((expr.find("${") != std::string_view::npos &&
@@ -602,27 +646,45 @@ public:
                detail::icontains(expr, "::-") || detail::icontains(expr, "jndi:") ||
                detail::icontains(expr, "env:") || detail::icontains(expr, "sys:"))) ||
              detail::istartsWith(expr, "lower:") || detail::istartsWith(expr, "upper:") ||
-             detail::istartsWith(expr, "::-") || detail::istartsWith(expr, "jndi:"));
+             detail::istartsWith(expr, "::-") || detail::istartsWith(expr, "jndi:") ||
+             (detail::istartsWith(expr, "env:") && expr.find(":-") != std::string_view::npos));
         const bool is_ognl_ctx =
             d.brace_nested &&
             (detail::icontains(expr, "#context") || detail::icontains(expr, "#_memberaccess") ||
              detail::icontains(expr, "#request") || detail::icontains(expr, "#response") ||
+             detail::icontains(expr, "#servletcontext") ||
+             detail::icontains(expr, "#httpservletrequest") ||
+             detail::icontains(expr, "#ctx.") ||
              detail::icontains(expr, "ognlcontext"));
         const bool is_php_complex_exec =
             d.open == "${" &&
             (detail::icontains(expr, "@print(") || detail::icontains(expr, "system(") ||
              detail::icontains(expr, "passthru(") || detail::icontains(expr, "shell_exec("));
-        const bool is_erb_or_mako_exec =
-            (d.open == "<%=" || d.open == "<%") &&
-            (detail::icontains(expr, "file.open") || detail::icontains(expr, "io.popen") ||
+        const bool is_erb_ejs_mako_exec =
+            (d.open == "<%=" || d.open == "<%-" || d.open == "<%" || d.open == "!{") &&
+            (detail::icontains(expr, "file.open") || detail::icontains(expr, "file.read") ||
+             detail::icontains(expr, "io.popen") || detail::icontains(expr, "io.read") ||
+             detail::icontains(expr, "open3.") || detail::icontains(expr, "dir.entries") ||
+             detail::icontains(expr, "%x{") || detail::icontains(expr, "%x(") ||
+             detail::icontains(expr, "%x[") ||
              detail::icontains(expr, "kernel.") || detail::icontains(expr, "system(") ||
              detail::icontains(expr, "import os") || detail::icontains(expr, "import subprocess") ||
              detail::icontains(expr, "os.popen") || detail::icontains(expr, "os.system") ||
-             detail::icontains(expr, "open('|") || expr.find('`') != std::string_view::npos);
+             detail::icontains(expr, "open('|") || expr.find('`') != std::string_view::npos ||
+             detail::icontains(expr, "global.process") || detail::icontains(expr, "mainmodule") ||
+             detail::icontains(expr, "child_process") || detail::icontains(expr, "require(") ||
+             detail::icontains(expr, "fs.readfile") ||
+             ((d.open == "<%=" || d.open == "<%-") &&
+              (detail::icontains(expr, "process") || detail::icontains(expr, "global"))));
         const bool is_freemarker_new =
-            detail::icontains(expr, "?new()") &&
-            (detail::icontains(expr, "execute") || detail::icontains(expr, "objectconstructor") ||
-             detail::icontains(expr, "jythonruntime"));
+            (detail::icontains(expr, "?new()") &&
+             (detail::icontains(expr, "execute") || detail::icontains(expr, "objectconstructor") ||
+              detail::icontains(expr, "jythonruntime"))) ||
+            ((d.open == "<#" || d.open == "[#") && detail::istartsWith(expr, "assign") &&
+             (detail::icontains(expr, "default_wrapper") || detail::icontains(expr, "getfield(") ||
+              detail::icontains(expr, "newinstance") || detail::icontains(expr, "execute") ||
+              detail::icontains(expr, "command=") || detail::icontains(expr, "cmd="))) ||
+            detail::icontains(expr, ".newinstance(");
         const bool is_thymeleaf_inline_ctx =
             d.open == "${" && pos >= 2 && end + 2 < input.size() &&
             ((input[pos - 2] == '[' && (input[pos - 1] == '[' || input[pos - 1] == '(')) &&
@@ -640,9 +702,10 @@ public:
             detail::icontains(expr, "jndi:dns") || detail::icontains(expr, "jndi:iiop") ||
             detail::icontains(expr, "getclass().forname") ||
             detail::icontains(expr, ".getclass()") ||
+            detail::icontains(expr, ".getclassloader(") ||
             detail::icontains(expr, "system.exec") || detail::icontains(expr, "popen(") ||
             detail::icontains(expr, "eval(") || detail::icontains(expr, "exec(") ||
-            is_nested_jndi_obf || is_ognl_ctx || is_php_complex_exec || is_erb_or_mako_exec ||
+            is_nested_jndi_obf || is_ognl_ctx || is_php_complex_exec || is_erb_ejs_mako_exec ||
             is_freemarker_new || is_thymeleaf_inline_ctx) {
           verdict.addFlag(kSstiAstJavaRuntime, static_cast<uint32_t>(pos),
                           static_cast<uint32_t>(end + close_len - pos));
@@ -1487,10 +1550,28 @@ private:
     size_t end = start;
     size_t out_len = 0;
     out_was_obfuscated = false;
-    while (end < s.size() && !detail::isAsciiSpace(s[end]) && s[end] != ';' && s[end] != '|' &&
+    while (end < s.size() && s[end] != ' ' && s[end] != ';' && s[end] != '|' &&
            s[end] != '&' && s[end] != '>' && s[end] != '<' && s[end] != ')' && s[end] != '`' &&
            s[end] != ',' && s[end] != '}' && s[end] != ']' && s[end] != '=') {
       const char c = s[end];
+      // If `AutoCanonicalize` decoded `\t`, `\n`, `\r`, `\b`, `\f` inside an already-obfuscated
+      // shell command word (e.g. `c\\a\\t` -> `c\a<TAB>`, `\c''\a""\t` -> `\c''\a""<TAB>`),
+      // restore the eaten command letter instead of terminating the token.
+      if (c == '\t' || c == '\n' || c == '\r' || c == '\b' || c == '\f') {
+        if (out_was_obfuscated && out_len >= 1) {
+          const char restored = (c == '\t') ? 't' : (c == '\n') ? 'n' : (c == '\r') ? 'r'
+                              : (c == '\b') ? 'b' : 'f';
+          if (out_len < buf.size()) {
+            buf[out_len++] = restored;
+          }
+          ++end;
+          continue;
+        }
+        break;
+      }
+      if (detail::isAsciiSpace(c)) {
+        break;
+      }
       if (c == '$') {
         // Inline POSIX empty parameter/subshell splice inside command token (`w$@hoami`, `c$*at`,
         // `u$()name`, `c${}at`, `c${u}at` when followed immediately by letters of the command!)
@@ -1666,6 +1747,58 @@ private:
       return detail::istartsWith(arg, "query") || detail::istartsWith(arg, "save") ||
              detail::istartsWith(arg, "add") || detail::istartsWith(arg, "export");
     }
+    // Prose-safe `more` / `less`: require path/flag/filename argument and reject English prose
+    // like `; more than that, she became aware` or `; less likely to fail`.
+    if (detail::iequals(cmd, "more") || detail::iequals(cmd, "less")) {
+      if (after >= s.size()) return false;
+      size_t ap = after;
+      while (ap < s.size() && detail::isAsciiSpace(s[ap])) ++ap;
+      if (ap >= s.size()) return false;
+      if (s[ap] == '/' || s[ap] == '.' || s[ap] == '~' || s[ap] == '-' || s[ap] == '$' ||
+          s[ap] == '%' || s[ap] == '\\') {
+        return true;
+      }
+      size_t aw = ap;
+      while (aw < s.size() && (detail::isAsciiAlnum(s[aw]) || s[aw] == '_' || s[aw] == '.' ||
+                               s[aw] == '-' || s[aw] == '/')) {
+        ++aw;
+      }
+      const std::string_view arg = s.substr(ap, aw - ap);
+      if (arg.find('/') != std::string_view::npos || arg.find('.') != std::string_view::npos) {
+        return true;
+      }
+      if (detail::iequals(arg, "than") || detail::iequals(arg, "of") ||
+          detail::iequals(arg, "or") || detail::iequals(arg, "and") ||
+          detail::iequals(arg, "about") || detail::iequals(arg, "that") ||
+          detail::iequals(arg, "then") || detail::iequals(arg, "so") ||
+          detail::iequals(arg, "to") || detail::iequals(arg, "for") ||
+          detail::iequals(arg, "in") || detail::iequals(arg, "on") ||
+          detail::iequals(arg, "likely") || detail::iequals(arg, "importantly") ||
+          detail::iequals(arg, "information") || detail::iequals(arg, "details") ||
+          detail::iequals(arg, "is") || detail::iequals(arg, "are") ||
+          detail::iequals(arg, "was") || detail::iequals(arg, "were")) {
+        return false;
+      }
+      // Require single-word filename or sensitive target rather than multi-word English sentence.
+      return aw >= s.size() || s[aw] == ';' || s[aw] == '|' || s[aw] == '&';
+    }
+    // Windows `set /a <expr>` arithmetic injection (e.g. `| set /a 3482*7301`)
+    if (detail::iequals(cmd, "set")) {
+      if (after >= s.size()) return false;
+      size_t ap = after;
+      while (ap < s.size() && detail::isAsciiSpace(s[ap])) ++ap;
+      return detail::istartsWith(s.substr(ap), "/a ") || detail::istartsWith(s.substr(ap), "/a\t");
+    }
+    // `touch /tmp/...` / `touch -...` (require path/flag/file with dot/slash so prose `; touch base` never FPs)
+    if (detail::iequals(cmd, "touch")) {
+      if (after >= s.size()) return false;
+      size_t ap = after;
+      while (ap < s.size() && detail::isAsciiSpace(s[ap])) ++ap;
+      if (ap >= s.size()) return false;
+      const std::string_view arg = sliceCurrentShellSegment(s.substr(ap));
+      return s[ap] == '/' || s[ap] == '.' || s[ap] == '-' ||
+             arg.find('/') != std::string_view::npos || arg.find('.') != std::string_view::npos;
+    }
     bool matched_cmd = false;
     switch (cmd.size()) {
     case 2:
@@ -1686,7 +1819,6 @@ private:
     case 4:
       matched_cmd = detail::iequals(cmd, "curl") || detail::iequals(cmd, "wget") ||
                     detail::iequals(cmd, "head") || detail::iequals(cmd, "tail") ||
-                    detail::iequals(cmd, "less") || detail::iequals(cmd, "more") ||
                     detail::iequals(cmd, "ncat") || detail::iequals(cmd, "perl") ||
                     detail::iequals(cmd, "ruby") || detail::iequals(cmd, "node") ||
                     detail::iequals(cmd, "ping") || detail::iequals(cmd, "wmic") ||
@@ -1702,7 +1834,7 @@ private:
       matched_cmd = detail::iequals(cmd, "whoami") || detail::iequals(cmd, "netcat") ||
                     detail::iequals(cmd, "telnet") || detail::iequals(cmd, "python") ||
                     detail::iequals(cmd, "base64") || detail::iequals(cmd, "strace") ||
-                    detail::iequals(cmd, "ltrace");
+                    detail::iequals(cmd, "ltrace") || detail::iequals(cmd, "getent");
       break;
     case 7:
       matched_cmd = detail::iequals(cmd, "strings") || detail::iequals(cmd, "python3") ||

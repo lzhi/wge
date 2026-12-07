@@ -149,7 +149,7 @@ public:
       b.set('\'');
       return b;
     }();
-    return m.intersects(kMask) || (m.test('.') && m.test('('));
+    return m.intersects(kMask) || (m.test('.') && m.test('(')) || (m.test(';') && m.test('('));
   }
 
   [[nodiscard]] static bool mayMatchXxe(const detail::FastByteMask& m) noexcept {
@@ -186,6 +186,9 @@ public:
   }
 
   [[nodiscard]] static bool mayMatchProtocolAbuse(const detail::FastByteMask& m) noexcept {
+    if (!m.isPureAscii()) {
+      return true;
+    }
     static const detail::FastByteMask kMask = []() {
       detail::FastByteMask b;
       for (char c : std::string_view("\r\n{\".")) {
@@ -194,6 +197,7 @@ public:
       return b;
     }();
     return m.intersects(kMask) || (m.test('e') && m.test('y') && m.test('J')) ||
+           (m.test(':') && m.test('=')) ||
            ((m.test('(') || m.test(')')) &&
             (m.test('*') || m.test('|') || m.test('&') || m.test('=')));
   }
@@ -461,9 +465,157 @@ public:
           ext_cache->mcp = mcp_v;
         }
       }
+      // Bounded single-pass Base64 parameter value unwrapping (stack-only, zero-heap, O(n)):
+      // catches attacks smuggled inside Base64 query/form values like `id=MSB1bmlvbi...` or
+      // `id=PHNjcmlwdD...` without causing FPs on binary/UUID/JWT tokens (which decode to
+      // non-printable bytes or score PureData in AST).
+      if (!best.isBreakout() && raw_bounded.size() >= 12 && raw_bounded.size() <= 2048) {
+        char b64_buf[1024];
+        size_t dec_len = tryDecodeBase64ParamValue(raw_bounded, b64_buf, sizeof(b64_buf));
+        if (dec_len == 0 && target != raw_bounded && target.size() >= 12 && target.size() <= 2048) {
+          dec_len = tryDecodeBase64ParamValue(target, b64_buf, sizeof(b64_buf));
+        }
+        if (dec_len >= 6) {
+          const std::string_view dec_sv(b64_buf, dec_len);
+          const detail::FastByteMask dec_mask = detail::FastByteMask::compute(dec_sv);
+          SyntaxVerdict b64_v;
+          b64_v.lang = SyntaxLang::Sql;
+          auto pickB64 = [&](SyntaxVerdict cand) {
+            if (!cand.isBreakout()) return;
+            cand.evasion_depth =
+                static_cast<uint8_t>(std::min<uint32_t>(16u, cand.evasion_depth + canon_layers + 1u));
+            for (uint8_t ei = 0; ei < cand.evidence_count; ++ei) {
+              cand.evidence[ei].offset = 0;
+              cand.evidence[ei].length =
+                  static_cast<uint32_t>(std::min<size_t>(target.size(), 64u));
+            }
+            if (cand.confidence > b64_v.confidence ||
+                (cand.confidence == b64_v.confidence && !b64_v.isBreakout())) {
+              b64_v = cand;
+            }
+          };
+          if (mayMatchSql(dec_mask)) pickB64(SqlSyntaxAnalyzer::analyzeInjection(dec_sv, eff_cfg));
+          if (mayMatchXss(dec_mask)) pickB64(XssSyntaxAnalyzer::analyze(dec_sv, eff_cfg));
+          if (mayMatchShell(dec_mask)) pickB64(CmdSstiSyntaxAnalyzer::analyzeShell(dec_sv, eff_cfg));
+          if (mayMatchTemplate(dec_mask)) {
+            pickB64(CmdSstiSyntaxAnalyzer::analyzeTemplate(dec_sv, eff_cfg));
+          }
+          if (mayMatchXxe(dec_mask)) pickB64(XxeSyntaxAnalyzer::analyze(dec_sv, eff_cfg));
+          if (mayMatchDeserProto(dec_mask, dec_sv.size())) {
+            pickB64(DeserProtoSyntaxAnalyzer::analyze(dec_sv, eff_cfg));
+          }
+          // Decoded absolute sensitive Unix/Windows LFI path (e.g. `f=L2V0Yy9wYXNzd2Q=` -> `/etc/passwd`)
+          if (!b64_v.isBreakout() &&
+              (detail::icontains(dec_sv, "/etc/passwd") ||
+               detail::icontains(dec_sv, "/etc/shadow") ||
+               detail::icontains(dec_sv, "/proc/self/") ||
+               detail::icontains(dec_sv, "win.ini") ||
+               detail::icontains(dec_sv, "boot.ini") ||
+               dec_sv.find("../") != std::string_view::npos ||
+               dec_sv.find("..\\") != std::string_view::npos)) {
+            SyntaxVerdict lfi_v;
+            lfi_v.lang = SyntaxLang::ShellCmd;
+            lfi_v.context = ExecutionContext::ConfirmedBreakout;
+            lfi_v.confidence = 82;
+            lfi_v.evasion_depth =
+                static_cast<uint8_t>(std::min<uint32_t>(16u, canon_layers + 1u));
+            lfi_v.addFlag(kCmdAstSensitiveTarget, 0,
+                          static_cast<uint32_t>(std::min<size_t>(target.size(), 64u)));
+            b64_v = lfi_v;
+          }
+          if (b64_v.isBreakout()) {
+            pick(b64_v);
+          }
+        }
+      }
       return best;
     }
     }
+  }
+
+  [[nodiscard]] static size_t tryDecodeBase64ParamValue(std::string_view input, char* out,
+                                                        size_t out_cap) noexcept {
+    // Reject obvious JWTs (`eyJ... . ... . ...`) or multi-word prose immediately.
+    if (input.size() < 12 || input.size() > 2048) return 0;
+    // Extract value after optional `key=` (only simple identifier key before first `=`)
+    std::string_view cand = input;
+    const size_t eq = input.find('=');
+    if (eq != std::string_view::npos && eq > 0 && eq <= 32) {
+      bool valid_key = true;
+      for (size_t k = 0; k < eq; ++k) {
+        const char kc = input[k];
+        if (!detail::isAsciiAlnum(kc) && kc != '_' && kc != '-' && kc != '.') {
+          valid_key = false;
+          break;
+        }
+      }
+      if (valid_key) {
+        cand = input.substr(eq + 1);
+        const size_t amp = cand.find('&');
+        if (amp != std::string_view::npos) {
+          cand = cand.substr(0, amp);
+        }
+      }
+    }
+    if (cand.size() < 12 || cand.size() > 1360 || (cand.size() % 4) != 0) return 0;
+    if (cand.size() >= 3 && cand[0] == 'e' && cand[1] == 'y' && cand[2] == 'J') {
+      // Let JWT/JSON analyzers handle JWTs natively without redundant decode.
+      return 0;
+    }
+    static constexpr int8_t kB64[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    size_t out_n = 0;
+    size_t printable = 0;
+    bool has_meta = false;
+    bool has_alpha = false;
+    for (size_t i = 0; i < cand.size(); i += 4) {
+      const int8_t v0 = kB64[static_cast<uint8_t>(cand[i])];
+      const int8_t v1 = kB64[static_cast<uint8_t>(cand[i + 1])];
+      const int8_t v2 = kB64[static_cast<uint8_t>(cand[i + 2])];
+      const int8_t v3 = kB64[static_cast<uint8_t>(cand[i + 3])];
+      if (v0 < 0 || v1 < 0 || v2 == -1 || v3 == -1) return 0;
+      if (v2 == -2 && (v3 != -2 || i + 4 != cand.size())) return 0;
+      if (v3 == -2 && i + 4 != cand.size()) return 0;
+      const uint32_t triple = (static_cast<uint32_t>(v0) << 18) |
+                              (static_cast<uint32_t>(v1) << 12) |
+                              (static_cast<uint32_t>(v2 == -2 ? 0 : v2) << 6) |
+                              static_cast<uint32_t>(v3 == -2 ? 0 : v3);
+      const size_t bytes_this = (v2 == -2) ? 1u : (v3 == -2 ? 2u : 3u);
+      if (out_n + bytes_this > out_cap) return 0;
+      const uint8_t bs[3] = {static_cast<uint8_t>((triple >> 16) & 0xFFu),
+                             static_cast<uint8_t>((triple >> 8) & 0xFFu),
+                             static_cast<uint8_t>(triple & 0xFFu)};
+      for (size_t b = 0; b < bytes_this; ++b) {
+        const uint8_t ch = bs[b];
+        out[out_n++] = static_cast<char>(ch);
+        if ((ch >= 0x20u && ch <= 0x7Eu) || ch == '\t' || ch == '\n' || ch == '\r') {
+          ++printable;
+          if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) has_alpha = true;
+          if (ch == '<' || ch == '\'' || ch == '"' || ch == '(' || ch == '/' || ch == ';' ||
+              ch == '$' || ch == '{' || ch == ' ') {
+            has_meta = true;
+          }
+        }
+      }
+    }
+    if (out_n < 6 || !has_alpha || !has_meta || printable * 20 < out_n * 19) return 0;
+    return out_n;
   }
 
   [[nodiscard]] static SyntaxVerdict analyze(std::string_view raw, SyntaxLang lang = SyntaxLang::Any,
@@ -475,29 +627,41 @@ public:
     }
 
     const SyntaxConfig eff_cfg = normalizeConfig(cfg);
-    const std::string_view bounded =
+    auto evalWindow = [&](std::string_view win) -> SyntaxVerdict {
+      if (lang == SyntaxLang::DbSql) {
+        return SqlSyntaxAnalyzer::analyzeFullSql(win, eff_cfg);
+      }
+      std::string_view target = win;
+      uint8_t canon_layers = 0;
+      CanonicalizeResult canon_holder;
+      if (eff_cfg.enable_auto_canonicalize) {
+        canon_holder = AutoCanonicalize::canonicalize(win);
+        if (canon_holder.modified()) {
+          target = canon_holder.view();
+          canon_layers =
+              static_cast<uint8_t>(std::min<uint32_t>(16u, canon_holder.layers_decoded_));
+        }
+      }
+      const detail::FastByteMask raw_mask = detail::FastByteMask::compute(win);
+      const detail::FastByteMask target_mask =
+          canon_holder.modified() ? detail::FastByteMask::compute(target) : raw_mask;
+      return analyzePreCanonicalized(win, target, canon_layers, raw_mask, target_mask, lang,
+                                     eff_cfg);
+    };
+
+    const std::string_view head =
         raw.size() > eff_cfg.max_input_bytes ? raw.substr(0, eff_cfg.max_input_bytes) : raw;
-
-    if (lang == SyntaxLang::DbSql) {
-      return SqlSyntaxAnalyzer::analyzeFullSql(bounded, eff_cfg);
-    }
-
-    std::string_view target = bounded;
-    uint8_t canon_layers = 0;
-    CanonicalizeResult canon_holder;
-    if (eff_cfg.enable_auto_canonicalize) {
-      canon_holder = AutoCanonicalize::canonicalize(bounded);
-      if (canon_holder.modified()) {
-        target = canon_holder.view();
-        canon_layers = static_cast<uint8_t>(std::min<uint32_t>(16u, canon_holder.layers_decoded_));
+    SyntaxVerdict v = evalWindow(head);
+    // Head + Tail windowing defeats 8KB-256KB leading-padding WAF bypasses in strictly O(cap).
+    if (raw.size() > eff_cfg.max_input_bytes && !v.isBreakout()) {
+      const std::string_view tail = raw.substr(raw.size() - eff_cfg.max_input_bytes);
+      const SyntaxVerdict tail_v = evalWindow(tail);
+      if (tail_v.confidence > v.confidence ||
+          (tail_v.confidence == v.confidence && tail_v.isBreakout() && !v.isBreakout())) {
+        v = tail_v;
       }
     }
-
-    const detail::FastByteMask raw_mask = detail::FastByteMask::compute(bounded);
-    const detail::FastByteMask target_mask =
-        canon_holder.modified() ? detail::FastByteMask::compute(target) : raw_mask;
-    return analyzePreCanonicalized(bounded, target, canon_layers, raw_mask, target_mask, lang,
-                                   eff_cfg);
+    return v;
   }
 };
 

@@ -230,47 +230,76 @@ public:
         v.evidence_count = 0;
       };
 
-      if (in.preferred_lang != Syntax::SyntaxLang::Any) {
-        if (is_code_or_prompt) {
+      auto runSyntaxWindow = [&](std::string_view win_raw, std::string_view win_target,
+                                 uint8_t win_layers, const Syntax::detail::FastByteMask& win_rmask,
+                                 const Syntax::detail::FastByteMask& win_tmask,
+                                 Syntax::SyntaxExtCache* cache_ptr) {
+        if (in.preferred_lang != Syntax::SyntaxLang::Any) {
+          if (is_code_or_prompt) {
+            out.reason_flags |= kReasonPromptMcpDomain;
+          }
+          pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask, in.preferred_lang,
+              eff_syntax_cfg, cache_ptr));
+        } else if (is_code_or_prompt) {
+          // CodeOrPrompt: evaluate Prompt/MCP AND SSRF AST so IMDS/internal URLs cannot bypass.
           out.reason_flags |= kReasonPromptMcpDomain;
+          pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask,
+              Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, cache_ptr));
+          Syntax::SyntaxVerdict ssrf_v = Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask, Syntax::SyntaxLang::SsrfUrl,
+              eff_syntax_cfg, cache_ptr);
+          suppressProseLoopbackSsrf(win_target, ssrf_v);
+          if (cache_ptr && cache_ptr->has_ssrf) cache_ptr->ssrf = ssrf_v;
+          pickSyntax(ssrf_v);
+        } else if (is_free_text) {
+          // FreeText (comments/Markdown): evaluate XSS, SSTI, SSRF, and Prompt/MCP while keeping
+          // noisy SQL/Shell prose suppressed.
+          pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask, Syntax::SyntaxLang::HtmlJs,
+              eff_syntax_cfg, cache_ptr));
+          pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask, Syntax::SyntaxLang::Template,
+              eff_syntax_cfg, cache_ptr));
+          Syntax::SyntaxVerdict ssrf_v = Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask, Syntax::SyntaxLang::SsrfUrl,
+              eff_syntax_cfg, cache_ptr);
+          suppressProseLoopbackSsrf(win_target, ssrf_v);
+          if (cache_ptr && cache_ptr->has_ssrf) cache_ptr->ssrf = ssrf_v;
+          pickSyntax(ssrf_v);
+          pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask,
+              Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, cache_ptr));
+        } else {
+          pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
+              win_raw, win_target, win_layers, win_rmask, win_tmask, Syntax::SyntaxLang::Any,
+              eff_syntax_cfg, cache_ptr));
         }
-        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask, in.preferred_lang,
-            eff_syntax_cfg, &ext_cache);
-      } else if (is_code_or_prompt) {
-        // CodeOrPrompt: evaluate Prompt/MCP AND SSRF AST so IMDS/internal URLs cannot bypass.
-        out.reason_flags |= kReasonPromptMcpDomain;
-        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask,
-            Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, &ext_cache);
-        Syntax::SyntaxVerdict ssrf_v = Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::SsrfUrl,
-            eff_syntax_cfg, &ext_cache);
-        suppressProseLoopbackSsrf(target, ssrf_v);
-        if (ext_cache.has_ssrf) ext_cache.ssrf = ssrf_v;
-        pickSyntax(ssrf_v);
-      } else if (is_free_text) {
-        // FreeText (comments/Markdown): evaluate XSS, SSTI, SSRF, and Prompt/MCP while keeping
-        // noisy SQL/Shell prose suppressed.
-        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::HtmlJs,
-            eff_syntax_cfg, &ext_cache);
-        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask,
-            Syntax::SyntaxLang::Template, eff_syntax_cfg, &ext_cache));
-        Syntax::SyntaxVerdict ssrf_v = Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::SsrfUrl,
-            eff_syntax_cfg, &ext_cache);
-        suppressProseLoopbackSsrf(target, ssrf_v);
-        if (ext_cache.has_ssrf) ext_cache.ssrf = ssrf_v;
-        pickSyntax(ssrf_v);
-        pickSyntax(Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask,
-            Syntax::SyntaxLang::McpJsonRpc, eff_syntax_cfg, &ext_cache));
-      } else {
-        out.syntax = Syntax::SyntaxEngine::analyzePreCanonicalized(
-            raw_bounded, target, clamped_layers, raw_mask, target_mask, Syntax::SyntaxLang::Any,
-            eff_syntax_cfg, &ext_cache);
+      };
+
+      runSyntaxWindow(raw_bounded, target, clamped_layers, raw_mask, target_mask, &ext_cache);
+
+      // Head + Tail windowing: when payload exceeds syntax cap (e.g. 8KB-256KB leading padding
+      // bypass) and head did not confirm breakout, also inspect the bounded tail window in O(cap).
+      if (in.payload.size() > eff_syntax_cfg.max_input_bytes && !out.syntax.isBreakout()) {
+        const std::string_view tail_raw =
+            in.payload.substr(in.payload.size() - eff_syntax_cfg.max_input_bytes);
+        CanonicalizeResult tail_canon;
+        std::string_view tail_target = tail_raw;
+        uint8_t tail_layers = 0;
+        if (eff_syntax_cfg.enable_auto_canonicalize &&
+            in.preferred_lang != Syntax::SyntaxLang::DbSql) {
+          tail_canon = AutoCanonicalize::canonicalize(tail_raw);
+          tail_target = tail_canon.view();
+          tail_layers =
+              static_cast<uint8_t>(std::min<uint32_t>(16u, tail_canon.layers_decoded_));
+        }
+        const Syntax::detail::FastByteMask tail_rmask =
+            Syntax::detail::FastByteMask::compute(tail_raw);
+        const Syntax::detail::FastByteMask tail_tmask =
+            tail_canon.modified() ? Syntax::detail::FastByteMask::compute(tail_target) : tail_rmask;
+        runSyntaxWindow(tail_raw, tail_target, tail_layers, tail_rmask, tail_tmask, nullptr);
       }
 
       // Reuse pre-canonicalized text + ext_cache in SemanticScorer when payload fits syntax cap.
@@ -285,6 +314,14 @@ public:
             raw_bounded, target, canon_layers, canon_flags, target_mask, in.field_type, &precomp);
       } else {
         out.semantic = SemanticScorer::scoreWithContext(in.payload, in.field_type);
+        if (!out.syntax.isBreakout() && out.semantic.max_score < 70 &&
+            in.payload.size() > 16384u) {
+          const SemanticResult tail_sem = SemanticScorer::scoreWithContext(
+              in.payload.substr(in.payload.size() - 16384u), in.field_type);
+          if (tail_sem.max_score > out.semantic.max_score) {
+            out.semantic = tail_sem;
+          }
+        }
       }
     } else {
       out.syntax.lang = in.preferred_lang;
