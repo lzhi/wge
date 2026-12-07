@@ -317,8 +317,10 @@ public:
 
     const bool has_xml_angle = (input.find('<') != std::string_view::npos);
     const bool has_xpath_char = (input.find('\'') != std::string_view::npos) ||
+                                (input.find('"') != std::string_view::npos) ||
                                 (input.find('|') != std::string_view::npos) ||
-                                (input.find("//") != std::string_view::npos);
+                                (input.find("//") != std::string_view::npos) ||
+                                (input.find("::") != std::string_view::npos);
     if (!has_xml_angle && !has_xpath_char) {
       return verdict;
     }
@@ -379,7 +381,8 @@ public:
         }
       }
 
-      // 5. XInclude (any namespace prefix bound to 2001/XInclude or `<xi:include`) & XSLT
+      // 5. XInclude (any namespace prefix bound to 2001/XInclude or `<xi:include`), XSLT,
+      //    `<?import implementation="...">`, and XML Data Island `<xml src="...">` external fetch
       if (detail::icontains(input, "href=") &&
           (detail::icontains(input, "<xi:include") ||
            (detail::icontains(input, ":include") &&
@@ -389,12 +392,16 @@ public:
         score = std::max<uint8_t>(score, 92);
         confirmed = true;
       }
-      if (detail::icontains(input, "<xsl:") &&
-          (detail::icontains(input, "document(") || detail::icontains(input, "system-property(") ||
-           detail::icontains(input, "unparsed-text(") ||
-           detail::icontains(input, "php:function(") ||
-           detail::icontains(input, "<xsl:import") ||
-           detail::icontains(input, "<xsl:include"))) {
+      if ((detail::icontains(input, "<xsl:") &&
+           (detail::icontains(input, "document(") || detail::icontains(input, "system-property(") ||
+            detail::icontains(input, "unparsed-text(") ||
+            detail::icontains(input, "php:function(") ||
+            detail::icontains(input, "<xsl:import") ||
+            detail::icontains(input, "<xsl:include"))) ||
+          (detail::icontains(input, "<?import") && detail::icontains(input, "implementation=")) ||
+          (detail::icontains(input, "<xml") && detail::icontains(input, "src=") &&
+           (detail::icontains(input, "datasrc=") || detail::icontains(input, "http://") ||
+            detail::icontains(input, "https://")))) {
         verdict.dialect_mask |= kDialectXmlDtd;
         verdict.addFlag(kXxeAstXinclude, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 90);
@@ -402,8 +409,23 @@ public:
       }
     }
 
-    // 6. XPath injection breakout (`'] | //user/*`, `count(//*)`, `string-length(//password)`)
+    // 6. XPath injection breakout (`'] | //user/*`, `count(//*)`, `count(/child::node())`,
+    //    `' or name()='`, `' and count(/*)=1`)
     if (has_xpath_char) {
+      const bool has_xpath_axis =
+          input.find("::") != std::string_view::npos &&
+          (detail::icontains(input, "/child::") || detail::icontains(input, "/descendant::") ||
+           detail::icontains(input, "/ancestor::") || detail::icontains(input, "/parent::") ||
+           detail::icontains(input, "/following::") ||
+           detail::icontains(input, "/following-sibling::") ||
+           detail::icontains(input, "/preceding::"));
+      const bool has_quote_xpath_fn =
+          (input.find('\'') != std::string_view::npos ||
+           input.find('"') != std::string_view::npos) &&
+          (detail::icontains(input, " or ") || detail::icontains(input, " and ")) &&
+          (detail::icontains(input, "count(") || detail::icontains(input, "string-length(") ||
+           detail::icontains(input, "name()=") || detail::icontains(input, "local-name(") ||
+           detail::icontains(input, "position()=") || detail::icontains(input, "substring("));
       if ((detail::icontains(input, "| //") || detail::icontains(input, "|//") ||
            detail::icontains(input, "']|") || detail::icontains(input, "\"]|")) &&
           (input.find('*') != std::string_view::npos ||
@@ -413,7 +435,8 @@ public:
         verdict.addFlag(kXxeAstXpathBreakout, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 90);
         confirmed = true;
-      } else if (detail::icontains(input, "count(//") ||
+      } else if (has_xpath_axis || has_quote_xpath_fn ||
+                 detail::icontains(input, "count(//") ||
                  detail::icontains(input, "string-length(//") ||
                  detail::icontains(input, "substring(//") ||
                  detail::icontains(input, "starts-with(//") ||

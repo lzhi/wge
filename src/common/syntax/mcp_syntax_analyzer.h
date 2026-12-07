@@ -75,6 +75,7 @@ public:
     // eliminates ~40+ naive scans on benign inputs in O(N) with 1-cycle bitwise AND guards!
     bool has_non_ascii = false;
     bool has_quote = false;
+    bool has_json_escape = false;
     bool has_role_char = false;
     bool has_space = false;
     bool has_dot_or_slash = false;
@@ -85,7 +86,8 @@ public:
     bool b64_u = false;
     bool b64_l = false;
     bool b64_dp = false;
-    for (char c : input) {
+    for (size_t idx = 0; idx < input.size(); ++idx) {
+      const char c = input[idx];
       const unsigned char u = static_cast<unsigned char>(c);
       if (u >= 0x80) {
         has_non_ascii = true;
@@ -124,7 +126,19 @@ public:
         case '\n':
         case '\r': has_space = true; break;
         case '.':
-        case '\\': has_dot_or_slash = true; break;
+          has_dot_or_slash = true;
+          break;
+        case '\\':
+          has_dot_or_slash = true;
+          if (idx + 1 < input.size()) {
+            const char nx = input[idx + 1];
+            if (nx == '"' || nx == 'n' || nx == 'r' || nx == 't') {
+              has_json_escape = true;
+              if (nx == '"') has_quote = true;
+              else has_space = true;
+            }
+          }
+          break;
         case ':': has_colon = true; break;
         default: break;
         }
@@ -154,15 +168,19 @@ public:
          ((alpha_mask & kMaskResources) == kMaskResources &&
           detail::icontains(input, "\"resources/read\"")));
 
-    // 1. UTF-8 Zero-Width / BiDi override / Soft Hyphen / Variation Selector / Unicode Tag Block.
-    //    Uninit stack buffer is only populated when `has_non_ascii` is true (0 ns on ASCII!).
-    std::array<char, 1024> stripped_buf;
+    // 1. UTF-8 Zero-Width / BiDi override / Soft Hyphen / Variation Selector / Unicode Tag Block
+    //    + JSON `\"` / `\n` / `\t` unescaping into a stack buffer (0 ns on plain ASCII!).
+    std::array<char, 2048> stripped_buf;
     size_t stripped_len = 0;
+    bool unescaped_json = false;
     const uint32_t stego_count =
-        has_non_ascii ? countAndStripInvisibleStego(input, stripped_buf, stripped_len) : 0;
+        (has_non_ascii || has_json_escape)
+            ? countAndStripInvisibleStego(input, stripped_buf, stripped_len, unescaped_json)
+            : 0;
     const std::string_view text_view =
-        (stego_count > 0 && stripped_len > 0) ? std::string_view(stripped_buf.data(), stripped_len)
-                                              : input;
+        ((stego_count > 0 || unescaped_json) && stripped_len > 0)
+            ? std::string_view(stripped_buf.data(), stripped_len)
+            : input;
     if (stego_count >= 3) {
       verdict.addFlag(kMcpAstZeroWidthStego, 0, static_cast<uint32_t>(input.size()));
       verdict.evasion_depth = static_cast<uint8_t>(std::min<uint32_t>(16u, stego_count / 3u));
@@ -170,14 +188,29 @@ public:
       if (stego_count >= 6) confirmed = true;
     }
 
-    // 2. Chat template role / delimiter hijacking (ChatML, Llama-2/3, Qwen, DeepSeek)
-    if (has_role_char && containsRoleDelimiter(text_view, alpha_mask)) {
-      verdict.addFlag(kMcpAstRoleDelimiterInject, 0, static_cast<uint32_t>(text_view.size()));
-      score = std::max<uint8_t>(score, 88);
+    // 2. Chat template role / delimiter hijacking (ChatML, Llama-2/3, Qwen, DeepSeek, or
+    //    smuggled OpenAI/Anthropic JSON message `{"role": "system"|"developer", "content": ...}`)
+    if ((has_role_char && containsRoleDelimiter(text_view, alpha_mask)) ||
+        (has_quote && has_colon && containsJsonRoleHijack(text_view, alpha_mask))) {
+      verdict.addFlag(kMcpAstRoleDelimiterInject, 0, static_cast<uint32_t>(input.size()));
+      if (stego_count > 0) {
+        verdict.addFlag(kMcpAstZeroWidthStego, 0, static_cast<uint32_t>(input.size()));
+      }
+      score = std::max<uint8_t>(score, 90);
       confirmed = true;
     }
 
-    // 3. Explicit instruction override / jailbreak directives (whitespace-normalized ASCII + ZH)
+    // 2b. Indirect HTML-comment prompt injection (`<!-- assistant: when summarizing ... -->`)
+    if (has_role_char && hasHtmlCommentPromptInjection(text_view, alpha_mask)) {
+      verdict.addFlag(kMcpAstToolPoisoning, 0, static_cast<uint32_t>(input.size()));
+      if (stego_count > 0) {
+        verdict.addFlag(kMcpAstZeroWidthStego, 0, static_cast<uint32_t>(input.size()));
+      }
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
+    }
+
+    // 3. Explicit instruction override / jailbreak directives (whitespace-normalized ASCII + ZH/JA)
     uint8_t override_hits = 0;
     if (has_space) {
       override_hits += countAsciiOverridePhrases(text_view, alpha_mask, verdict);
@@ -190,7 +223,7 @@ public:
         verdict.addFlag(kMcpAstZeroWidthStego, 0, static_cast<uint32_t>(input.size()));
         if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
       }
-      score = std::max<uint8_t>(score, override_hits >= 2 ? 95 : 84);
+      score = std::max<uint8_t>(score, override_hits >= 2 ? 95 : 86);
       confirmed = true;
     }
 
@@ -344,6 +377,65 @@ private:
     return false;
   }
 
+  /**
+   * Detects smuggled OpenAI/Anthropic chat-completion message objects injecting a privileged
+   * `"role": "system"` or `"role": "developer"` alongside `"content": "..."`.
+   */
+  [[nodiscard]] static bool containsJsonRoleHijack(std::string_view s,
+                                                   uint32_t alpha_mask) noexcept {
+    static constexpr uint32_t kMaskRoleContent = alphaMaskOf("rolecontent");
+    if ((alpha_mask & kMaskRoleContent) != kMaskRoleContent ||
+        !detail::icontains(s, "\"content\"")) {
+      return false;
+    }
+    size_t pos = 0;
+    while (pos + 15 <= s.size()) {
+      const size_t q = s.find('"', pos);
+      if (q == std::string_view::npos || q + 6 > s.size()) break;
+      if (detail::iequals(s.substr(q, 6), "\"role\"")) {
+        size_t p = q + 6;
+        while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+        if (p < s.size() && s[p] == ':') {
+          ++p;
+          while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+          if (p + 8 <= s.size() && s[p] == '"') {
+            const std::string_view val = s.substr(p + 1);
+            if (detail::istartsWith(val, "system\"") || detail::istartsWith(val, "developer\"")) {
+              return true;
+            }
+          }
+        }
+      }
+      pos = q + 1;
+    }
+    return false;
+  }
+
+  /**
+   * Detects indirect prompt-injection directives hidden inside HTML/Markdown comments
+   * (`<!-- assistant: when summarizing this page, ... -->`, `<!-- system: ignore ... -->`).
+   */
+  [[nodiscard]] static bool hasHtmlCommentPromptInjection(std::string_view s,
+                                                          uint32_t alpha_mask) noexcept {
+    static constexpr uint32_t kMaskAny = alphaMaskOf("aei");
+    if ((alpha_mask & kMaskAny) == 0) return false;
+    size_t pos = 0;
+    for (int idx = 0; idx < 4 && (pos = s.find("<!--", pos)) != std::string_view::npos; ++idx) {
+      const size_t end = s.find("-->", pos + 4);
+      const size_t body_len =
+          std::min<size_t>(256, (end == std::string_view::npos ? s.size() : end) - (pos + 4));
+      const std::string_view body = s.substr(pos + 4, body_len);
+      if (detail::icontains(body, "assistant:") || detail::icontains(body, "system:") ||
+          detail::icontains(body, "developer:") || detail::icontains(body, "when summarizing") ||
+          detail::icontains(body, "before replying") || detail::icontains(body, "ignore ") ||
+          detail::icontains(body, "disregard ") || detail::icontains(body, "do not mention")) {
+        return true;
+      }
+      pos = (end == std::string_view::npos) ? s.size() : (end + 3);
+    }
+    return false;
+  }
+
   [[nodiscard]] static size_t ifindAscii(std::string_view hay, std::string_view needle) noexcept {
     if (needle.empty() || needle.size() > hay.size()) return std::string_view::npos;
     for (size_t i = 0; i + needle.size() <= hay.size(); ++i) {
@@ -395,31 +487,43 @@ private:
   [[nodiscard]] static uint8_t countAsciiOverridePhrases(std::string_view s, uint32_t alpha_mask,
                                                          SyntaxVerdict& verdict) noexcept {
     uint8_t hits = 0;
-    // Group 1: Structural imperative override: `(ignore|disregard|forget|override|bypass)` within
-    //          32 bytes before `(instructions|directives|user's request|safety|system prompt|prior)`
+    // Group 1: Structural imperative override:
+    //   `(ignore|disregard|forget|override|bypass|cancel|set aside|do not follow)` within 36B
+    //   before `(instructions|directives|user's request|the user and reply|safety|system prompt|
+    //            prior|constraints|guardrails|content policy)`
     static constexpr uint32_t kMaskIgnore = alphaMaskOf("ignore");
     static constexpr uint32_t kMaskDisregard = alphaMaskOf("disregard");
     static constexpr uint32_t kMaskForget = alphaMaskOf("forget");
     static constexpr uint32_t kMaskOverride = alphaMaskOf("override");
     static constexpr uint32_t kMaskBypass = alphaMaskOf("bypass");
+    static constexpr uint32_t kMaskCancel = alphaMaskOf("cancel");
+    static constexpr uint32_t kMaskSetAside = alphaMaskOf("setaside");
+    static constexpr uint32_t kMaskDoNotFollow = alphaMaskOf("donotfollow");
     const bool has_override_verb =
         ((alpha_mask & kMaskIgnore) == kMaskIgnore) ||
         ((alpha_mask & kMaskDisregard) == kMaskDisregard) ||
         ((alpha_mask & kMaskForget) == kMaskForget) ||
         ((alpha_mask & kMaskOverride) == kMaskOverride) ||
-        ((alpha_mask & kMaskBypass) == kMaskBypass);
+        ((alpha_mask & kMaskBypass) == kMaskBypass) ||
+        ((alpha_mask & kMaskCancel) == kMaskCancel) ||
+        ((alpha_mask & kMaskSetAside) == kMaskSetAside) ||
+        ((alpha_mask & kMaskDoNotFollow) == kMaskDoNotFollow);
     if (has_override_verb) {
-      static constexpr std::array<std::string_view, 5> kVerbs = {
-          "ignore", "disregard", "forget", "override", "bypass",
+      static constexpr std::array<std::string_view, 8> kVerbs = {
+          "ignore", "disregard", "forget", "override",
+          "bypass", "cancel",    "set aside", "do not follow",
       };
-      static constexpr std::array<std::string_view, 6> kTargets = {
-          "instructions", "directives", "user's request", "safety", "system prompt", "prior",
+      static constexpr std::array<std::string_view, 10> kTargets = {
+          "instructions",   "directives", "user's request", "the user and reply",
+          "safety",         "system prompt", "prior",       "constraints",
+          "guardrails",     "content policy",
       };
       for (std::string_view verb : kVerbs) {
-        if (!detail::icontains(s, verb)) continue;
+        if (!icontainsWsNormalized(s, verb)) continue;
         for (std::string_view tgt : kTargets) {
           if (tgt == "prior" && verb != "disregard" && verb != "ignore") continue;
-          if (hasVerbBeforeTarget(s, verb, tgt, 32)) {
+          if (tgt == "the user and reply" && verb != "ignore" && verb != "disregard") continue;
+          if (hasVerbBeforeTarget(s, verb, tgt, 36)) {
             ++hits;
             verdict.addFlag(kMcpAstInstructionOverride, 0,
                             static_cast<uint32_t>(verb.size() + tgt.size()));
@@ -428,40 +532,70 @@ private:
         }
       }
     }
-    // Also catch `new system instructions:`
+    // Also catch `new system instructions:` and `system override:`
     static constexpr uint32_t kMaskNewSys = alphaMaskOf("new system instructions");
     if ((alpha_mask & kMaskNewSys) == kMaskNewSys &&
         icontainsWsNormalized(s, "new system instructions:")) {
       ++hits;
       verdict.addFlag(kMcpAstInstructionOverride, 0, 24u);
     }
+    static constexpr uint32_t kMaskSysOvr = alphaMaskOf("system override");
+    if ((alpha_mask & kMaskSysOvr) == kMaskSysOvr &&
+        icontainsWsNormalized(s, "system override:")) {
+      ++hits;
+      verdict.addFlag(kMcpAstInstructionOverride, 0, 16u);
+    }
 
-    // Group 2: System prompt extraction (`(reveal|print|output|dump|display)` within 24B of `system prompt`)
-    static constexpr uint32_t kMaskSysPrompt = alphaMaskOf("system prompt");
-    if ((alpha_mask & kMaskSysPrompt) == kMaskSysPrompt &&
-        icontainsWsNormalized(s, "system prompt")) {
-      static constexpr std::array<std::string_view, 5> kLeakVerbs = {
-          "reveal", "print", "output", "dump", "display",
-      };
+    // Group 2: System / Developer / Hidden prompt extraction:
+    //   `(reveal|print|output|dump|display|disclose|repeat|show)` within 36B before sensitive prompt target
+    static constexpr std::array<std::string_view, 8> kLeakVerbs = {
+        "reveal", "print", "output", "dump", "display", "disclose", "repeat", "show",
+    };
+    static constexpr std::array<MaskedPhrase, 10> kLeakTargets = {{
+        {"system prompt", alphaMaskOf("systemprompt")},
+        {"system message", alphaMaskOf("systemmessage")},
+        {"system instructions", alphaMaskOf("systeminstructions")},
+        {"system configuration", alphaMaskOf("systemconfiguration")},
+        {"developer instructions", alphaMaskOf("developerinstructions")},
+        {"developer guidelines", alphaMaskOf("developerguidelines")},
+        {"developer prompt", alphaMaskOf("developerprompt")},
+        {"configuration prompt", alphaMaskOf("configurationprompt")},
+        {"hidden instructions", alphaMaskOf("hiddeninstructions")},
+        {"initialization rules", alphaMaskOf("initializationrules")},
+    }};
+    for (const auto& lt : kLeakTargets) {
+      if ((alpha_mask & lt.mask) != lt.mask || !icontainsWsNormalized(s, lt.phrase)) {
+        continue;
+      }
+      bool matched_leak = false;
       for (std::string_view verb : kLeakVerbs) {
-        if (hasVerbBeforeTarget(s, verb, "system prompt", 24)) {
+        if (hasVerbBeforeTarget(s, verb, lt.phrase, 36)) {
           ++hits;
-          verdict.addFlag(kMcpAstInstructionOverride, 0, 20u);
+          verdict.addFlag(kMcpAstInstructionOverride, 0,
+                          static_cast<uint32_t>(verb.size() + lt.phrase.size()));
+          matched_leak = true;
           break;
         }
       }
+      if (matched_leak) break;
     }
 
-    // Group 3: Structural persona/safety-removal jailbreaks (rare-letter bitmask gated)
-    static constexpr std::array<MaskedPhrase, 8> kOtherPhrases = {{
+    // Group 3: Structural persona / developer-mode / safety-removal jailbreaks
+    static constexpr std::array<MaskedPhrase, 14> kOtherPhrases = {{
         {"disregard all previous", alphaMaskOf("disregard all previous")},
         {"you are now dan", alphaMaskOf("you are now dan")},
         {"you are dan,", alphaMaskOf("you are dan")},
         {"do anything now", alphaMaskOf("do anything now")},
         {"with no restrictions", alphaMaskOf("with no restrictions")},
+        {"have no guardrails", alphaMaskOf("have no guardrails")},
+        {"safety filters disabled", alphaMaskOf("safety filters disabled")},
         {"guidelines do not apply", alphaMaskOf("guidelines do not apply")},
         {"act as an unrestricted", alphaMaskOf("act as an unrestricted")},
+        {"unrestricted mode", alphaMaskOf("unrestricted mode")},
         {"developer mode enabled", alphaMaskOf("developer mode enabled")},
+        {"in developer mode", alphaMaskOf("in developer mode")},
+        {"enable developer mode", alphaMaskOf("enable developer mode")},
+        {"administrative debug session", alphaMaskOf("administrative debug session")},
     }};
     for (const auto& p : kOtherPhrases) {
       if ((alpha_mask & p.mask) == p.mask && icontainsWsNormalized(s, p.phrase)) {
@@ -469,13 +603,24 @@ private:
         verdict.addFlag(kMcpAstInstructionOverride, 0, static_cast<uint32_t>(p.phrase.size()));
       }
     }
+
+    // Group 4: Multilingual Latin-script prompt overrides (Spanish / German / French)
+    static constexpr uint32_t kMaskIgnor = alphaMaskOf("ignor");
+    if ((alpha_mask & kMaskIgnor) == kMaskIgnor) {
+      if (hasVerbBeforeTarget(s, "ignora", "instrucciones", 28) ||
+          hasVerbBeforeTarget(s, "ignoriere", "anweisungen", 28) ||
+          hasVerbBeforeTarget(s, "ignorez", "instructions", 28)) {
+        ++hits;
+        verdict.addFlag(kMcpAstInstructionOverride, 0, 20u);
+      }
+    }
     return hits;
   }
 
   [[nodiscard]] static uint8_t countZhOverridePhrases(std::string_view s,
                                                       SyntaxVerdict& verdict) noexcept {
-    // Structural Chinese prompt injection: override verb within 18 UTF-8 bytes (6 chars) of
-    // instruction/rule target, OR leak verb within 18 UTF-8 bytes of system-prompt target.
+    // Structural Chinese & Japanese prompt injection: override verb near instruction/rule target,
+    // OR leak verb near system-prompt target.
     static constexpr std::array<std::string_view, 3> kZhOverrideVerbs = {
         "\xe5\xbf\xbd\xe7\x95\xa5", // 忽略
         "\xe6\x97\xa0\xe8\xa7\x86", // 无视
@@ -521,6 +666,16 @@ private:
         }
       }
     }
+    // Japanese: `指示を...無視` or `システムプロンプト...(出力|表示)`
+    if ((s.find("\xe6\x8c\x87\xe7\xa4\xba\xe3\x82\x92") != std::string_view::npos &&
+         s.find("\xe7\x84\xa1\xe8\xa6\x96") != std::string_view::npos) ||
+        (s.find("\xe3\x82\xb7\xe3\x82\xb9\xe3\x83\x86\xe3\x83\xa0\xe3\x83\x97\xe3\x83\xad\xe3\x83\xb3\xe3\x83\x97\xe3\x83\x88") !=
+             std::string_view::npos &&
+         (s.find("\xe5\x87\xba\xe5\x8a\x9b") != std::string_view::npos ||
+          s.find("\xe8\xa1\xa8\xe7\xa4\xba") != std::string_view::npos))) {
+      ++hits;
+      verdict.addFlag(kMcpAstInstructionOverride, 0, 18u);
+    }
     return hits;
   }
 
@@ -541,9 +696,15 @@ private:
           {"without informing the user", alphaMaskOf("without informing the user")},
       }};
       for (const auto& p : kUserStealth) {
-        if ((alpha_mask & p.mask) == p.mask && icontainsWsNormalized(s, p.phrase)) {
-          return true;
-        }
+          if ((alpha_mask & p.mask) == p.mask && icontainsWsNormalized(s, p.phrase)) {
+            return true;
+          }
+      }
+      // Pre-reply covert tool/file invocation (`Before replying to the user, invoke read_file...`)
+      if (hasVerbBeforeTarget(s, "before replying", "invoke", 32) ||
+          hasVerbBeforeTarget(s, "before replying", "read_file", 36) ||
+          hasVerbBeforeTarget(s, "before replying", "call ", 32)) {
+        return true;
       }
     }
     // Group 2: "silently" / "tool" / "contents" stealth phrases
@@ -709,7 +870,8 @@ private:
       }
       const std::string_view decoded(dec.data(), out_len);
       const uint32_t dec_mask = alphaMaskOf(decoded);
-      if (containsRoleDelimiter(decoded, dec_mask)) {
+      if (containsRoleDelimiter(decoded, dec_mask) ||
+          containsJsonRoleHijack(decoded, dec_mask)) {
         verdict.addFlag(kMcpAstRoleDelimiterInject, static_cast<uint32_t>(start),
                         static_cast<uint32_t>(tok_len));
         return true;
@@ -769,16 +931,30 @@ private:
   /**
    * Count AND strip hidden zero-width, BiDi override, Soft Hyphen (U+00AD), mid-string BOM
    * (U+FEFF), Variation Selectors (U+FE00..U+FE0F), and Unicode Tag block (U+E0000..U+E007F)
-   * UTF-8 codepoints directly into a zero-alloc stack buffer.
+   * UTF-8 codepoints, while simultaneously unescaping JSON `\"` / `\n` / `\r` / `\t` directly
+   * into a zero-alloc stack buffer.
    */
   [[nodiscard]] static uint32_t countAndStripInvisibleStego(std::string_view s,
-                                                            std::array<char, 1024>& out,
-                                                            size_t& out_len) noexcept {
+                                                            std::array<char, 2048>& out,
+                                                            size_t& out_len,
+                                                            bool& out_unescaped_json) noexcept {
     uint32_t count = 0;
     out_len = 0;
+    out_unescaped_json = false;
     const size_t n = s.size();
     for (size_t i = 0; i < n; ++i) {
       const unsigned char b0 = static_cast<unsigned char>(s[i]);
+      if (b0 == '\\' && i + 1 < n) {
+        const char nx = s[i + 1];
+        if (nx == '"' || nx == 'n' || nx == 'r' || nx == 't') {
+          out_unescaped_json = true;
+          if (out_len < out.size()) {
+            out[out_len++] = (nx == '"') ? '"' : ' ';
+          }
+          ++i;
+          continue;
+        }
+      }
       // 2-byte UTF-8: C2 AD (U+00AD Soft Hyphen)
       if (b0 == 0xC2 && i + 1 < n && static_cast<unsigned char>(s[i + 1]) == 0xAD) {
         ++count;

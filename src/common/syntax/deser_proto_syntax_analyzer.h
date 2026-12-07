@@ -262,8 +262,9 @@ public:
                                        detail::icontains(input, "!!python/object:") ||
                                        detail::icontains(input, "!!python/name:") ||
                                        detail::icontains(input, "!!python/module:") ||
-                                       detail::icontains(input, "!ruby/object:gem::") ||
-                                       detail::icontains(input, "!ruby/object:net::writeadapter"));
+                                       detail::icontains(input, "!ruby/object:") ||
+                                       detail::icontains(input, "!ruby/hash:") ||
+                                       detail::icontains(input, "!ruby/struct:"));
     const bool has_pickle = has_nl && (detail::icontains(input, "cos\nsystem") ||
                                        detail::icontains(input, "cos\r\nsystem") ||
                                        detail::icontains(input, "cos\npopen") ||
@@ -325,8 +326,8 @@ private:
   [[nodiscard]] static bool matchesJavaDangerousPackageOrGadget(
       std::string_view input, uint32_t alpha_mask, bool has_dot, bool has_bang, bool has_at,
       bool has_quote, bool has_lt) noexcept {
-    // 1. CommonsCollections / XMLDecoder / Groovy / Xalan / C3P0 gadget identifiers
-    static constexpr std::array<std::pair<std::string_view, uint32_t>, 12> kGadgetNames = {{
+    // 1. CommonsCollections / XMLDecoder / Groovy / Xalan / C3P0 / .NET XamlReader gadget identifiers
+    static constexpr std::array<std::pair<std::string_view, uint32_t>, 15> kGadgetNames = {{
         {"invokertransformer", alphaMaskOf("invokertransformer")},
         {"instantiatetransformer", alphaMaskOf("instantiatetransformer")},
         {"instantiatefactory", alphaMaskOf("instantiatefactory")},
@@ -339,6 +340,9 @@ private:
         {"processbuilder", alphaMaskOf("processbuilder")},
         {"scriptenginemanager", alphaMaskOf("scriptenginemanager")},
         {"jdbcrowsetimpl", alphaMaskOf("jdbcrowsetimpl")},
+        {"xamlreader", alphaMaskOf("xamlreader")},
+        {"objectdataprovider", alphaMaskOf("objectdataprovider")},
+        {"losformatter", alphaMaskOf("losformatter")},
     }};
     for (const auto& [g, m] : kGadgetNames) {
       if ((alpha_mask & m) == m && detail::icontains(input, g)) {
@@ -819,7 +823,7 @@ private:
           while (fn_start > 0 && isIdentByte(input[fn_start - 1])) --fn_start;
           const std::string_view fn = input.substr(fn_start, fn_end - fn_start);
           const bool method_dot = (fn_start > 0 && input[fn_start - 1] == '.');
-          if (fn.size() >= 4 && fn.size() <= 17 && !method_dot) {
+          if (fn.size() >= 4 && fn.size() <= 26 && !method_dot) {
             const bool is_php_only_fn =
                 fn.size() >= 7 &&
                 (detail::iequals(fn, "phpinfo") || detail::iequals(fn, "shell_exec") ||
@@ -833,6 +837,41 @@ private:
                  detail::iequals(fn, "assert_options") || detail::iequals(fn, "apache_setenv"));
             if (is_php_only_fn) {
               return true;
+            }
+            // PHP higher-order callback sinks (`call_user_func('system','id')`, `array_map('exec',...)`,
+            // `register_shutdown_function('passthru',...)`, `preg_replace('/.*/e',...)`)
+            const bool is_callback_fn =
+                fn.size() >= 5 &&
+                (detail::iequals(fn, "call_user_func") ||
+                 detail::iequals(fn, "call_user_func_array") ||
+                 detail::iequals(fn, "forward_static_call") ||
+                 detail::iequals(fn, "forward_static_call_array") ||
+                 detail::iequals(fn, "register_shutdown_function") ||
+                 detail::iequals(fn, "register_tick_function") ||
+                 detail::iequals(fn, "array_map") || detail::iequals(fn, "array_filter") ||
+                 detail::iequals(fn, "array_walk") ||
+                 detail::iequals(fn, "array_walk_recursive") || detail::iequals(fn, "usort") ||
+                 detail::iequals(fn, "uasort") || detail::iequals(fn, "uksort"));
+            if (is_callback_fn) {
+              const std::string_view arg_win =
+                  input.substr(lp + 1, std::min<size_t>(96, input.size() - (lp + 1)));
+              if ((arg_win.find('\'') != std::string_view::npos ||
+                   arg_win.find('"') != std::string_view::npos ||
+                   arg_win.find('$') != std::string_view::npos) &&
+                  (detail::icontains(arg_win, "system") || detail::icontains(arg_win, "exec") ||
+                   detail::icontains(arg_win, "passthru") || detail::icontains(arg_win, "popen") ||
+                   detail::icontains(arg_win, "proc_open") || detail::icontains(arg_win, "assert") ||
+                   detail::icontains(arg_win, "phpinfo") || detail::icontains(arg_win, "eval") ||
+                   detail::icontains(arg_win, "$_"))) {
+                return true;
+              }
+            }
+            if (fn.size() == 12 && detail::iequals(fn, "preg_replace")) {
+              const std::string_view arg_win =
+                  input.substr(lp + 1, std::min<size_t>(96, input.size() - (lp + 1)));
+              if (detail::icontains(arg_win, "/e'") || detail::icontains(arg_win, "/e\"")) {
+                return true;
+              }
             }
             const bool is_exec_fn =
                 fn.size() <= 6 &&
@@ -950,6 +989,7 @@ private:
  *   2. GraphQL Abuse (deep query nesting > 8, alias batching >= 8, `__schema` introspection dump)
  *   3. JWT Security Abuse (`alg: none` raw or Base64URL `eyJhbGciOiJub25lIg`, `jku`/`x5u` remote
  *      key SSRF, `kid` path traversal/SQLi)
+ *   4. RFC 4515 LDAP Filter Breakout (`*(|(mail=*))`, `*)(uid=*))(|(uid=*`, `*)(&`, `)(cn=))\x00`)
  */
 class ProtocolAbuseSyntaxAnalyzer final {
 public:
@@ -970,14 +1010,19 @@ public:
     bool has_rbrace = false;
     bool has_quote = false;
     bool has_dot = false;
+    bool has_paren = false;
+    bool has_ldap_op = false;
     for (char c : input) {
       if (c == '\r' || c == '\n') has_crlf = true;
       else if (c == '{') has_lbrace = true;
       else if (c == '}') has_rbrace = true;
       else if (c == '"') has_quote = true;
       else if (c == '.') has_dot = true;
+      else if (c == '(' || c == ')') has_paren = true;
+      else if (c == '*' || c == '|' || c == '&' || c == '=') has_ldap_op = true;
     }
-    if (!has_crlf && !(has_lbrace && has_rbrace) && !has_quote && !has_dot) {
+    if (!has_crlf && !(has_lbrace && has_rbrace) && !has_quote && !has_dot &&
+        !(has_paren && has_ldap_op)) {
       return verdict;
     }
 
@@ -1050,6 +1095,17 @@ public:
       }
     }
 
+    // 4. RFC 4515 LDAP Filter Breakout (`*(|(mail=*))`, `*)(uid=*))(|(uid=*`, `*)(&`, `)(cn=))`)
+    if (has_paren && has_ldap_op) {
+      if (const size_t lpos = findLdapFilterBreakout(input); lpos != std::string_view::npos) {
+        verdict.dialect_mask |= kDialectHttpProto;
+        verdict.addFlag(kProtoAstLdapFilterBreakout, static_cast<uint32_t>(lpos),
+                        static_cast<uint32_t>(std::min<size_t>(32, input.size() - lpos)));
+        score = std::max<uint8_t>(score, 90);
+        confirmed = true;
+      }
+    }
+
     verdict.tokens_consumed = static_cast<uint16_t>(std::min<size_t>(input.size() / 4 + 1, 65535u));
     verdict.confidence = score;
     if (confirmed && score >= 70) {
@@ -1061,6 +1117,72 @@ public:
   }
 
 private:
+  /**
+   * Strictly linear O(N) RFC 4515 LDAP filter breakout matcher with 0% FP on C/JS/Python/Regex:
+   *  - Form A: Prefix-boolean LDAP filter clause `(|(<attr>=...`, `(&(<attr>=...`, `(!(<attr>=...`,
+   *    or malformed `((|<attr>=...` (single `=`, never `==`).
+   *  - Form B: Unbalanced closing-paren LDAP probe with NO prior `(`: `^[A-Za-z0-9_@.-]*\*\)`
+   *    followed immediately by `(&`, `(|`, `(!`, or `)` at EOF (`*)(&`, `*))` from `*))%00`),
+   *    `^\*\(\)\|[&'%|]+$`, or `^\)\([A-Za-z][A-Za-z0-9_-]*=\)\)` (`)(cn=))\x00`).
+   */
+  [[nodiscard]] static size_t findLdapFilterBreakout(std::string_view s) noexcept {
+    const size_t n = s.size();
+    // Form A: `(` + (`|` | `&` | `!`) + optional `(` + `<attr_ident>` + single `=`
+    for (size_t i = 0; i + 5 < n; ++i) {
+      if (s[i] == '(' && (s[i + 1] == '|' || s[i + 1] == '&' || s[i + 1] == '!')) {
+        size_t p = i + 2;
+        if (p < n && s[p] == '(') ++p;
+        if (p < n && detail::isAsciiAlpha(s[p])) {
+          const size_t attr_start = p;
+          while (p < n && (detail::isAsciiAlnum(s[p]) || s[p] == '-' || s[p] == '_' || s[p] == ';')) {
+            ++p;
+          }
+          if (p > attr_start && p < n && s[p] == '=' && (p + 1 >= n || s[p + 1] != '=')) {
+            return i;
+          }
+        }
+      }
+      // Also catch `*)(<attr>=*)` followed by `)` (closing outer LDAP filter after wildcard breakout)
+      if (s[i] == '*' && i + 5 < n && s[i + 1] == ')' && s[i + 2] == '(' &&
+          detail::isAsciiAlpha(s[i + 3])) {
+        size_t p = i + 4;
+        while (p < n && (detail::isAsciiAlnum(s[p]) || s[p] == '-' || s[p] == '_')) ++p;
+        if (p < n && s[p] == '=' && (p + 1 >= n || s[p + 1] != '=')) {
+          return i;
+        }
+      }
+    }
+
+    // Form B: Short standalone unbalanced LDAP breakout probes (excludes C++ `void (*)(...)` because
+    // zero `(` may precede `*)`!).
+    if (n >= 3 && n <= 64) {
+      size_t p = 0;
+      while (p < n && (detail::isAsciiAlnum(s[p]) || s[p] == '_' || s[p] == '-' || s[p] == '.' ||
+                       s[p] == '@')) {
+        ++p;
+      }
+      if (p + 1 < n && s[p] == '*' && s[p + 1] == ')') {
+        const std::string_view tail = s.substr(p + 2);
+        if (tail == ")" || tail == "))" || tail == "(&" || tail == "(|" || tail == "(!" ||
+            tail.starts_with("(&)") || tail.starts_with("(|)")) {
+          return p;
+        }
+      }
+      if (s.starts_with("*()|") && (s.find('&') != std::string_view::npos ||
+                                    s.find('%') != std::string_view::npos)) {
+        return 0;
+      }
+      if (s.starts_with(")(") && detail::isAsciiAlpha(s[2])) {
+        size_t q = 3;
+        while (q < n && (detail::isAsciiAlnum(s[q]) || s[q] == '-' || s[q] == '_')) ++q;
+        if (q + 2 < n && s[q] == '=' && s[q + 1] == ')' && s[q + 2] == ')') {
+          return 0;
+        }
+      }
+    }
+    return std::string_view::npos;
+  }
+
   [[nodiscard]] static size_t findCrlfHeaderInjection(std::string_view s) noexcept {
     static constexpr std::array<std::string_view, 11> kInjectedHeaders = {
         "set-cookie:",        "location:",       "content-length:",

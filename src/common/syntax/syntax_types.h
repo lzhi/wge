@@ -180,7 +180,7 @@ enum DeserProtoAstFlag : uint32_t {
   kDeserAstYamlPickle = 1u << 3,
 };
 
-// Protocol Abuse (CRLF / GraphQL / JWT) AST structural flags
+// Protocol Abuse (CRLF / GraphQL / JWT / LDAP) AST structural flags
 enum ProtocolAbuseAstFlag : uint32_t {
   kProtoAstNone = 0,
   kProtoAstCrlfSplitting = 1u << 0,
@@ -189,6 +189,7 @@ enum ProtocolAbuseAstFlag : uint32_t {
   kProtoAstGraphqlAliasBatch = 1u << 3,
   kProtoAstJwtAlgNone = 1u << 4,
   kProtoAstJwtHeaderAbuse = 1u << 5,
+  kProtoAstLdapFilterBreakout = 1u << 6,
 };
 
 struct SyntaxEvidence {

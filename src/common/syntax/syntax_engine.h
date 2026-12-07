@@ -124,7 +124,10 @@ public:
       b.set('@');
       return b;
     }();
-    return m.intersects(kMask) || (m.test('&') && m.test(';'));
+    return m.intersects(kMask) || (m.test('&') && m.test(';')) ||
+           (m.test('[') && (m.test('#') || m.test('$'))) ||
+           (m.test('$') && m.test('.')) ||
+           (m.test('_') && m.test('|'));
   }
 
   [[nodiscard]] static bool mayMatchSsrf(const detail::FastByteMask& m) noexcept {
@@ -190,7 +193,9 @@ public:
       }
       return b;
     }();
-    return m.intersects(kMask) || (m.test('e') && m.test('y') && m.test('J'));
+    return m.intersects(kMask) || (m.test('e') && m.test('y') && m.test('J')) ||
+           ((m.test('(') || m.test(')')) &&
+            (m.test('*') || m.test('|') || m.test('&') || m.test('=')));
   }
 
   [[nodiscard]] static bool mayMatchMcp(const detail::FastByteMask& m, size_t len) noexcept {
@@ -262,6 +267,19 @@ public:
       raw_v.lang = SyntaxLang::Template;
       if (mayMatchTemplate(target_mask)) {
         raw_v = CmdSstiSyntaxAnalyzer::analyzeTemplate(target, eff_cfg);
+      }
+      if (!raw_v.isSuspiciousOrWorse() && canon_layers > 0 && raw_mask.test('+') &&
+          mayMatchTemplate(raw_mask)) {
+        raw_v = CmdSstiSyntaxAnalyzer::analyzeTemplate(raw_bounded, eff_cfg);
+        for (uint8_t ei = 0; ei < raw_v.evidence_count; ++ei) {
+          if (raw_v.evidence[ei].offset >= target.size()) {
+            raw_v.evidence[ei].offset = 0;
+          }
+          if (raw_v.evidence[ei].offset + raw_v.evidence[ei].length > target.size()) {
+            raw_v.evidence[ei].length =
+                static_cast<uint32_t>(target.size() - raw_v.evidence[ei].offset);
+          }
+        }
       }
       if (ext_cache) {
         ext_cache->has_ssti = true;
@@ -366,6 +384,21 @@ public:
         ssti_v.lang = SyntaxLang::Template;
         if (mayMatchTemplate(target_mask)) {
           ssti_v = CmdSstiSyntaxAnalyzer::analyzeTemplate(target, eff_cfg);
+        }
+        if (!ssti_v.isSuspiciousOrWorse() && canon_layers > 0 && raw_mask.test('+') &&
+            mayMatchTemplate(raw_mask)) {
+          ssti_v = CmdSstiSyntaxAnalyzer::analyzeTemplate(raw_bounded, eff_cfg);
+          for (uint8_t ei = 0; ei < ssti_v.evidence_count; ++ei) {
+            if (ssti_v.evidence[ei].offset >= target.size()) {
+              ssti_v.evidence[ei].offset = 0;
+            }
+            if (ssti_v.evidence[ei].offset + ssti_v.evidence[ei].length > target.size()) {
+              ssti_v.evidence[ei].length =
+                  static_cast<uint32_t>(target.size() - ssti_v.evidence[ei].offset);
+            }
+          }
+        }
+        if (ssti_v.isSuspiciousOrWorse()) {
           pick(attachEvasion(ssti_v));
         }
         if (ext_cache) {

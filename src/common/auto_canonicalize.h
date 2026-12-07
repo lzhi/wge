@@ -401,11 +401,16 @@ private:
 
   static inline bool appendCodePoint(std::string& out, uint32_t cp, size_t cap, bool strip_null,
                                      uint32_t& flags, bool& truncated) {
-    // Fold full-width ASCII homoglyphs (U+FF01..U+FF5E -> '!'..'~', U+3000 -> ' ').
+    // Fold full-width ASCII homoglyphs (U+FF01..U+FF5E -> '!'..'~', U+3000 -> ' ') and
+    // Unicode division/fraction/set-minus slash homoglyphs (%u2215/%u2044 -> '/', %u2216 -> '\\').
     if (cp >= 0xFF01 && cp <= 0xFF5E) {
       cp -= 0xFEE0;
     } else if (cp == 0x3000) {
       cp = ' ';
+    } else if (cp == 0x2215 || cp == 0x2044) {
+      cp = '/';
+    } else if (cp == 0x2216) {
+      cp = '\\';
     }
 
     if (cp == 0) {
@@ -891,13 +896,15 @@ private:
       if (u >= 0xC0u && config.decode_overlong_utf8) {
         if ((u == 0xC0u || u == 0xC1u) && i + 1 < n) {
           const uint8_t b1 = static_cast<uint8_t>(data[i + 1]);
-          if ((b1 & 0xC0u) == 0x80u) {
+          if ((b1 & 0xC0u) == 0x80u || b1 == '.' || b1 == '/' || b1 == '\\') {
             if constexpr (ProbeOnly) return true;
             ensureStarted();
-            const uint32_t cp =
-                (static_cast<uint32_t>(u & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu);
-            if (!appendByte(out, static_cast<char>(cp), cap, config.strip_null_bytes, flags,
-                            truncated)) {
+            const char out_ch =
+                ((b1 & 0xC0u) == 0x80u)
+                    ? static_cast<char>((static_cast<uint32_t>(u & 0x1Fu) << 6) |
+                                        static_cast<uint32_t>(b1 & 0x3Fu))
+                    : static_cast<char>(b1);
+            if (!appendByte(out, out_ch, cap, config.strip_null_bytes, flags, truncated)) {
               break;
             }
             flags |= kCanonicalizeFlagOverlongUtf8;

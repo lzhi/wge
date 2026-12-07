@@ -125,6 +125,15 @@ public:
       confirmed = true;
     }
 
+    // 1d-2. Bash Shellshock function-definition header injection (`() { :;}; ...`, `() { _; } >_`)
+    if (!confirmed && tf.has_paren && tf.rparen_count > 0 && tf.has_lbrace && tf.has_rbrace &&
+        matchesShellshockFuncDef(input)) {
+      verdict.dialect_mask |= kDialectPosixShell;
+      verdict.addFlag(kCmdAstChainedExec, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 95);
+      confirmed = true;
+    }
+
     // 1e. Windows cmd.exe batch FOR loop & IF conditional command injection AST
     if (!confirmed && (tf.has_space || tf.has_slash) &&
         ((tf.has_pct && tf.has_paren && matchesWinBatchFor(input)) ||
@@ -310,7 +319,7 @@ public:
     //    - Explicit `/bin/...` or `/usr/bin/...` path execution (`foo=/bin/cat /etc/passwd`)
     //    - Redirection-attached command (`cat</etc/passwd`, `head</etc/shadow`)
     //    - Single-line high-signal standalone OS command (`nohup <cmd>`, `strace <cmd>`, `perl -e`,
-    //      `ipconfig /all`, `net user`, `reg query`, `wmic process`, `schtasks /`)
+    //      `ipconfig /all`, `net user`, `reg query`, `wmic process`, `schtasks /`, `eval('whoami')`)
     if (!confirmed) {
       std::string_view val = input;
       const size_t eq = val.find('=');
@@ -360,7 +369,9 @@ public:
         verdict.addFlag(kCmdAstSensitiveTarget, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 90);
         confirmed = true;
-      } else if (matchesStandaloneSingleLineCmd(trimmed_val)) {
+      } else if (matchesStandaloneSingleLineCmd(trimmed_val) ||
+                 (tf.has_paren && tf.rparen_count > 0 && tf.has_quote &&
+                  matchesQuotedEvalShellCmd(trimmed_val))) {
         verdict.dialect_mask |= kDialectPosixShell;
         verdict.addFlag(kCmdAstChainedExec, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 86);
@@ -422,15 +433,70 @@ public:
       confirmed = true;
     }
 
+    // 0b. Multi-engine unbraced / engine-specific directives:
+    //     - Apache Velocity `#set($...` and `$<ident>.in("org.apache.velocity...` / `$class.inspect(` / `$context.TOOLS_VERSION`
+    //     - Smarty `{php}...{/php}` and `{$smarty....}`
+    //     - Twig filter probes `_context|...` / `_self|...`
+    //     - Razor `@(1+2)` arithmetic probe (gray zone 58)
+    if (input.find('{') != std::string_view::npos) {
+      if (detail::icontains(input, "{php}") && detail::icontains(input, "{/php}")) {
+        verdict.dialect_mask |= kDialectJinja2;
+        verdict.addFlag(kSstiAstCodeExec, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 94);
+        confirmed = true;
+      } else if (detail::icontains(input, "{$smarty.")) {
+        verdict.dialect_mask |= kDialectJinja2;
+        verdict.addFlag(kSstiAstReflectionChain, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 84);
+        confirmed = true;
+      }
+    }
+    if (input.find('$') != std::string_view::npos) {
+      if (detail::icontains(input, "org.apache.velocity.") ||
+          detail::icontains(input, "$class.inspect(") ||
+          detail::icontains(input, "$class.type") ||
+          (detail::icontains(input, "#set(") &&
+           (detail::icontains(input, ".forname") || detail::icontains(input, ".getruntime") ||
+            detail::icontains(input, ".exec(") || detail::icontains(input, ".class")))) {
+        verdict.dialect_mask |= kDialectSpelOgnl;
+        verdict.addFlag(kSstiAstJavaRuntime, 0, static_cast<uint32_t>(input.size()));
+        verdict.addFlag(kSstiAstCodeExec, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 94);
+        confirmed = true;
+      } else if (detail::icontains(input, "$context.tools_version") ||
+                 (detail::icontains(input, "#set(") && input.find('=') != std::string_view::npos)) {
+        verdict.dialect_mask |= kDialectSpelOgnl;
+        verdict.addFlag(kSstiAstArithmeticProbe, 0, static_cast<uint32_t>(input.size()));
+        score = std::max<uint8_t>(score, 58);
+      }
+    }
+    if (!confirmed && input.find('|') != std::string_view::npos &&
+        (detail::icontains(input, "_context|") || detail::icontains(input, "_self|"))) {
+      verdict.dialect_mask |= kDialectJinja2;
+      verdict.addFlag(kSstiAstArithmeticProbe, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 58);
+    }
+    if (!confirmed && input.find("@(") != std::string_view::npos) {
+      const size_t atp = input.find("@(");
+      const size_t rcp = input.find(')', atp + 2);
+      if (rcp != std::string_view::npos && (atp == 0 || !detail::isAsciiAlnum(input[atp - 1])) &&
+          isArithmeticProbe(input.substr(atp + 2, rcp - (atp + 2)))) {
+        verdict.dialect_mask |= kDialectSpelOgnl;
+        verdict.addFlag(kSstiAstArithmeticProbe, static_cast<uint32_t>(atp),
+                        static_cast<uint32_t>(rcp + 1 - atp));
+        score = std::max<uint8_t>(score, 58);
+      }
+    }
+
     // Extract expressions inside template delimiters: {{...}}, {%...%}, ${...}, #{...}, %{...},
-    // *{...}, <%=...%>, <#...>
+    // *{...}, <%=...%>, <%...%>, <#...>, [#...]
     struct Delim {
       std::string_view open;
       std::string_view close;
       uint32_t dialect;
       bool brace_nested;
     };
-    static constexpr std::array<Delim, 8> kDelims = {{
+    static constexpr std::array<Delim, 10> kDelims = {{
         {"{{", "}}", kDialectJinja2, false},
         {"{%", "%}", kDialectJinja2, false},
         {"${", "}", kDialectSpelOgnl, true},
@@ -438,13 +504,19 @@ public:
         {"%{", "}", kDialectSpelOgnl, true},
         {"*{", "}", kDialectSpelOgnl, true},
         {"<%=", "%>", kDialectSpelOgnl, false},
+        {"<%", "%>", kDialectSpelOgnl, false},
         {"<#", ">", kDialectSpelOgnl, false},
+        {"[#", "]", kDialectSpelOgnl, false},
     }};
 
     uint16_t blocks = 0;
     for (const auto& d : kDelims) {
       size_t pos = 0;
       while ((pos = input.find(d.open, pos)) != std::string_view::npos) {
+        if (d.open == "<%" && pos + 2 < input.size() && input[pos + 2] == '=') {
+          pos += 3;
+          continue;
+        }
         if (++blocks > 32) {
           verdict.budget_exhausted = true;
           break;
@@ -455,26 +527,45 @@ public:
         if (end == std::string_view::npos) {
           break;
         }
-        const std::string_view expr = input.substr(body_start, end - body_start);
+        std::string_view expr = input.substr(body_start, end - body_start);
+        size_t close_len = d.close.size();
+        // Unwrap Mustache/Handlebars triple-brace `{{{...}}}` and DoT.js `{{=...}}`
+        if (d.open == "{{") {
+          if (!expr.empty() && expr.front() == '{' && end + 2 < input.size() &&
+              input[end + 2] == '}') {
+            expr.remove_prefix(1);
+            close_len = 3;
+          } else if (!expr.empty() && expr.front() == '=') {
+            expr.remove_prefix(1);
+          }
+        }
         verdict.dialect_mask |= d.dialect;
 
         // 1. Python/Jinja2/Twig/AngularJS reflection & filter-exec chains:
         //    __class__, __mro__, __subclasses__, __globals__, __builtins__, __import__,
-        //    constructor.constructor, Twig `|filter('system')`/`|map('exec')`/`_self.env`,
-        //    Jinja2 `|attr('__cla'+'ss__')`.
+        //    constructor.constructor, Twig `|filter('system')`/`|map('exec')`/`_self.env`/`app.request.`,
+        //    Jinja2 `|attr('__cla'+'ss__')`, statement tags `{% import os %}`/`{% debug %}`.
         const bool is_twig_rce =
             ((detail::icontains(expr, "|filter(") || detail::icontains(expr, "|map(") ||
               detail::icontains(expr, "|reduce(") || detail::icontains(expr, "|sort(")) &&
              (detail::icontains(expr, "system") || detail::icontains(expr, "exec") ||
               detail::icontains(expr, "passthru") || detail::icontains(expr, "popen") ||
               detail::icontains(expr, "proc_open"))) ||
-            detail::icontains(expr, "_self.env");
+            detail::icontains(expr, "_self.env") ||
+            (detail::icontains(expr, "app.request.") &&
+             (detail::icontains(expr, "filter(") || detail::icontains(expr, "system") ||
+              detail::icontains(expr, "exec") || detail::icontains(expr, "server") ||
+              detail::icontains(expr, "files")));
         const bool is_jinja_attr_obf =
             detail::icontains(expr, "|attr(") &&
             (detail::icontains(expr, "__") || detail::icontains(expr, "request") ||
              detail::icontains(expr, "lipsum") || detail::icontains(expr, "cycler") ||
              detail::icontains(expr, "namespace") || detail::icontains(expr, "joiner") ||
              expr.find('+') != std::string_view::npos);
+        const bool is_stmt_tag_breakout =
+            d.open == "{%" &&
+            (detail::icontains(expr, "import ") || detail::icontains(expr, "include ") ||
+             detail::icontains(expr, " debug") || detail::icontains(expr, " in config"));
         if (detail::icontains(expr, "__class__") || detail::icontains(expr, "__mro__") ||
             detail::icontains(expr, "__subclasses__") || detail::icontains(expr, "__globals__") ||
             detail::icontains(expr, "__builtins__") || detail::icontains(expr, "__import__") ||
@@ -483,14 +574,15 @@ public:
             detail::icontains(expr, "config.iteritems") ||
             detail::icontains(expr, ".class.base.") || detail::icontains(expr, ".class.mro") ||
             detail::icontains(expr, ".subclasses(") || detail::icontains(expr, "app.request.server") ||
-            detail::icontains(expr, "dump(app)") ||
+            detail::icontains(expr, "dump(app)") || detail::icontains(expr, "request.application") ||
+            detail::icontains(expr, "request.environ") || detail::icontains(expr, "settings.secret_key") ||
             detail::icontains(expr, "constructor.constructor") ||
-            is_twig_rce || is_jinja_attr_obf) {
+            is_twig_rce || is_jinja_attr_obf || is_stmt_tag_breakout) {
           verdict.addFlag(kSstiAstReflectionChain, static_cast<uint32_t>(pos),
-                          static_cast<uint32_t>(end + d.close.size() - pos));
+                          static_cast<uint32_t>(end + close_len - pos));
           if (is_twig_rce || detail::icontains(expr, "constructor.constructor")) {
             verdict.addFlag(kSstiAstCodeExec, static_cast<uint32_t>(pos),
-                            static_cast<uint32_t>(end + d.close.size() - pos));
+                            static_cast<uint32_t>(end + close_len - pos));
           }
           if (is_jinja_attr_obf && verdict.evasion_depth < 16) {
             ++verdict.evasion_depth;
@@ -499,7 +591,7 @@ public:
           confirmed = true;
         }
 
-        // 2. Java SpEL / OGNL / EL / Freemarker / JNDI / PHP complex-syntax / Ruby ERB
+        // 2. Java SpEL / OGNL / EL / Freemarker / Thymeleaf / Mako / JNDI / PHP / Ruby ERB
         const bool is_nested_jndi_obf =
             d.brace_nested &&
             ((expr.find("${") != std::string_view::npos &&
@@ -520,27 +612,42 @@ public:
             d.open == "${" &&
             (detail::icontains(expr, "@print(") || detail::icontains(expr, "system(") ||
              detail::icontains(expr, "passthru(") || detail::icontains(expr, "shell_exec("));
-        const bool is_erb_exec =
-            d.open == "<%=" &&
+        const bool is_erb_or_mako_exec =
+            (d.open == "<%=" || d.open == "<%") &&
             (detail::icontains(expr, "file.open") || detail::icontains(expr, "io.popen") ||
              detail::icontains(expr, "kernel.") || detail::icontains(expr, "system(") ||
+             detail::icontains(expr, "import os") || detail::icontains(expr, "import subprocess") ||
+             detail::icontains(expr, "os.popen") || detail::icontains(expr, "os.system") ||
              detail::icontains(expr, "open('|") || expr.find('`') != std::string_view::npos);
+        const bool is_freemarker_new =
+            detail::icontains(expr, "?new()") &&
+            (detail::icontains(expr, "execute") || detail::icontains(expr, "objectconstructor") ||
+             detail::icontains(expr, "jythonruntime"));
+        const bool is_thymeleaf_inline_ctx =
+            d.open == "${" && pos >= 2 && end + 2 < input.size() &&
+            ((input[pos - 2] == '[' && (input[pos - 1] == '[' || input[pos - 1] == '(')) &&
+             ((input[end + 1] == ']' || input[end + 1] == ')') && input[end + 2] == ']')) &&
+            (detail::iequals(expr, "session") || detail::iequals(expr, "application") ||
+             detail::iequals(expr, "request") || detail::iequals(expr, "response") ||
+             detail::icontains(expr, "servletcontext") || detail::icontains(expr, "environment"));
         if (detail::icontains(expr, "runtime.getruntime") ||
             detail::icontains(expr, "processbuilder") ||
             detail::icontains(expr, "t(java.lang.") ||
             detail::icontains(expr, "t(org.springframework.") ||
             detail::icontains(expr, "@java.lang.") ||
-            detail::icontains(expr, "freemarker.template.utility.execute") ||
+            detail::icontains(expr, "freemarker.template.utility.") ||
             detail::icontains(expr, "jndi:ldap") || detail::icontains(expr, "jndi:rmi") ||
             detail::icontains(expr, "jndi:dns") || detail::icontains(expr, "jndi:iiop") ||
             detail::icontains(expr, "getclass().forname") ||
+            detail::icontains(expr, ".getclass()") ||
             detail::icontains(expr, "system.exec") || detail::icontains(expr, "popen(") ||
             detail::icontains(expr, "eval(") || detail::icontains(expr, "exec(") ||
-            is_nested_jndi_obf || is_ognl_ctx || is_php_complex_exec || is_erb_exec) {
+            is_nested_jndi_obf || is_ognl_ctx || is_php_complex_exec || is_erb_or_mako_exec ||
+            is_freemarker_new || is_thymeleaf_inline_ctx) {
           verdict.addFlag(kSstiAstJavaRuntime, static_cast<uint32_t>(pos),
-                          static_cast<uint32_t>(end + d.close.size() - pos));
+                          static_cast<uint32_t>(end + close_len - pos));
           verdict.addFlag(kSstiAstCodeExec, static_cast<uint32_t>(pos),
-                          static_cast<uint32_t>(end + d.close.size() - pos));
+                          static_cast<uint32_t>(end + close_len - pos));
           if (is_nested_jndi_obf && verdict.evasion_depth < 16) {
             ++verdict.evasion_depth;
           }
@@ -548,15 +655,26 @@ public:
           confirmed = true;
         }
 
-        // 3. Arithmetic SSTI probe like {{7*7}}, {{7*'7'}}, ${7*7} -> SuspiciousExpr (gray zone!)
-        //    whereas benign {{user.name}} or ${env} scores 0.
-        if (!confirmed && isArithmeticProbe(expr)) {
-          verdict.addFlag(kSstiAstArithmeticProbe, static_cast<uint32_t>(pos),
-                          static_cast<uint32_t>(end + d.close.size() - pos));
-          score = std::max<uint8_t>(score, 58);
+        // 3. Arithmetic / template-engine probe like {{7*7}}, {{7*'7'}}, ${7*7}, {{'a'.toUpperCase()}},
+        //    {% comment %} -> SuspiciousExpr (gray zone 58!) whereas benign {{user.name}} or ${env} scores 0.
+        if (!confirmed) {
+          const bool is_tpl_probe =
+              isArithmeticProbe(expr) ||
+              (d.open == "{%" && detail::icontains(expr, "comment")) ||
+              (d.open == "{{" &&
+               (detail::icontains(expr, ".touppercase()") ||
+                detail::icontains(expr, ".tolowercase()") ||
+                detail::icontains(expr, ".concat("))) ||
+              (d.open == "${" && expr.find('|') != std::string_view::npos &&
+               isArithmeticProbe(expr.substr(expr.find('|') + 1)));
+          if (is_tpl_probe) {
+            verdict.addFlag(kSstiAstArithmeticProbe, static_cast<uint32_t>(pos),
+                            static_cast<uint32_t>(end + close_len - pos));
+            score = std::max<uint8_t>(score, 58);
+          }
         }
 
-        pos = end + d.close.size();
+        pos = end + close_len;
       }
     }
 
@@ -693,6 +811,9 @@ private:
       return true;
     }
     if (tf.has_lbrace && tf.has_rbrace && tf.has_comma) {
+      return true;
+    }
+    if (tf.has_paren && tf.rparen_count > 0 && tf.has_lbrace && tf.has_rbrace) {
       return true;
     }
     if ((tf.has_quote || tf.has_backslash) && (tf.has_space || tf.has_eq || s.size() <= 24)) {
@@ -833,7 +954,8 @@ private:
 
   /**
    * Matches POSIX brace-expansion command execution (`{cat,/etc/passwd}`, `{/bin/cat,/etc/passwd}`,
-   * `{ls,-la}`, `{uname,-a}`). Rejects JSON (`"key":`) and spaces before `,`.
+   * `{ls,-la}`, `{uname,-a}`). Passes `inner` (`"cat,/etc/passwd"`) to `startsWithShellCommand`
+   * so `,` acts as the argument delimiter for non-zero-arg commands like `cat`/`head`/`tail`.
    */
   [[nodiscard]] static bool matchesShellBraceExpansion(std::string_view s) noexcept {
     size_t pos = 0;
@@ -850,17 +972,68 @@ private:
       if (comma != std::string_view::npos && comma >= 2 &&
           inner.find(':') == std::string_view::npos &&
           inner.find(' ') > comma) {
-        const std::string_view first = inner.substr(0, comma);
         const std::string_view second = inner.substr(comma + 1);
         if (!second.empty() &&
             (second[0] == '/' || second[0] == '-' || second[0] == '.' || second[0] == '$') &&
-            startsWithShellCommand(first, nullptr, false, /*allow_subshell_cmds=*/true)) {
+            startsWithShellCommand(inner, nullptr, false, /*allow_subshell_cmds=*/true)) {
           return true;
         }
       }
       pos = close + 1;
     }
     return false;
+  }
+
+  /**
+   * Matches CVE-2014-6271 / CVE-2014-7169 Bash Shellshock function definitions:
+   *   `() { :;}; <cmd>`  or  `() { _; } >_[$($())] { <cmd>; }`
+   * Zero false positives on C/C++/JS/Rust lambdas (`() { :; }` uses POSIX `:` null builtin).
+   */
+  [[nodiscard]] static bool matchesShellshockFuncDef(std::string_view s) noexcept {
+    const size_t n = s.size();
+    for (size_t i = 0; i + 7 < n; ++i) {
+      if (s[i] != '(') continue;
+      size_t p = i + 1;
+      while (p < n && detail::isAsciiSpace(s[p])) ++p;
+      if (p >= n || s[p] != ')') continue;
+      ++p;
+      while (p < n && detail::isAsciiSpace(s[p])) ++p;
+      if (p >= n || s[p] != '{') continue;
+      ++p;
+      while (p < n && detail::isAsciiSpace(s[p])) ++p;
+      if (p < n && (s[p] == ':' || s[p] == '_')) {
+        ++p;
+        while (p < n && detail::isAsciiSpace(s[p])) ++p;
+        if (p < n && s[p] == ';') {
+          ++p;
+          while (p < n && detail::isAsciiSpace(s[p])) ++p;
+          if (p < n && s[p] == '}') {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Matches standalone script/shell `eval('<shell_cmd>')` / `eval("<shell_cmd>")` injection probes
+   * (e.g. `eval('whoami')`, `eval('sleep 5')`, `eval('echo ...')`) without matching JS/Python
+   * arithmetic/identifier expressions (`eval('1 + 2')`).
+   */
+  [[nodiscard]] static bool matchesQuotedEvalShellCmd(std::string_view s) noexcept {
+    if (!detail::istartsWith(s, "eval")) return false;
+    size_t p = 4;
+    while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+    if (p + 3 >= s.size() || s[p] != '(') return false;
+    ++p;
+    while (p < s.size() && detail::isAsciiSpace(s[p])) ++p;
+    if (p + 2 >= s.size() || (s[p] != '\'' && s[p] != '"')) return false;
+    const char q = s[p++];
+    const size_t qend = s.find(q, p);
+    if (qend == std::string_view::npos || qend == p) return false;
+    const std::string_view inner = s.substr(p, qend - p);
+    return startsWithShellCommand(inner, nullptr, false, /*allow_subshell_cmds=*/true);
   }
 
   [[nodiscard]] static bool matchesStandaloneSingleLineCmd(std::string_view s) noexcept {
@@ -1220,19 +1393,26 @@ private:
   }
 
   [[nodiscard]] static bool hasTemplateTrigger(std::string_view s) noexcept {
+    bool saw_dollar = false;
+    bool saw_dot = false;
     for (size_t i = 0; i + 1 < s.size(); ++i) {
       const char a = s[i];
       const char b = s[i + 1];
-      if ((a == '{' && (b == '{' || b == '%')) ||
+      if (a == '$') saw_dollar = true;
+      else if (a == '.') saw_dot = true;
+      if ((a == '{' && (b == '{' || b == '%' || b == '$' || b == 'p' || b == 'P')) ||
           ((a == '$' || a == '#' || a == '%' || a == '*') && b == '{') ||
           (a == '<' && (b == '%' || b == '#')) ||
-          (a == '#' && (b == '_' || b == 'c' || b == 'C')) ||
-          (a == '@' && (b == 'o' || b == 'O')) ||
+          (a == '[' && (b == '#' || b == '[' || b == '(')) ||
+          (a == '#' && (b == '_' || b == 'c' || b == 'C' || b == 's' || b == 'S')) ||
+          (a == '@' && (b == 'o' || b == 'O' || b == '(')) ||
+          (a == '_' && (b == 'c' || b == 's')) ||
           (a == '&' && (b == 'd' || b == 'D' || b == 'l' || b == 'L'))) {
         return true;
       }
     }
-    return false;
+    if (!s.empty() && s.back() == '.') saw_dot = true;
+    return saw_dollar && saw_dot;
   }
 
   [[nodiscard]] static size_t findMatchingParenBounded(std::string_view s, size_t start,

@@ -400,6 +400,9 @@ private:
       is_internal_dns = endsWithIgnoreCase(host, ".lvh.me") ||
                         endsWithIgnoreCase(host, ".localtest.me");
       break;
+    case 'c':
+      is_internal_dns = endsWithIgnoreCase(host, ".svc");
+      break;
     default:
       break;
     }
