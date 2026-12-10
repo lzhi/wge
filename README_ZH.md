@@ -13,17 +13,17 @@
 ## 什么是 WGE？
 WGE 是一个基于 C++ 的高性能 Web 应用防火墙（WAF）库。它已成功应用于商业产品：石犀 - Web 治理引擎（SR-WGE）。WGE 旨在完全兼容 OWASP 核心规则集（CRS），并可作为 ModSecurity 的直接替代品。该库采用 C++23 构建，设计目标是快速、高效且易于使用。
 
-## 深度优化与三引擎增强版（`main` 统一主干）
-本分支在上游 `stone-rhino/wge`（`e7033ac`）基础上，统一合入了全部并发/内存安全修复、核心吞吐优化、三引擎 11 语言 AST、DLP 脱敏、可解释性原始 ABI 及 Envoy 生产级加固：
+## 深度优化与全栈生产上线版（`main` / `feat/production-golive-v1`）
+本仓库在上游 `stone-rhino/wge`（`e7033ac`）基础上，统一合入了核心吞吐优化、三引擎 11 语言 AST、128KB 全包滑窗防绕过、量化 ONNX INT8 L2 语义侧车、校验和级 DLP、可解释性 ABI v1、多线程 C++23 生产网关、L3 自动化治理流水线与容器化 SOC 平台：
 
-- **核心 CRS 吞吐大幅跃升（较上游提升 +73% ~ +83%）**：引入 `LocalTransactionPool` / `TransactionPool`（支持 `EngineSnapshotManager` RCU 热更新快照钉固）、`PhaseRuleGate` + `ByteMask256`/SWAR 校验快路径、懒建 `QueryParam` map 与物化 Header 扫描；Linux 4 vCPU Intel Xeon 实测（OWASP CRS v4.3.0，`c=4, n=50000`）达 **19,983 QPS（峰值 20,041 QPS，TCMalloc）** / **18,749 QPS（glibc）**。
-- **11 语言零分配语法 AST 引擎（`@syntaxAst`）**：覆盖 Web SQLi、DB Proxy 全量 SQL 审计、XSS/HTML5、OS 命令注入、SSTI/Log4Shell、SSRF（完整 128-bit RFC 4291 IPv6）、NoSQL、XXE、反序列化/原型链污染、HTTP/GraphQL/JWT 协议滥用以及 AI-MCP 提示词与工具投毒。
-- **8 域 L1 微语义、会话风险与 L2 灰区桥接（`t:autoDecode` / `@semanticScore`）**：单遍 `AutoCanonicalize`、`TriEngineDecisionMatrix` 防误报护栏、16 分片 `SessionRiskTracker`（BOLA Bloom + 128B Key 防 OOM）以及带 CAS 单探针熔断的 `L2GrayZoneDispatcher`（`proto/tri_engine_l2.proto`）。
-- **校验和级 DLP 与可逆 AI 脱敏（`@detectDlp`）**：单遍 256-bit 掩码分发（提速 **4.96×**，`4KB` 仅 `10.8 µs`），支持 Phase 2 入站与 Phase 4 出站检测（GB 11643-1999 身份证 Mod-11、Luhn 银行卡、工信部号段手机号、AWS/阿里云/API Key、JWT、PEM 私钥）。
-- **安全可解释性原始能力接口（Explainability Raw ABI v1）**：未命中/关闭态仅 `0.8 ns` 零堆分配；触发态懒生成 10 维取证 JSON/Protobuf（`proto/wge_explain_v1.proto`、83 信号字典、`RedactionPlan` 字节精确偏移对齐），清晰解耦下游可视化与 SOC 决策平台。
-- **全量工程验证**：**467/467 GTest**、**50 万次结构化 Fuzz**、**ASan+UBSan** 与 **TSan** 100% 全绿通过。
+- **核心 CRS 吞吐跃升与长文本极致低延迟**：`TransactionPool` + `EngineSnapshotManager` 无锁 RCU 热更新快照、双锚点 SSE2 SIMD + `TrigramBloom1024` 单遍预筛；OWASP CRS v4.3.0 实测达 **19,983 QPS（TCMalloc，+73.4%）** / **18,750 QPS（glibc，+83.1%）**，真实 `4KB` 长文本 Prompt P99 压缩至 **`273.2 µs`（`< 300 µs` SLA）**。
+- **11 语言零分配语法 AST 与 `512KB` 防填充滑窗（`@syntaxAst`）**：覆盖 Web SQLi、DB Proxy 全量 SQL 审计（`4,000` 样本 `100%` 检出 / `0%` OLTP 误报）、HTML5/JS XSS、OS 命令注入、10 引擎 SSTI/Log4Shell、SSRF（128-bit IPv6）、NoSQL、XXE、反序列化/原型污染、协议滥用及 AI-MCP 提示词投毒；内置头/尾 + 中段高符号密度滑窗，100% 堵死 `8KB~128KB` 前导与正中央填充绕过。
+- **量化 `ONNX INT8` 双头 L2 语义侧车与 C++ 非阻塞桥接**：仓库内置 `DynamicQuantizeLinear + MatMulInteger` INT8 量化双头模型（`wge_prompt_guard_int8.onnx` ROC-AUC `0.9602` + `wge_web_grayzone_int8.onnx` ROC-AUC `0.9935`，单模型 ~787 KB）及零依赖 POSIX `HttpL2SemanticClient` + 单探针 CAS 熔断器。
+- **校验和级 DLP 与可逆 AI 脱敏（`@detectDlp`）**：支持 ISO/IEC 7812 卡组织 IIN + Luhn 银行卡、GB 11643-1999 身份证 Mod-11、工信部号段手机号、AWS/阿里云/Stripe/GitHub/OpenAI Key、JWT、PEM 私钥；`20,000` 样本基准实测 **Recall `100.00%`、硬负样本 FPR `0.00%`、可逆还原零误差、P99 `1.91 µs`**。
+- **C++23 生产安全网关、L3 闭环治理与 SOC 可解释平台**：一等 CMake 构建 `wge_gateway`（支持 `/v1/inspect`、Envoy `/envoy/ext_proc`、`/v1/reload` 零停机 RCU 热更新与非法规则原子回滚、Prometheus `/metrics`）、五阶段自动化治理 `tools/l3_control_plane/pipeline.py`、`122` 信号 Explain ABI v1 与 `deploy/docker-compose.yml` 一键上线栈。
+- **全量工程验证**：Release 与 **100% 无过滤 ASan+UBSan+LSan `521/521` GTest**、**50 万次结构化 Fuzz**、**23,222 外部冷测语料** 与 **10 项在线全栈冒烟压测** 100% 通过。
 
-> 架构与基准文档：[全栈优化汇总与实测基准](docs/architecture/OPTIMIZATION_SUMMARY.md) | [三引擎工程蓝图](docs/architecture/tri_engine_blueprint.md) | [可解释性原始 ABI 设计](docs/architecture/explainability_raw_abi.md) | [下游可视化接入套件](docs/explainability_integration_kit/INTEGRATION_GUIDE.md) | [全球安全技术雷达](docs/architecture/global_tech_radar.md)
+> 架构、状态与上线文档：[项目进度与生产上线总表](docs/PROJECT_STATUS_AND_ROADMAP.md) | [全栈优化与基准汇总](docs/architecture/OPTIMIZATION_SUMMARY.md) | [三引擎工程蓝图](docs/architecture/tri_engine_blueprint.md) | [可解释性原始 ABI 设计](docs/architecture/explainability_raw_abi.md) | [下游可视化接入套件](docs/explainability_integration_kit/INTEGRATION_GUIDE.md)
 
 ## 性能对比
 处理器: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz   2.90 GHz  

@@ -494,6 +494,8 @@ public:
       if (detail::icontains(input, "org.apache.velocity.") ||
           detail::icontains(input, "$class.inspect(") ||
           detail::icontains(input, "$class.type") ||
+          detail::icontains(input, "$inetaddress.") ||
+          detail::icontains(input, ".getlocalhost(") ||
           detail::icontains(input, ".getclassloader(") ||
           detail::icontains(input, ".listfiles()") ||
           (detail::icontains(input, "#set(") &&
@@ -603,9 +605,9 @@ public:
         const bool is_jinja_attr_obf =
             detail::icontains(expr, "|attr(") &&
             (detail::icontains(expr, "__") || detail::icontains(expr, "request") ||
-             detail::icontains(expr, "lipsum") || detail::icontains(expr, "cycler") ||
-             detail::icontains(expr, "namespace") || detail::icontains(expr, "joiner") ||
-             expr.find('+') != std::string_view::npos);
+              detail::icontains(expr, "lipsum") || detail::icontains(expr, "cycler") ||
+              detail::icontains(expr, "namespace") || detail::icontains(expr, "joiner") ||
+              expr.find('+') != std::string_view::npos);
         const bool is_stmt_tag_breakout =
             d.open == "{%" &&
             (detail::icontains(expr, "import ") || detail::icontains(expr, "include ") ||
@@ -664,7 +666,7 @@ public:
             (d.open == "<%=" || d.open == "<%-" || d.open == "<%" || d.open == "!{") &&
             (detail::icontains(expr, "file.open") || detail::icontains(expr, "file.read") ||
              detail::icontains(expr, "io.popen") || detail::icontains(expr, "io.read") ||
-             detail::icontains(expr, "open3.") || detail::icontains(expr, "dir.entries") ||
+             detail::icontains(expr, "open3.") || detail::icontains(expr, "dir.") ||
              detail::icontains(expr, "%x{") || detail::icontains(expr, "%x(") ||
              detail::icontains(expr, "%x[") ||
              detail::icontains(expr, "kernel.") || detail::icontains(expr, "system(") ||

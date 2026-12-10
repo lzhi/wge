@@ -280,27 +280,63 @@ public:
 
       runSyntaxWindow(raw_bounded, target, clamped_layers, raw_mask, target_mask, &ext_cache);
 
-      // Head + Tail windowing: when payload exceeds syntax cap (e.g. 8KB-256KB leading padding
-      // bypass) and head did not confirm breakout, also inspect the bounded tail window in O(cap).
+      // Head + Tail + Interior High-Density windowing: defeats 8KB-512KB leading, trailing, and
+      // mid-body padding bypasses (`64KB 'A' + payload + 64KB 'A'`) in bounded time.
+      std::string_view mid_raw;
       if (in.payload.size() > eff_syntax_cfg.max_input_bytes && !out.syntax.isBreakout()) {
+        auto evalExtraSyntaxWin = [&](std::string_view win_raw) {
+          CanonicalizeResult win_canon;
+          std::string_view win_target = win_raw;
+          uint8_t win_layers = 0;
+          if (eff_syntax_cfg.enable_auto_canonicalize &&
+              in.preferred_lang != Syntax::SyntaxLang::DbSql) {
+            win_canon = AutoCanonicalize::canonicalize(win_raw);
+            win_target = win_canon.view();
+            win_layers =
+                static_cast<uint8_t>(std::min<uint32_t>(16u, win_canon.layers_decoded_));
+          }
+          const Syntax::detail::FastByteMask win_rmask =
+              Syntax::detail::FastByteMask::compute(win_raw);
+          const Syntax::detail::FastByteMask win_tmask =
+              win_canon.modified() ? Syntax::detail::FastByteMask::compute(win_target) : win_rmask;
+          runSyntaxWindow(win_raw, win_target, win_layers, win_rmask, win_tmask, nullptr);
+          Syntax::SyntaxEngine::clampVerdictEvidence(out.syntax, target.size());
+        };
+
         const std::string_view tail_raw =
             in.payload.substr(in.payload.size() - eff_syntax_cfg.max_input_bytes);
-        CanonicalizeResult tail_canon;
-        std::string_view tail_target = tail_raw;
-        uint8_t tail_layers = 0;
-        if (eff_syntax_cfg.enable_auto_canonicalize &&
-            in.preferred_lang != Syntax::SyntaxLang::DbSql) {
-          tail_canon = AutoCanonicalize::canonicalize(tail_raw);
-          tail_target = tail_canon.view();
-          tail_layers =
-              static_cast<uint8_t>(std::min<uint32_t>(16u, tail_canon.layers_decoded_));
+        evalExtraSyntaxWin(tail_raw);
+
+        if (!out.syntax.isBreakout() && in.payload.size() > eff_syntax_cfg.max_input_bytes * 2) {
+          mid_raw =
+              Syntax::SyntaxEngine::findInteriorAttackWindow(in.payload, eff_syntax_cfg.max_input_bytes);
+          if (!mid_raw.empty()) {
+            evalExtraSyntaxWin(mid_raw);
+          }
         }
-        const Syntax::detail::FastByteMask tail_rmask =
-            Syntax::detail::FastByteMask::compute(tail_raw);
-        const Syntax::detail::FastByteMask tail_tmask =
-            tail_canon.modified() ? Syntax::detail::FastByteMask::compute(tail_target) : tail_rmask;
-        runSyntaxWindow(tail_raw, tail_target, tail_layers, tail_rmask, tail_tmask, nullptr);
       }
+
+      auto clampSemanticSpans = [&](SemanticResult& sr) noexcept {
+        const uint32_t cap = static_cast<uint32_t>(target.size());
+        auto clampCat = [cap](CategoryScore& cs) noexcept {
+          for (auto& sp : cs.evidence_spans) {
+            if (sp.offset >= cap) {
+              sp.offset = 0;
+              sp.length = std::min<uint32_t>(sp.length, std::min<uint32_t>(cap, 64u));
+            } else if (sp.offset + sp.length > cap) {
+              sp.length = cap - sp.offset;
+            }
+          }
+        };
+        clampCat(sr.sqli);
+        clampCat(sr.xss);
+        clampCat(sr.cmd_injection);
+        clampCat(sr.path_traversal);
+        clampCat(sr.ssti);
+        clampCat(sr.ssrf);
+        clampCat(sr.prompt_injection);
+        clampCat(sr.mcp_tool_abuse);
+      };
 
       // Reuse pre-canonicalized text + ext_cache in SemanticScorer when payload fits syntax cap.
       if (in.payload.size() <= eff_syntax_cfg.max_input_bytes &&
@@ -314,12 +350,27 @@ public:
             raw_bounded, target, canon_layers, canon_flags, target_mask, in.field_type, &precomp);
       } else {
         out.semantic = SemanticScorer::scoreWithContext(in.payload, in.field_type);
+        clampSemanticSpans(out.semantic);
         if (!out.syntax.isBreakout() && out.semantic.max_score < 70 &&
             in.payload.size() > 16384u) {
-          const SemanticResult tail_sem = SemanticScorer::scoreWithContext(
+          SemanticResult tail_sem = SemanticScorer::scoreWithContext(
               in.payload.substr(in.payload.size() - 16384u), in.field_type);
+          clampSemanticSpans(tail_sem);
           if (tail_sem.max_score > out.semantic.max_score) {
-            out.semantic = tail_sem;
+            out.semantic = std::move(tail_sem);
+          }
+          if (out.semantic.max_score < 70 && in.payload.size() > eff_syntax_cfg.max_input_bytes * 2) {
+            if (mid_raw.empty()) {
+              mid_raw = Syntax::SyntaxEngine::findInteriorAttackWindow(
+                  in.payload, eff_syntax_cfg.max_input_bytes);
+            }
+            if (!mid_raw.empty()) {
+              SemanticResult mid_sem = SemanticScorer::scoreWithContext(mid_raw, in.field_type);
+              clampSemanticSpans(mid_sem);
+              if (mid_sem.max_score > out.semantic.max_score) {
+                out.semantic = std::move(mid_sem);
+              }
+            }
           }
         }
       }

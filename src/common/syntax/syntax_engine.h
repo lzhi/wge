@@ -342,7 +342,10 @@ public:
     case SyntaxLang::McpJsonRpc: {
       SyntaxVerdict v;
       v.lang = SyntaxLang::McpJsonRpc;
-      if (mayMatchMcp(raw_mask, raw_bounded.size())) {
+      const bool need_raw_mcp =
+          (canon_layers == 0) || !raw_mask.isPureAscii() || raw_mask.test('\\') ||
+          raw_mask.test('+');
+      if (need_raw_mcp && mayMatchMcp(raw_mask, raw_bounded.size())) {
         v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
       }
       if (canon_layers > 0 && mayMatchMcp(target_mask, target.size())) {
@@ -440,7 +443,10 @@ public:
       {
         SyntaxVerdict mcp_v;
         mcp_v.lang = SyntaxLang::McpJsonRpc;
-        if (mayMatchMcp(raw_mask, raw_bounded.size())) {
+        const bool need_raw_mcp =
+            (canon_layers == 0) || !raw_mask.isPureAscii() || raw_mask.test('\\') ||
+            raw_mask.test('+');
+        if (need_raw_mcp && mayMatchMcp(raw_mask, raw_bounded.size())) {
           mcp_v = McpSyntaxAnalyzer::analyze(raw_bounded, eff_cfg);
         }
         if (canon_layers > 0 && mayMatchMcp(target_mask, target.size())) {
@@ -618,6 +624,92 @@ public:
     return out_n;
   }
 
+  static void clampVerdictEvidence(SyntaxVerdict& v, size_t max_len) noexcept {
+    const uint32_t cap = static_cast<uint32_t>(max_len);
+    for (uint8_t ei = 0; ei < v.evidence_count; ++ei) {
+      if (v.evidence[ei].offset >= cap) {
+        v.evidence[ei].offset = 0;
+        v.evidence[ei].length = std::min<uint32_t>(v.evidence[ei].length, std::min<uint32_t>(cap, 64u));
+      } else if (v.evidence[ei].offset + v.evidence[ei].length > cap) {
+        v.evidence[ei].length = cap - v.evidence[ei].offset;
+      }
+    }
+  }
+
+  /**
+   * Bounded O(n) interior high-density window locator (up to 512KB, zero heap allocation):
+   * skips monotonous padding runs (e.g. `'A'*65536 + payload + 'A'*65536`) and returns an
+   * `8KB` (`win_bytes`) interior slice centered on the 512B block with highest attack-metacharacter
+   * & character-diversity density. Returns empty `string_view` if interior is pure monotonous padding.
+   */
+  [[nodiscard]] static std::string_view findInteriorAttackWindow(std::string_view raw,
+                                                                 size_t win_bytes) noexcept {
+    if (raw.size() <= win_bytes * 2 || win_bytes == 0) {
+      return {};
+    }
+    const size_t scan_start = win_bytes / 2;
+    const size_t raw_tail_guard = raw.size() - (win_bytes / 2);
+    const size_t scan_end = std::min<size_t>(raw_tail_guard, 524288u);
+    if (scan_start >= scan_end) {
+      return {};
+    }
+
+    uint32_t best_score = 0;
+    size_t best_pos = 0;
+    for (size_t b = scan_start; b < scan_end; b += 512u) {
+      const size_t bend = std::min<size_t>(b + 512u, scan_end);
+      // Fast monotonous-run skip: check if first/mid/last sample match and verify 64B uniformity
+      uint32_t meta_pts = 0;
+      uint64_t div_mask = 0;
+      for (size_t i = b; i < bend; ++i) {
+        const unsigned char uc = static_cast<unsigned char>(raw[i]);
+        div_mask |= (1ULL << (uc & 63u));
+        switch (raw[i]) {
+        case '<':
+        case '>':
+        case '\'':
+        case '"':
+        case ';':
+        case '(':
+        case ')':
+        case '{':
+        case '}':
+        case '[':
+        case ']':
+        case '$':
+        case '`':
+        case '|':
+        case '%':
+        case '\\':
+        case '/':
+        case ':':
+        case '=':
+          meta_pts += 4u;
+          break;
+        default:
+          break;
+        }
+      }
+      const uint32_t distinct = static_cast<uint32_t>(__builtin_popcountll(div_mask));
+      if (distinct <= 2u && meta_pts == 0u) {
+        continue;
+      }
+      const uint32_t blk_score = meta_pts + (distinct >= 6u ? distinct * 2u : 0u);
+      if (blk_score > best_score) {
+        best_score = blk_score;
+        best_pos = b;
+      }
+    }
+    if (best_score == 0u) {
+      return {};
+    }
+    size_t win_off = (best_pos > 1024u) ? (best_pos - 1024u) : best_pos;
+    if (win_off + win_bytes > raw.size()) {
+      win_off = raw.size() - win_bytes;
+    }
+    return raw.substr(win_off, win_bytes);
+  }
+
   [[nodiscard]] static SyntaxVerdict analyze(std::string_view raw, SyntaxLang lang = SyntaxLang::Any,
                                              const SyntaxConfig& cfg = {}) {
     if (raw.empty()) {
@@ -652,13 +744,26 @@ public:
     const std::string_view head =
         raw.size() > eff_cfg.max_input_bytes ? raw.substr(0, eff_cfg.max_input_bytes) : raw;
     SyntaxVerdict v = evalWindow(head);
-    // Head + Tail windowing defeats 8KB-256KB leading-padding WAF bypasses in strictly O(cap).
+    // Head + Tail + Interior High-Density windowing defeats 8KB-512KB leading, trailing, and
+    // mid-body padding WAF bypasses in strictly bounded time.
     if (raw.size() > eff_cfg.max_input_bytes && !v.isBreakout()) {
       const std::string_view tail = raw.substr(raw.size() - eff_cfg.max_input_bytes);
-      const SyntaxVerdict tail_v = evalWindow(tail);
+      SyntaxVerdict tail_v = evalWindow(tail);
+      clampVerdictEvidence(tail_v, head.size());
       if (tail_v.confidence > v.confidence ||
           (tail_v.confidence == v.confidence && tail_v.isBreakout() && !v.isBreakout())) {
         v = tail_v;
+      }
+      if (!v.isBreakout() && raw.size() > eff_cfg.max_input_bytes * 2) {
+        const std::string_view mid = findInteriorAttackWindow(raw, eff_cfg.max_input_bytes);
+        if (!mid.empty()) {
+          SyntaxVerdict mid_v = evalWindow(mid);
+          clampVerdictEvidence(mid_v, head.size());
+          if (mid_v.confidence > v.confidence ||
+              (mid_v.confidence == v.confidence && mid_v.isBreakout() && !v.isBreakout())) {
+            v = mid_v;
+          }
+        }
       }
     }
     return v;

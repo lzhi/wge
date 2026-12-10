@@ -208,6 +208,59 @@ public:
       }
     }
 
+    // Mode 5: Mid-word quote-comma-quote SQL keyword fragmentation (`' un","ion se","lect 1,2,3`,
+    //         `" un','ion se','lect 1`). Only triggers when `<alpha>","<alpha>` or `<alpha>','<alpha>`
+    //         splits an identifier (valid CSV `"a","b"` collapses `"a","b"` -> `"ab"`, never `UNION SELECT`).
+    if (!best.isBreakout() && input.size() >= 12 && input.size() <= 512 &&
+        (input.find("\",\"") != std::string_view::npos ||
+         input.find("','") != std::string_view::npos)) {
+      std::array<char, 512> defrag{};
+      size_t dlen = 0;
+      uint32_t splits = 0;
+      for (size_t i = 0; i < input.size(); ++i) {
+        if (i > 0 && i + 3 < input.size() && detail::isAsciiAlpha(input[i - 1]) &&
+            (input[i] == '"' || input[i] == '\'') && input[i + 1] == ',' && input[i + 2] == input[i] &&
+            detail::isAsciiAlpha(input[i + 3])) {
+          ++splits;
+          i += 2;
+          continue;
+        }
+        defrag[dlen++] = input[i];
+      }
+      if (splits > 0 && dlen >= 8) {
+        const std::string_view dsv(defrag.data(), dlen);
+        SyntaxVerdict dv;
+        dv.lang = SyntaxLang::Sql;
+        evaluateContext(dsv, 0, false, false, cfg, dv);
+        for (char qc : std::array<char, 2>{'\'', '"'}) {
+          std::array<size_t, 4> quotes{};
+          const size_t qcount = findBreakoutQuotes(dsv, qc, quotes);
+          for (size_t qi = 0; qi < qcount; ++qi) {
+            SyntaxVerdict qv;
+            qv.lang = SyntaxLang::Sql;
+            evaluateContext(dsv, quotes[qi] + 1, true, false, cfg, qv);
+            if (qv.confidence > dv.confidence ||
+                (qv.confidence == dv.confidence && qv.isBreakout() && !dv.isBreakout())) {
+              dv = qv;
+            }
+          }
+        }
+        if (dv.isBreakout()) {
+          dv.evasion_depth = static_cast<uint8_t>(std::min<uint32_t>(16u, dv.evasion_depth + 1u));
+          const uint32_t cap = static_cast<uint32_t>(input.size());
+          for (uint8_t ei = 0; ei < dv.evidence_count; ++ei) {
+            if (dv.evidence[ei].offset >= cap) {
+              dv.evidence[ei].offset = 0;
+              dv.evidence[ei].length = std::min<uint32_t>(cap, 32u);
+            } else if (dv.evidence[ei].offset + dv.evidence[ei].length > cap) {
+              dv.evidence[ei].length = cap - dv.evidence[ei].offset;
+            }
+          }
+          best = dv;
+        }
+      }
+    }
+
     return best;
   }
 
@@ -247,6 +300,8 @@ public:
     bool has_limit = false;
     bool has_delete_or_update = false;
     bool has_union_select = false;
+    bool post_union_has_from = false;
+    bool post_union_has_where_or_limit = false;
     uint8_t statement_count = 1;
     uint8_t score = 0;
 
@@ -264,14 +319,23 @@ public:
         break;
       case TokKind::KwFrom:
         has_from = true;
+        if (has_union_select) {
+          post_union_has_from = true;
+        }
         break;
       case TokKind::KwWhere:
         has_where = true;
+        if (has_union_select) {
+          post_union_has_where_or_limit = true;
+        }
         break;
       case TokKind::KwLimit:
       case TokKind::KwTop:
       case TokKind::KwFetch:
         has_limit = true;
+        if (has_union_select) {
+          post_union_has_where_or_limit = true;
+        }
         break;
       case TokKind::KwDmlWrite:
         if (detail::iequals(lex, "delete") || detail::iequals(lex, "update")) {
@@ -315,6 +379,8 @@ public:
                                    ts.tokens[i + 1].kind == TokKind::KwDistinct) &&
                                   ts.tokens[i + 2].kind == TokKind::KwSelect))) {
           has_union_select = true;
+          post_union_has_from = false;
+          post_union_has_where_or_limit = false;
         }
         break;
       case TokKind::Semicolon:
@@ -353,7 +419,9 @@ public:
       score = std::max<uint8_t>(score, 85);
     }
 
-    if (has_union_select && (verdict.ast_flags & (kSqlAstSchemaProbe | kSqlAstCommentEvasion))) {
+    if (has_union_select &&
+        ((verdict.ast_flags & (kSqlAstSchemaProbe | kSqlAstCommentEvasion)) ||
+         (post_union_has_from && !post_union_has_where_or_limit))) {
       verdict.addFlag(kSqlAstUnionSelect, 0, static_cast<uint32_t>(input.size()));
       score = std::max<uint8_t>(score, 90);
     }
@@ -796,13 +864,12 @@ private:
         }
       }
 
-      // Backtick identifier (MySQL) or [bracket] identifier (MSSQL)
-      if (c == '`' || c == '[') {
-        const char close_ch = (c == '`') ? '`' : ']';
-        if (c == '`') out.dialect_mask |= kDialectMySql;
-        if (c == '[') out.dialect_mask |= kDialectMsSql;
+      // Backtick identifier (MySQL) or [bracket] identifier (MSSQL, only when not an array-key
+      // expression containing `;`, `(`, `)`, `'`, `"`, or `\n` such as `name[0;select sleep(8);#]`)
+      if (c == '`') {
+        out.dialect_mask |= kDialectMySql;
         const size_t start = i++;
-        while (i < n && input[i] != close_ch) {
+        while (i < n && input[i] != '`') {
           ++i;
         }
         if (i < n) ++i;
@@ -811,6 +878,31 @@ private:
         if (!push(classifyKeyword(inner), start, i - start)) {
           return;
         }
+        continue;
+      }
+      if (c == '[') {
+        size_t j = i + 1;
+        bool valid_ident_bracket = true;
+        while (j < n && input[j] != ']') {
+          const char bc = input[j];
+          if ((j - i) > 64 || bc == ';' || bc == '(' || bc == ')' || bc == '\'' || bc == '"' ||
+              bc == '\n' || bc == '\r' || bc == '#') {
+            valid_ident_bracket = false;
+            break;
+          }
+          ++j;
+        }
+        if (valid_ident_bracket && j < n && input[j] == ']') {
+          out.dialect_mask |= kDialectMsSql;
+          const std::string_view inner =
+              (j > i + 1) ? input.substr(i + 1, j - i - 1) : std::string_view{};
+          if (!push(classifyKeyword(inner), i, (j + 1) - i)) {
+            return;
+          }
+          i = j + 1;
+          continue;
+        }
+        ++i;
         continue;
       }
 

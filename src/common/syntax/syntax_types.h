@@ -26,6 +26,9 @@
 #include <cstdint>
 #include <cstring>
 #include <string_view>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace Wge {
 namespace Common {
@@ -341,8 +344,63 @@ namespace detail {
   const char* const p = needle.data();
   const size_t limit = hlen - nlen;
 
+  if (nlen == 1) {
+    if (first < 'a' || first > 'z') {
+      return ::memchr(h, first, hlen) != nullptr;
+    }
+    size_t i = 0;
+#if defined(__SSE2__)
+    const __m128i v_first = _mm_set1_epi8(static_cast<char>(first));
+    const __m128i v_case = _mm_set1_epi8(0x20);
+    for (; i + 16 <= hlen; i += 16) {
+      const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h + i));
+      if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(chunk, v_case), v_first)) != 0) {
+        return true;
+      }
+    }
+#endif
+    for (; i < hlen; ++i) {
+      if ((static_cast<unsigned char>(h[i]) | 0x20U) == first) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  size_t i = 0;
+#if defined(__SSE2__)
+  if (limit >= 15) {
+    const unsigned char last = static_cast<unsigned char>(toLowerAscii(p[nlen - 1]));
+    const bool first_alpha = (first >= 'a' && first <= 'z');
+    const bool last_alpha = (last >= 'a' && last <= 'z');
+    const __m128i v_first = _mm_set1_epi8(static_cast<char>(first));
+    const __m128i v_last = _mm_set1_epi8(static_cast<char>(last));
+    const __m128i v_case = _mm_set1_epi8(0x20);
+    for (; i + 15 <= limit; i += 16) {
+      const __m128i c0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h + i));
+      const __m128i c1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h + i + nlen - 1));
+      const __m128i eq0 = _mm_cmpeq_epi8(first_alpha ? _mm_or_si128(c0, v_case) : c0, v_first);
+      const __m128i eq1 = _mm_cmpeq_epi8(last_alpha ? _mm_or_si128(c1, v_case) : c1, v_last);
+      uint32_t mask = static_cast<uint32_t>(_mm_movemask_epi8(_mm_and_si128(eq0, eq1)));
+      while (mask != 0) {
+        const size_t pos = i + static_cast<size_t>(__builtin_ctz(mask));
+        size_t j = 1;
+        for (; j + 1 < nlen; ++j) {
+          if (toLowerAscii(h[pos + j]) != toLowerAscii(p[j])) {
+            break;
+          }
+        }
+        if (j + 1 >= nlen) {
+          return true;
+        }
+        mask &= (mask - 1u);
+      }
+    }
+  }
+#endif
+
   if (first < 'a' || first > 'z') {
-    size_t pos = 0;
+    size_t pos = i;
     while (pos <= limit) {
       const void* hit = ::memchr(h + pos, first, limit - pos + 1);
       if (!hit) {
@@ -363,7 +421,7 @@ namespace detail {
     return false;
   }
 
-  for (size_t i = 0; i <= limit; ++i) {
+  for (; i <= limit; ++i) {
     if ((static_cast<unsigned char>(h[i]) | 0x20U) == first) {
       size_t j = 1;
       for (; j < nlen; ++j) {
@@ -378,6 +436,84 @@ namespace detail {
   }
   return false;
 }
+
+/**
+ * Compile-time indexed lowercase phrase descriptor with 4 representative 10-bit alphabetic trigram
+ * Bloom indices (`0..1022`, with `1023` reserved as always-true sentinel). Eliminates ~99% of
+ * multi-phrase substring checks on 2KB-8KB natural-language inputs where 26-bit letter masks saturate.
+ */
+struct FastPhrase {
+  std::string_view phrase;
+  uint16_t b0{1023};
+  uint16_t b1{1023};
+  uint16_t b2{1023};
+  uint16_t b3{1023};
+};
+
+[[nodiscard]] constexpr uint16_t trigramHash1023(char c0, char c1, char c2) noexcept {
+  const uint32_t code = static_cast<uint32_t>(c0 - 'a') * 676u +
+                        static_cast<uint32_t>(c1 - 'a') * 26u + static_cast<uint32_t>(c2 - 'a');
+  const uint32_t h = ((code * 2654435761u) >> 22) & 1023u;
+  return static_cast<uint16_t>(h == 1023u ? 1022u : h);
+}
+
+[[nodiscard]] constexpr FastPhrase makeFastPhrase(std::string_view lower_phrase) noexcept {
+  std::array<uint16_t, 64> hashes{};
+  size_t cnt = 0;
+  uint8_t run = 0;
+  char p2 = 0;
+  char p1 = 0;
+  for (char raw_c : lower_phrase) {
+    const char c = toLowerAscii(raw_c);
+    if (c >= 'a' && c <= 'z') {
+      if (run >= 2) {
+        if (cnt < hashes.size()) {
+          hashes[cnt++] = trigramHash1023(p2, p1, c);
+        }
+      } else {
+        ++run;
+      }
+      p2 = p1;
+      p1 = c;
+    } else {
+      run = 0;
+    }
+  }
+  if (cnt == 0) {
+    return FastPhrase{lower_phrase, 1023, 1023, 1023, 1023};
+  }
+  return FastPhrase{lower_phrase, hashes[0], hashes[cnt / 3], hashes[(cnt * 2) / 3],
+                    hashes[cnt - 1]};
+}
+
+struct TrigramBloom1024 {
+  uint64_t w[16]{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (1ULL << 63)}; // bit 1023 = sentinel
+
+  constexpr void set(uint16_t bit) noexcept { w[bit >> 6] |= (1ULL << (bit & 63u)); }
+  [[nodiscard]] constexpr bool test(uint16_t bit) const noexcept {
+    return (w[bit >> 6] & (1ULL << (bit & 63u))) != 0;
+  }
+  constexpr void feedLowerByte(char lc, uint8_t& run, char& prev2, char& prev1) noexcept {
+    if (lc >= 'a' && lc <= 'z') {
+      if (run >= 2) {
+        set(trigramHash1023(prev2, prev1, lc));
+      } else {
+        ++run;
+      }
+      prev2 = prev1;
+      prev1 = lc;
+    } else {
+      run = 0;
+    }
+  }
+  [[nodiscard]] constexpr bool mayContain(const FastPhrase& p) const noexcept {
+    return test(p.b0) && test(p.b1) && test(p.b2) && test(p.b3);
+  }
+  [[nodiscard]] bool containsInLower(std::string_view lower_hay,
+                                     const FastPhrase& p) const noexcept {
+    return mayContain(p) && lower_hay.find(p.phrase) != std::string_view::npos;
+  }
+};
 
 /**
  * Lightweight, zero-dependency 256-bit byte presence mask for O(1) sound pre-gating across

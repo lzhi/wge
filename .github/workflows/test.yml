@@ -83,16 +83,32 @@ jobs:
 
       - name: Build
         run: |
-          echo "::group::Building project"
-          cmake --build build/release -t wge test --verbose 
- 
+          echo "::group::Building project and production gateway tools"
+          cmake --build build/release -t wge test wge_gateway wge_explain_cli dlp_dbsql_bench crs_joint_eval --verbose
+
           find ./ -name "unordered_flat_map.hpp" || true
           echo "::endgroup::"
 
       - name: Run tests
         run: |
-          echo "::group::Running tests"
+          echo "::group::Running 521+ GTests"
           ./build/release/test/test
+          echo "::endgroup::"
+
+      - name: Run Production Go-Live Gates
+        run: |
+          echo "::group::Running Gateway, 24K DLP/DbSql, Explain ABI v1, L2 Sidecar & L3 Pipeline Gates"
+          ./build/release/tools/wge_gateway --self-test
+          ./build/release/tools/dlp_dbsql_bench --assert-gates
+          ./build/release/tools/wge_explain_cli --all35 > /tmp/ci_all35.jsonl
+          python3 tools/explain_kit/validate_explain_samples.py --samples /tmp/ci_all35.jsonl
+          if python3 -c "import onnxruntime, numpy" >/dev/null 2>&1; then
+            python3 tools/l2_sidecar/server.py --backend onnx --self-test
+          else
+            python3 tools/l2_sidecar/server.py --backend auto --self-test
+          fi
+          python3 tools/l3_control_plane/pipeline.py --self-test
+          rm -f /tmp/ci_all35.jsonl
           echo "::endgroup::"
 
       - name: Upload build artifacts

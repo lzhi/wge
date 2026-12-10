@@ -2285,7 +2285,8 @@ private:
           }
         }
         // Rooted OS sensitive directory probes (`/etc/...`, `/proc/...`, `/var/log/...`,
-        // `/usr/local/etc/...`, `c:/windows/...`) in standalone path parameters.
+        // `/usr/local/etc/...`, `c:/windows/...`) AND exposed VCS / swap-backup / webshell paths
+        // (`/.git`, `/wp-settings.php.swp`, `/wso.php`, `/%2e/dmp.sql`) in standalone path parameters.
         if (!matched_target && is_path_like) {
           std::string_view path_val = norm_sv;
           size_t base_off = 0;
@@ -2299,9 +2300,35 @@ private:
             path_val.remove_prefix(1);
             ++base_off;
           }
+          const size_t qm = path_val.find_first_of("?#");
+          const std::string_view clean_path =
+              (qm == std::string_view::npos) ? path_val : path_val.substr(0, qm);
+          const bool has_vcs_dotdir =
+              clean_path == "/.git" || clean_path == "/.svn" || clean_path == "/.hg" ||
+              clean_path == "/.bzr" || clean_path == "/.ds_store" ||
+              clean_path == "/.suspected" || clean_path.ends_with("/.git") ||
+              clean_path.ends_with("/.svn") || clean_path.ends_with("/.hg") ||
+              clean_path.ends_with("/.ds_store") || clean_path.ends_with("/.suspected");
+          const bool has_script_swap_or_bak =
+              clean_path.ends_with(".php.swp") || clean_path.ends_with(".php.swo") ||
+              clean_path.ends_with(".php.bak") || clean_path.ends_with(".php~") ||
+              clean_path.ends_with(".php.save") || clean_path.ends_with(".php.old") ||
+              clean_path.ends_with(".jsp.bak") || clean_path.ends_with(".asp.bak");
+          const bool has_webshell_path =
+              clean_path.ends_with("/wso.php") || clean_path.ends_with("/c99.php") ||
+              clean_path.ends_with("/r57.php") || clean_path.ends_with("/b374k.php") ||
+              clean_path.ends_with("/alfa.php");
+          const bool has_encoded_dot_backup =
+              (canon_flags & kCanonicalizeFlagUrlDecoded) != 0 &&
+              clean_path.find("/./") != std::string_view::npos &&
+              (clean_path.ends_with(".sql") || clean_path.ends_with(".zip") ||
+               clean_path.ends_with(".tar.gz") || clean_path.ends_with(".bak") ||
+               clean_path.ends_with(".dump"));
           if (path_val.starts_with("/etc/") || path_val.starts_with("/proc/") ||
               path_val.starts_with("/private/etc/") || path_val.starts_with("/usr/local/etc/") ||
               path_val.starts_with("/usr/local/apache") || path_val.starts_with("/opt/lampp/") ||
+              has_vcs_dotdir || has_script_swap_or_bak || has_webshell_path ||
+              has_encoded_dot_backup ||
               (path_val.size() > 11 && path_val[1] == ':' &&
                (path_val.substr(2).starts_with("/windows/") ||
                 path_val.substr(2).starts_with("/winnt/") ||

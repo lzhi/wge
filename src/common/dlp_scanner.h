@@ -509,6 +509,7 @@ private:
     size_t aws_asia_skip{0};
     size_t ali_skip{0};
     size_t api_sk_skip{0};
+    size_t api_stripe_skip{0};
     size_t api_ghp_skip{0};
     size_t api_gho_skip{0};
     size_t api_ghpat_skip{0};
@@ -596,8 +597,12 @@ private:
       return Syntax::detail::iequals(key, "api_key");
     case 8:
       return Syntax::detail::iequals(key, "password");
+    case 10:
+      return Syntax::detail::iequals(key, "api_secret");
     case 12:
       return Syntax::detail::iequals(key, "access_token");
+    case 13:
+      return Syntax::detail::iequals(key, "client_secret");
     default:
       return false;
     }
@@ -718,7 +723,12 @@ private:
       if (p[pos - 1] == '"') {
         const unsigned char last_ch = static_cast<unsigned char>(p[pos - 2]) | 32u;
         if (last_ch == 't') {
-          if (p[pos - 8] != '"' || (static_cast<unsigned char>(p[pos - 7]) | 32u) != 's') {
+          const bool s6 = p[pos - 8] == '"' && (static_cast<unsigned char>(p[pos - 7]) | 32u) == 's';
+          const bool s10 =
+              pos >= 12 && p[pos - 12] == '"' && (static_cast<unsigned char>(p[pos - 7]) | 32u) == 's';
+          const bool s13 =
+              pos >= 15 && p[pos - 15] == '"' && (static_cast<unsigned char>(p[pos - 7]) | 32u) == 's';
+          if (!s6 && !s10 && !s13) {
             return true;
           }
         } else if (last_ch == 'y') {
@@ -785,8 +795,11 @@ private:
     if (c == '_') {
       if (pos < 3) return true;
       const char prev = p[pos - 1];
-      if (!(((prev == 'p' || prev == 'o') && p[pos - 2] == 'h') ||
-            (prev == 't' && pos >= 10 && p[pos - 2] == 'a' && p[pos - 4] == '_'))) {
+      const bool maybe_gh = ((prev == 'p' || prev == 'o') && p[pos - 2] == 'h') ||
+                            (prev == 't' && pos >= 10 && p[pos - 2] == 'a' && p[pos - 4] == '_');
+      const bool maybe_stripe = (prev == 'e' || prev == 't') && pos >= 7 && p[pos - 5] == '_' &&
+                                p[pos - 6] == 'k' && (p[pos - 7] == 's' || p[pos - 7] == 'r');
+      if (!maybe_gh && !maybe_stripe) {
         return true;
       }
       return handleAnchorAt(input, pos, en, st, emit);
@@ -859,7 +872,7 @@ private:
         }
       }
 
-      // B) Luhn Credit Card (Visa 4, Mastercard 5 & 2221-2720, Amex/Diners/JCB 3, Discover/UnionPay 6)
+      // B) Luhn Credit Card (ISO/IEC 7812 IIN + network-specific digit length + Luhn mod-10)
       if ((en & kDlpCreditCard) != 0 && c >= '2' && c <= '6') {
         std::array<char, 20> digits{};
         size_t dlen = 0;
@@ -874,17 +887,42 @@ private:
             break;
           }
         }
-        bool valid_iin = true;
-        if (c == '2') {
-          if (dlen != 16) {
-            valid_iin = false;
-          } else {
-            const int bin4 = (digits[0] - '0') * 1000 + (digits[1] - '0') * 100 +
-                             (digits[2] - '0') * 10 + (digits[3] - '0');
-            valid_iin = (bin4 >= 2221 && bin4 <= 2720);
+        bool valid_iin = false;
+        if (dlen >= 13 && dlen <= 19) {
+          const int bin4 = (digits[0] - '0') * 1000 + (digits[1] - '0') * 100 +
+                           (digits[2] - '0') * 10 + (digits[3] - '0');
+          switch (c) {
+          case '2': // Mastercard 2-series (2221..2720, 16 digits)
+            valid_iin = (dlen == 16 && bin4 >= 2221 && bin4 <= 2720);
+            break;
+          case '3':
+            if (digits[1] == '4' || digits[1] == '7') {
+              valid_iin = (dlen == 15); // American Express
+            } else if (digits[1] == '5') {
+              valid_iin = (bin4 >= 3528 && bin4 <= 3589 && dlen >= 16 && dlen <= 19); // JCB
+            } else if ((digits[1] == '0' && digits[2] <= '5') || digits[1] == '6' ||
+                       digits[1] == '8' || digits[1] == '9') {
+              valid_iin = (dlen == 14 || dlen == 16); // Diners Club
+            }
+            break;
+          case '4': // Visa (13, 16, or 19 digits; never 18)
+            valid_iin = (dlen == 13 || dlen == 16 || dlen == 19);
+            break;
+          case '5': // Mastercard 51..55 (16 digits)
+            valid_iin = (digits[1] >= '1' && digits[1] <= '5' && dlen == 16);
+            break;
+          case '6': // UnionPay 62 (16..19 digits) & Discover 6011/644..649/65 (16 or 19 digits)
+            if (digits[1] == '2') {
+              valid_iin = (dlen >= 16 && dlen <= 19);
+            } else if (bin4 == 6011 || (bin4 >= 6440 && bin4 <= 6499) || digits[1] == '5') {
+              valid_iin = (dlen == 16 || dlen == 19);
+            }
+            break;
+          default:
+            break;
           }
         }
-        if (valid_iin && dlen >= 13 && dlen <= 19 && isBoundaryAfter(p, n, q)) {
+        if (valid_iin && isBoundaryAfter(p, n, q)) {
           if (verifyLuhn(std::string_view(digits.data(), dlen))) {
             st.num_skip = q;
             return emit(kDlpCreditCard, pos, q, 97, true);
@@ -932,7 +970,7 @@ private:
 
       const size_t key_end = qend - 1;
       size_t key_start = key_end;
-      const size_t min_ks = (key_end > 14) ? (key_end - 14) : 0;
+      const size_t min_ks = (key_end > 16) ? (key_end - 16) : 0;
       while (key_start > min_ks && p[key_start - 1] != '"') {
         --key_start;
       }
@@ -960,26 +998,43 @@ private:
     }
 
     case '=': {
-      // Query/Form Secret Assignment: `key=value`
+      // Query/Form/Env Secret Assignment: `key=value` or `key="value"` / `key='value'`
       if (pos < st.sec_eq_skip || pos < 6) return true;
       const unsigned char last_ch = static_cast<unsigned char>(p[pos - 1]) | 32u;
       if (last_ch != 't' && last_ch != 'd' && last_ch != 'y' && last_ch != 'n') return true;
 
       size_t ks = pos;
-      const size_t min_ks = (pos > 14) ? (pos - 14) : 0;
+      const size_t min_ks = (pos > 16) ? (pos - 16) : 0;
       while (ks > min_ks && isIdentFast(p[ks - 1])) {
         --ks;
       }
       const std::string_view key = input.substr(ks, pos - ks);
       if (isSecretKeyName(key, true) && isBoundaryBefore(p, ks)) {
-        const size_t vs = pos + 1;
-        size_t ve = vs;
-        while (ve < n && (kCharClass[static_cast<uint8_t>(p[ve])] & kCcSecStop) == 0) {
-          ++ve;
-        }
-        st.sec_eq_skip = ve;
-        if (ve > vs + 3) {
-          return emit(kDlpSecretAssignment, vs, ve, 90, false);
+        size_t vs = pos + 1;
+        if (vs < n && (p[vs] == '"' || p[vs] == '\'')) {
+          const char qch = p[vs++];
+          size_t ve = vs;
+          while (ve < n && p[ve] != '\r' && p[ve] != '\n') {
+            if (p[ve] == '\\' && ve + 1 < n) {
+              ve += 2;
+              continue;
+            }
+            if (p[ve] == qch) break;
+            ++ve;
+          }
+          st.sec_eq_skip = (ve < n && p[ve] == qch) ? (ve + 1) : ve;
+          if (ve > vs + 3 && ve < n && p[ve] == qch) {
+            return emit(kDlpSecretAssignment, vs, ve, 90, false);
+          }
+        } else {
+          size_t ve = vs;
+          while (ve < n && (kCharClass[static_cast<uint8_t>(p[ve])] & kCcSecStop) == 0) {
+            ++ve;
+          }
+          st.sec_eq_skip = ve;
+          if (ve > vs + 3) {
+            return emit(kDlpSecretAssignment, vs, ve, 90, false);
+          }
         }
       }
       return true;
@@ -1053,7 +1108,7 @@ private:
     }
 
     case '_': {
-      // Underscore-anchored API keys (`ghp_`, `gho_`, `github_pat_`)
+      // Underscore-anchored API keys (`ghp_`, `gho_`, `github_pat_`, `sk_live_`, `sk_test_`, `rk_live_`)
       if (pos < 3) return true;
       const char prev = p[pos - 1];
       if ((prev == 'p' || prev == 'o') && p[pos - 2] == 'h' && p[pos - 3] == 'g') {
@@ -1066,6 +1121,13 @@ private:
                  std::memcmp(p + pos - 10, "github_pat_", 11) == 0) {
         return tryPrefixedKeyAt(p, n, pos - 10, 11, 24, 128, false, kDlpApiSecretKey,
                                 st.api_ghpat_skip, emit);
+      } else if ((prev == 'e' || prev == 't') && pos >= 7 && pos - 7 >= st.api_stripe_skip &&
+                 (std::memcmp(p + pos - 7, "sk_live_", 8) == 0 ||
+                  std::memcmp(p + pos - 7, "sk_test_", 8) == 0 ||
+                  std::memcmp(p + pos - 7, "rk_live_", 8) == 0 ||
+                  std::memcmp(p + pos - 7, "rk_test_", 8) == 0)) {
+        return tryPrefixedKeyAt(p, n, pos - 7, 8, 16, 128, false, kDlpApiSecretKey,
+                                st.api_stripe_skip, emit);
       }
       return true;
     }

@@ -90,8 +90,8 @@ def generate_exemptions(
       )
       lines.append(
           f'SecRule REQUEST_URI "@beginsWith {route}" '
-          f'"id:{rid},phase:1,pass,nolog,t:none,'
-          f'ctl:ruleRemoveTargetById={target_rule_id};ARGS:{safe_param}"'
+          f'"id:{rid},phase:1,ctl:ruleRemoveTargetById={target_rule_id};ARGS:{safe_param},'
+          f'pass,nolog,t:none"'
       )
       rid += 1
     lines.append("")
