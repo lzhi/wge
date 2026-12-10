@@ -221,7 +221,10 @@ private:
     t[static_cast<uint8_t>('\\')] = kTrigBs;
     t[0xC0] = kTrigOverlong;
     t[0xC1] = kTrigOverlong;
+    t[0xC2] = kTrigOverlong;
     t[0xE0] = kTrigOverlong;
+    t[0xE2] = kTrigOverlong;
+    t[0xEF] = kTrigOverlong;
     t[0xF0] = kTrigOverlong;
     return t;
   }();
@@ -279,6 +282,9 @@ private:
       const __m128i v_c0 = _mm_set1_epi8(static_cast<char>(0xC0));
       const __m128i v_ef = _mm_set1_epi8(static_cast<char>(0xEF));
       const __m128i v_e0 = _mm_set1_epi8(static_cast<char>(0xE0));
+      const __m128i v_c2 = _mm_set1_epi8(static_cast<char>(0xC2));
+      const __m128i v_e2 = _mm_set1_epi8(static_cast<char>(0xE2));
+      const __m128i v_bf = _mm_set1_epi8(static_cast<char>(0xEF));
 
       for (; i + 16 <= limit; i += 16) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
@@ -292,7 +298,10 @@ private:
           if (ascii_mask != mask) {
             const __m128i m_c01 = _mm_cmpeq_epi8(_mm_and_si128(v, v_fe), v_c0);
             const __m128i m_ef0 = _mm_cmpeq_epi8(_mm_and_si128(v, v_ef), v_e0);
-            mask = ascii_mask | _mm_movemask_epi8(_mm_or_si128(m_c01, m_ef0));
+            const __m128i m_zw = _mm_or_si128(
+                _mm_cmpeq_epi8(v, v_e2),
+                _mm_or_si128(_mm_cmpeq_epi8(v, v_c2), _mm_cmpeq_epi8(v, v_bf)));
+            mask = ascii_mask | _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m_c01, m_ef0), m_zw));
             if (mask == 0) {
               continue;
             }
@@ -316,6 +325,9 @@ private:
       const __m128i v_c0 = _mm_set1_epi8(static_cast<char>(0xC0));
       const __m128i v_ef = _mm_set1_epi8(static_cast<char>(0xEF));
       const __m128i v_e0 = _mm_set1_epi8(static_cast<char>(0xE0));
+      const __m128i v_c2 = _mm_set1_epi8(static_cast<char>(0xC2));
+      const __m128i v_e2 = _mm_set1_epi8(static_cast<char>(0xE2));
+      const __m128i v_bf = _mm_set1_epi8(static_cast<char>(0xEF));
 
       for (; i + 16 <= limit; i += 16) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
@@ -332,7 +344,10 @@ private:
             if (ascii_mask != mask) {
               const __m128i m_c01 = _mm_cmpeq_epi8(_mm_and_si128(v, v_fe), v_c0);
               const __m128i m_ef0 = _mm_cmpeq_epi8(_mm_and_si128(v, v_ef), v_e0);
-              mask = ascii_mask | _mm_movemask_epi8(_mm_or_si128(m_c01, m_ef0));
+              const __m128i m_zw = _mm_or_si128(
+                  _mm_cmpeq_epi8(v, v_e2),
+                  _mm_or_si128(_mm_cmpeq_epi8(v, v_c2), _mm_cmpeq_epi8(v, v_bf)));
+              mask = ascii_mask | _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m_c01, m_ef0), m_zw));
               if (mask == 0) {
                 continue;
               }
@@ -359,6 +374,9 @@ private:
       if (check_ov && (w & 0x8080808080808080ULL) != 0) {
         hit |= hasZeroByte((w & 0xFEFEFEFEFEFEFEFEULL) ^ 0xC0C0C0C0C0C0C0C0ULL);
         hit |= hasZeroByte((w & 0xEFEFEFEFEFEFEFEFULL) ^ 0xE0E0E0E0E0E0E0E0ULL);
+        hit |= hasZeroByte(w ^ 0xC2C2C2C2C2C2C2C2ULL);
+        hit |= hasZeroByte(w ^ 0xE2E2E2E2E2E2E2E2ULL);
+        hit |= hasZeroByte(w ^ 0xEFEFEFEFEFEFEFEFULL);
       }
       if (hit != 0) {
         for (size_t k = 0; k < 8; ++k) {
@@ -401,11 +419,16 @@ private:
 
   static inline bool appendCodePoint(std::string& out, uint32_t cp, size_t cap, bool strip_null,
                                      uint32_t& flags, bool& truncated) {
-    // Fold full-width ASCII homoglyphs (U+FF01..U+FF5E -> '!'..'~', U+3000 -> ' ').
+    // Fold full-width ASCII homoglyphs (U+FF01..U+FF5E -> '!'..'~', U+3000 -> ' ') and
+    // Unicode division/fraction/set-minus slash homoglyphs (%u2215/%u2044 -> '/', %u2216 -> '\\').
     if (cp >= 0xFF01 && cp <= 0xFF5E) {
       cp -= 0xFEE0;
     } else if (cp == 0x3000) {
       cp = ' ';
+    } else if (cp == 0x2215 || cp == 0x2044) {
+      cp = '/';
+    } else if (cp == 0x2216) {
+      cp = '\\';
     }
 
     if (cp == 0) {
@@ -735,12 +758,17 @@ private:
           }
         } else if (next_c == 'u' || next_c == 'U') {
           if (i + 2 < n && data[i + 2] == '{') {
-            // ES6 \u{H..H}
+            // ES6 \u{000...H..H} (allow bounded leading zeros, e.g. \u{00000000000061})
             size_t j = i + 3;
             uint32_t cp = 0;
+            size_t leading_zeros = 0;
+            while (j < n && data[j] == '0' && leading_zeros < 32) {
+              ++leading_zeros;
+              ++j;
+            }
             size_t digits = 0;
             bool valid = true;
-            while (j < n && data[j] != '}' && digits < 8) {
+            while (j < n && data[j] != '}' && digits < 6) {
               int d = hexVal(data[j]);
               if (d < 0) {
                 valid = false;
@@ -750,7 +778,8 @@ private:
               ++digits;
               ++j;
             }
-            if (valid && digits >= 1 && j < n && data[j] == '}' && cp <= 0x10FFFF) {
+            if (valid && (digits >= 1 || leading_zeros >= 1) && j < n && data[j] == '}' &&
+                cp <= 0x10FFFF) {
               if constexpr (ProbeOnly) return true;
               ensureStarted();
               if (!appendCodePoint(out, cp, cap, config.strip_null_bytes, flags, truncated)) {
@@ -891,13 +920,15 @@ private:
       if (u >= 0xC0u && config.decode_overlong_utf8) {
         if ((u == 0xC0u || u == 0xC1u) && i + 1 < n) {
           const uint8_t b1 = static_cast<uint8_t>(data[i + 1]);
-          if ((b1 & 0xC0u) == 0x80u) {
+          if ((b1 & 0xC0u) == 0x80u || b1 == '.' || b1 == '/' || b1 == '\\') {
             if constexpr (ProbeOnly) return true;
             ensureStarted();
-            const uint32_t cp =
-                (static_cast<uint32_t>(u & 0x1Fu) << 6) | static_cast<uint32_t>(b1 & 0x3Fu);
-            if (!appendByte(out, static_cast<char>(cp), cap, config.strip_null_bytes, flags,
-                            truncated)) {
+            const char out_ch =
+                ((b1 & 0xC0u) == 0x80u)
+                    ? static_cast<char>((static_cast<uint32_t>(u & 0x1Fu) << 6) |
+                                        static_cast<uint32_t>(b1 & 0x3Fu))
+                    : static_cast<char>(b1);
+            if (!appendByte(out, out_ch, cap, config.strip_null_bytes, flags, truncated)) {
               break;
             }
             flags |= kCanonicalizeFlagOverlongUtf8;
@@ -922,6 +953,35 @@ private:
             chunk_start = i;
             continue;
           }
+        } else if (u == 0xC2u && i + 1 < n && static_cast<uint8_t>(data[i + 1]) == 0xADu) {
+          // Soft hyphen U+00AD (`%c2%ad`) used to split attack keywords.
+          if constexpr (ProbeOnly) return true;
+          ensureStarted();
+          flags |= kCanonicalizeFlagOverlongUtf8;
+          i += 2;
+          chunk_start = i;
+          continue;
+        } else if (u == 0xE2u && i + 2 < n) {
+          const uint8_t b1 = static_cast<uint8_t>(data[i + 1]);
+          const uint8_t b2 = static_cast<uint8_t>(data[i + 2]);
+          // Invisible zero-width chars: U+200B..U+200D (ZWSP/ZWNJ/ZWJ) and U+2060 (Word Joiner).
+          if ((b1 == 0x80u && b2 >= 0x8Bu && b2 <= 0x8Du) || (b1 == 0x81u && b2 == 0xA0u)) {
+            if constexpr (ProbeOnly) return true;
+            ensureStarted();
+            flags |= kCanonicalizeFlagOverlongUtf8;
+            i += 3;
+            chunk_start = i;
+            continue;
+          }
+        } else if (u == 0xEFu && i + 2 < n && static_cast<uint8_t>(data[i + 1]) == 0xBBu &&
+                   static_cast<uint8_t>(data[i + 2]) == 0xBFu) {
+          // UTF-8 BOM / ZWNBSP U+FEFF (`%ef%bb%bf`).
+          if constexpr (ProbeOnly) return true;
+          ensureStarted();
+          flags |= kCanonicalizeFlagOverlongUtf8;
+          i += 3;
+          chunk_start = i;
+          continue;
         } else if (u == 0xF0u && i + 3 < n) {
           const uint8_t b1 = static_cast<uint8_t>(data[i + 1]);
           const uint8_t b2 = static_cast<uint8_t>(data[i + 2]);

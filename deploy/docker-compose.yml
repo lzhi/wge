@@ -1,0 +1,95 @@
+services:
+  wge-l2-sidecar:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    command:
+      - python3
+      - /opt/wge/tools/l2_sidecar/server.py
+      - --backend
+      - onnx
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18080"
+    ports:
+      - "18080:18080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  wge-gateway:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      wge-l2-sidecar:
+        condition: service_healthy
+    command:
+      - /usr/local/bin/wge_gateway
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18091"
+      - --workers
+      - "4"
+      - --repo-root
+      - /opt/wge
+      - --extra-rules
+      - /opt/wge/deploy/rules/dynamic_l3.conf
+      - --l2-url
+      - http://wge-l2-sidecar:18080/v1/inspect
+      - --l2-timeout-ms
+      - "25"
+    volumes:
+      - ./rules:/opt/wge/deploy/rules
+    ports:
+      - "18091:18091"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18091/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  wge-soc-platform:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      wge-gateway:
+        condition: service_healthy
+    command:
+      - python3
+      - /opt/wge/tools/soc_platform/server.py
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18090"
+      - --gateway-url
+      - http://wge-gateway:18091
+      - --l2-url
+      - http://wge-l2-sidecar:18080
+    ports:
+      - "18090:18090"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18090/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  envoy:
+    image: envoyproxy/envoy:v1.31-latest
+    depends_on:
+      wge-gateway:
+        condition: service_healthy
+    volumes:
+      - ./envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "10000:10000"
+      - "9901:9901"
+    restart: unless-stopped

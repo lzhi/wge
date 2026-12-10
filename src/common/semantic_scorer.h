@@ -1851,10 +1851,42 @@ private:
            lower.find("documents and settings") != std::string_view::npos;
   }
 
-  static void scorePath(std::string_view raw_slice, std::string_view lower,
-                        const Syntax::detail::FastByteMask& lower_mask, uint32_t canon_layers,
+  static void scorePath(std::string_view raw_slice, std::string_view lower_in,
+                        const Syntax::detail::FastByteMask& lower_mask_in, uint32_t canon_layers,
                         uint32_t canon_flags, CategoryScore& cs) {
     int pts = 0;
+    const size_t orig_n = lower_in.size();
+    char bs_restored[1024];
+    std::string_view lower = lower_in;
+    Syntax::detail::FastByteMask lower_mask = lower_mask_in;
+    // Restore Windows path segments where `AutoCanonicalize` decoded `\b` (`\boot.ini`),
+    // `\f` (`\fstab`), or `\v` (`\var`) into ASCII control bytes 0x08 / 0x0c / 0x0b.
+    if ((canon_flags & kCanonicalizeFlagBackslashDecoded) != 0 && orig_n > 0 && orig_n <= 512 &&
+        (lower_mask_in.test('\b') || lower_mask_in.test('\f') || lower_mask_in.test('\v'))) {
+      size_t out_len = 0;
+      for (size_t i = 0; i < orig_n && out_len + 2 <= sizeof(bs_restored); ++i) {
+        const char ch = lower_in[i];
+        if (ch == '\b' || ch == '\f' || ch == '\v') {
+          bs_restored[out_len++] = '/';
+          bs_restored[out_len++] = (ch == '\b') ? 'b' : (ch == '\f' ? 'f' : 'v');
+          lower_mask.set('/');
+          lower_mask.set(static_cast<uint8_t>(bs_restored[out_len - 1]));
+        } else {
+          bs_restored[out_len++] = ch;
+        }
+      }
+      lower = std::string_view(bs_restored, out_len);
+    }
+
+    auto clampOff = [orig_n](size_t p) noexcept -> uint32_t {
+      return static_cast<uint32_t>(orig_n == 0 ? 0 : std::min(p, orig_n - 1));
+    };
+    auto clampLen = [orig_n](size_t p, size_t l) noexcept -> uint32_t {
+      if (orig_n == 0) return 0;
+      const size_t sp = std::min(p, orig_n - 1);
+      return static_cast<uint32_t>(std::min(l, orig_n - sp));
+    };
+
     const char* const data = lower.data();
     const size_t n = lower.size();
     const bool has_slash = lower_mask.test('/');
@@ -1910,15 +1942,16 @@ private:
 
     if (trav_count == 1) {
       pts += 35;
-      cs.addSignal(kPathSignalTraversal, static_cast<uint32_t>(first_trav_pos), 3);
+      cs.addSignal(kPathSignalTraversal, clampOff(first_trav_pos), clampLen(first_trav_pos, 3));
     } else if (trav_count >= 2) {
       pts += 60;
-      cs.addSignal(kPathSignalTraversal | kPathSignalDeepTraversal,
-                   static_cast<uint32_t>(first_trav_pos), 3);
+      cs.addSignal(kPathSignalTraversal | kPathSignalDeepTraversal, clampOff(first_trav_pos),
+                   clampLen(first_trav_pos, 3));
     }
 
     // 4b. Obfuscated traversal (doubled/mixed strip "....//", "....\/", "..././", "..;/",
-    //     hex "0x2e0x2e", nibble-split "%%32%65", overlong UTF-8, or percent/unicode-encoded "../")
+    //     hex "0x2e0x2e" / "..0x2f" / "..0x5c", mixed "/.\/", nibble-split "%%32%65",
+    //     overlong UTF-8, or percent/unicode-encoded "../")
     bool obf = false;
     {
       size_t obf_pos = std::string_view::npos;
@@ -1947,20 +1980,57 @@ private:
           obf_len = 4;
         }
       }
-      // Literal hex-byte traversal `0x2e0x2e` paired with `/`, `\`, `0x2f`, or `0x5c` (CRS 930100)
+      // Literal hex-byte traversal `0x2e0x2e` (in lower or raw_slice when `\0` ate `\0x2e`) or
+      // `..0x2f` / `..0x5c` (CRS 930100)
       static constexpr AsciiMask2 kHexDotMask = makeMask("0x2e");
-      if (obf_pos == std::string_view::npos && kHexDotMask.subsetOf(lower_mask)) {
-        const size_t hp = lower.find("0x2e0x2e");
+      if (obf_pos == std::string_view::npos &&
+          (kHexDotMask.subsetOf(lower_mask) || Syntax::detail::icontains(raw_slice, "0x2e0x2e"))) {
+        size_t hp = lower.find("0x2e0x2e");
         if (hp != std::string_view::npos &&
             (has_slash_or_bs || lower.find("0x2f", hp) != std::string_view::npos ||
              lower.find("0x5c", hp) != std::string_view::npos)) {
           obf_pos = hp;
           obf_len = 8;
+        } else if (Syntax::detail::icontains(raw_slice, "0x2e0x2e") &&
+                   (raw_slice.find('/') != std::string_view::npos ||
+                    raw_slice.find('\\') != std::string_view::npos ||
+                    Syntax::detail::icontains(raw_slice, "0x2f") ||
+                    Syntax::detail::icontains(raw_slice, "0x5c"))) {
+          obf_pos = 0;
+          obf_len = std::min<size_t>(8, orig_n);
+        }
+        if (obf_pos != std::string_view::npos && trav_count == 0) {
+          pts += 35;
+          trav_count = 1;
+          cs.addSignal(kPathSignalTraversal, clampOff(obf_pos), clampLen(obf_pos, 8));
+        }
+      }
+      if (obf_pos == std::string_view::npos && lower_mask.test('.') && lower_mask.test('0') &&
+          lower_mask.test('x')) {
+        size_t hsp = lower.find("..0x2f");
+        if (hsp == std::string_view::npos) {
+          hsp = lower.find("..0x5c");
+        }
+        if (hsp != std::string_view::npos) {
+          obf_pos = hsp;
+          obf_len = 6;
           if (trav_count == 0) {
             pts += 35;
             trav_count = 1;
-            cs.addSignal(kPathSignalTraversal, static_cast<uint32_t>(hp), 8);
+            cs.addSignal(kPathSignalTraversal, clampOff(hsp), clampLen(hsp, 6));
           }
+        }
+      }
+      // Mixed escaped dot-slash traversal (`/.\/\.\` or `.\/\.\/`) in standalone path inputs
+      if (obf_pos == std::string_view::npos && is_path_like &&
+          (raw_slice.find("/.\\/\\.") != std::string_view::npos ||
+           raw_slice.find(".\\/\\.") != std::string_view::npos)) {
+        obf_pos = 0;
+        obf_len = std::min<size_t>(6, orig_n);
+        if (trav_count == 0) {
+          pts += 35;
+          trav_count = 1;
+          cs.addSignal(kPathSignalTraversal, 0, clampLen(0, 6));
         }
       }
       // Base64-encoded `../../` (`Li4vLi4v`) or `..\..\` (`Li4cLi4c`) in path-like inputs
@@ -1976,21 +2046,29 @@ private:
           if (trav_count == 0) {
             pts += 35;
             trav_count = 1;
-            cs.addSignal(kPathSignalTraversal, static_cast<uint32_t>(bp), 8);
+            cs.addSignal(kPathSignalTraversal, clampOff(bp), clampLen(bp, 8));
           }
         }
       }
-      // Malformed / WAF-evasion nibble-split percent traversal (`%%32%65`, `..%2f` residual, `..2f..`)
+      // Malformed / WAF-evasion nibble-split percent traversal (`%%32%65`, `..%uF025`, `..2f..`)
       if (obf_pos == std::string_view::npos && is_path_like) {
-        if (lower_mask.test('%')) {
+        if (lower_mask.test('%') || raw_slice.find("..%u") != std::string_view::npos ||
+            raw_slice.find("..%U") != std::string_view::npos) {
           const size_t pp = raw_slice.find("%%");
           if (pp != std::string_view::npos && pp + 7 <= raw_slice.size() &&
               Syntax::detail::isAsciiHex(raw_slice[pp + 2]) &&
               Syntax::detail::isAsciiHex(raw_slice[pp + 3]) && raw_slice[pp + 4] == '%' &&
               Syntax::detail::isAsciiHex(raw_slice[pp + 5]) &&
               Syntax::detail::isAsciiHex(raw_slice[pp + 6])) {
-            obf_pos = std::min(pp, n);
+            obf_pos = std::min(pp, orig_n);
             obf_len = 7;
+            if (trav_count == 0) {
+              pts += 35;
+              trav_count = 1;
+            }
+          } else if (Syntax::detail::icontains(raw_slice, "..%uf0")) {
+            obf_pos = 0;
+            obf_len = std::min<size_t>(6, orig_n);
             if (trav_count == 0) {
               pts += 35;
               trav_count = 1;
@@ -2022,17 +2100,15 @@ private:
       if (obf_pos != std::string_view::npos) {
         pts += 50;
         obf = true;
-        cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(obf_pos),
-                     static_cast<uint32_t>(obf_len));
+        cs.addSignal(kPathSignalObfuscatedTraversal, clampOff(obf_pos),
+                     clampLen(obf_pos, obf_len));
       } else if ((canon_flags & kCanonicalizeFlagOverlongUtf8) != 0 && trav_count > 0) {
         // Canonicalizer unwrapped single/multi-layer overlong UTF-8 (%c0%af, %25c0%25af, %e0%80%af)
         // into path traversal segments.
         pts += 55;
         obf = true;
-        cs.addSignal(kPathSignalObfuscatedTraversal,
-                     static_cast<uint32_t>(first_trav_pos != std::string_view::npos ? first_trav_pos
-                                                                                    : 0),
-                     3);
+        const size_t tpos = (first_trav_pos != std::string_view::npos) ? first_trav_pos : 0;
+        cs.addSignal(kPathSignalObfuscatedTraversal, clampOff(tpos), clampLen(tpos, 3));
       } else if (canon_layers > 0 || lower_mask.test('%')) {
         // Fallback for raw overlong UTF-8 sequences when canonicalization is disabled or depth-capped.
         size_t pos = 0;
@@ -2041,10 +2117,13 @@ private:
             const std::string_view seg6 = raw_slice.substr(pos, 6);
             if (Syntax::detail::iequals(seg6, "%c0%af") ||
                 Syntax::detail::iequals(seg6, "%c1%9c") ||
-                Syntax::detail::iequals(seg6, "%c0%ae")) {
+                Syntax::detail::iequals(seg6, "%c0%ae") ||
+                Syntax::detail::iequals(seg6, "%c0%2e") ||
+                Syntax::detail::iequals(seg6, "%c0%2f") ||
+                Syntax::detail::iequals(seg6, "%c0%5c")) {
               pts += 55;
               obf = true;
-              cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(pos), 6);
+              cs.addSignal(kPathSignalObfuscatedTraversal, clampOff(pos), clampLen(pos, 6));
               break;
             }
           }
@@ -2055,7 +2134,7 @@ private:
                 Syntax::detail::iequals(seg9, "%e0%80%ae")) {
               pts += 55;
               obf = true;
-              cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(pos), 9);
+              cs.addSignal(kPathSignalObfuscatedTraversal, clampOff(pos), clampLen(pos, 9));
               break;
             }
           }
@@ -2066,7 +2145,7 @@ private:
                 Syntax::detail::iequals(seg12, "%f0%80%80%ae")) {
               pts += 55;
               obf = true;
-              cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(pos), 12);
+              cs.addSignal(kPathSignalObfuscatedTraversal, clampOff(pos), clampLen(pos, 12));
               break;
             }
           }
@@ -2083,7 +2162,8 @@ private:
             ((canon_flags & (kCanonicalizeFlagUnicodeUrlDecoded |
                              kCanonicalizeFlagBackslashDecoded)) != 0);
         pts += (real_enc_in_raw && trav_count >= 2 && is_path_like) ? 25 : 15;
-        cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(first_trav_pos), 3);
+        cs.addSignal(kPathSignalObfuscatedTraversal, clampOff(first_trav_pos),
+                     clampLen(first_trav_pos, 3));
       }
     }
 
@@ -2205,7 +2285,8 @@ private:
           }
         }
         // Rooted OS sensitive directory probes (`/etc/...`, `/proc/...`, `/var/log/...`,
-        // `/usr/local/etc/...`, `c:/windows/...`) in standalone path parameters.
+        // `/usr/local/etc/...`, `c:/windows/...`) AND exposed VCS / swap-backup / webshell paths
+        // (`/.git`, `/wp-settings.php.swp`, `/wso.php`, `/%2e/dmp.sql`) in standalone path parameters.
         if (!matched_target && is_path_like) {
           std::string_view path_val = norm_sv;
           size_t base_off = 0;
@@ -2219,9 +2300,35 @@ private:
             path_val.remove_prefix(1);
             ++base_off;
           }
+          const size_t qm = path_val.find_first_of("?#");
+          const std::string_view clean_path =
+              (qm == std::string_view::npos) ? path_val : path_val.substr(0, qm);
+          const bool has_vcs_dotdir =
+              clean_path == "/.git" || clean_path == "/.svn" || clean_path == "/.hg" ||
+              clean_path == "/.bzr" || clean_path == "/.ds_store" ||
+              clean_path == "/.suspected" || clean_path.ends_with("/.git") ||
+              clean_path.ends_with("/.svn") || clean_path.ends_with("/.hg") ||
+              clean_path.ends_with("/.ds_store") || clean_path.ends_with("/.suspected");
+          const bool has_script_swap_or_bak =
+              clean_path.ends_with(".php.swp") || clean_path.ends_with(".php.swo") ||
+              clean_path.ends_with(".php.bak") || clean_path.ends_with(".php~") ||
+              clean_path.ends_with(".php.save") || clean_path.ends_with(".php.old") ||
+              clean_path.ends_with(".jsp.bak") || clean_path.ends_with(".asp.bak");
+          const bool has_webshell_path =
+              clean_path.ends_with("/wso.php") || clean_path.ends_with("/c99.php") ||
+              clean_path.ends_with("/r57.php") || clean_path.ends_with("/b374k.php") ||
+              clean_path.ends_with("/alfa.php");
+          const bool has_encoded_dot_backup =
+              (canon_flags & kCanonicalizeFlagUrlDecoded) != 0 &&
+              clean_path.find("/./") != std::string_view::npos &&
+              (clean_path.ends_with(".sql") || clean_path.ends_with(".zip") ||
+               clean_path.ends_with(".tar.gz") || clean_path.ends_with(".bak") ||
+               clean_path.ends_with(".dump"));
           if (path_val.starts_with("/etc/") || path_val.starts_with("/proc/") ||
               path_val.starts_with("/private/etc/") || path_val.starts_with("/usr/local/etc/") ||
               path_val.starts_with("/usr/local/apache") || path_val.starts_with("/opt/lampp/") ||
+              has_vcs_dotdir || has_script_swap_or_bak || has_webshell_path ||
+              has_encoded_dot_backup ||
               (path_val.size() > 11 && path_val[1] == ':' &&
                (path_val.substr(2).starts_with("/windows/") ||
                 path_val.substr(2).starts_with("/winnt/") ||
@@ -2266,13 +2373,14 @@ private:
       }
       if (matched_target) {
         pts += (trav_count >= 1 || obf || is_path_like) ? 85 : 45;
-        cs.addSignal(kPathSignalSensitiveTarget, static_cast<uint32_t>(target_pos),
-                     static_cast<uint32_t>(target_len));
+        cs.addSignal(kPathSignalSensitiveTarget, clampOff(target_pos),
+                     clampLen(target_pos, target_len));
       }
       if (!obf && matched_target && (canon_flags & kCanonicalizeFlagOverlongUtf8) != 0) {
         pts += 55;
         obf = true;
-        cs.addSignal(kPathSignalObfuscatedTraversal, static_cast<uint32_t>(target_pos), 3);
+        cs.addSignal(kPathSignalObfuscatedTraversal, clampOff(target_pos),
+                     clampLen(target_pos, 3));
       }
     }
 
@@ -2329,8 +2437,8 @@ private:
           if (match_start != std::string_view::npos) {
             pts += 88;
             matched_scheme = true;
-            cs.addSignal(kPathSignalWrapperScheme, static_cast<uint32_t>(match_start),
-                         static_cast<uint32_t>(match_len));
+            cs.addSignal(kPathSignalWrapperScheme, clampOff(match_start),
+                         clampLen(match_start, match_len));
             break;
           }
           sep += 3;
@@ -2345,13 +2453,13 @@ private:
               (lower.find("base64", dp) != std::string_view::npos ||
                lower.find("<?", dp) != std::string_view::npos)) {
             pts += 88;
-            cs.addSignal(kPathSignalWrapperScheme, static_cast<uint32_t>(dp), 10);
+            cs.addSignal(kPathSignalWrapperScheme, clampOff(dp), clampLen(dp, 10));
           }
         } else if (kJarFileMask.subsetOf(lower_mask)) {
           const size_t jp = lower.find("jar:file:");
           if (jp != std::string_view::npos) {
             pts += 88;
-            cs.addSignal(kPathSignalWrapperScheme, static_cast<uint32_t>(jp), 9);
+            cs.addSignal(kPathSignalWrapperScheme, clampOff(jp), clampLen(jp, 9));
           }
         }
       }

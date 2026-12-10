@@ -18,8 +18,13 @@ if(${CMAKE_BUILD_TYPE} STREQUAL "Debug"  AND WGE_LOG_ACTIVE_LEVEL EQUAL 7)
 endif()
 
 
+option(WGE_BUILD_TOOLS "Build WGE production gateway, explain CLI, and evaluation tools" ON)
+
 add_subdirectory(src)
 add_subdirectory(test)
+if(WGE_BUILD_TOOLS)
+  add_subdirectory(tools)
+endif()
 add_subdirectory(benchmarks/wge)
 add_subdirectory(benchmarks/modsecurity)
 add_dependencies(test wge)

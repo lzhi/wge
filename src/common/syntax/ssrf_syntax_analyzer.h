@@ -168,7 +168,8 @@ public:
       }
     }
 
-    // 3. Scheme-less fallback: `file:/etc/...` or bare IMDS IPs/hostnames (pre-gated by digit/m)
+    // 3. Scheme-less fallback: `file:/etc/...`, bare IMDS IPs/hostnames, or redirect-parameter
+    //    WHATWG open-redirect authority confusion (`url=///google.com`, `url=@google.com`)
     if (!confirmed) {
       if (has_colon && has_slash && detail::istartsWith(input, "file:/")) {
         verdict.dialect_mask = kDialectRfc3986Url;
@@ -184,6 +185,12 @@ public:
         verdict.dialect_mask = kDialectRfc3986Url;
         verdict.addFlag(kSsrfAstCloudMetadata, 0, static_cast<uint32_t>(input.size()));
         score = std::max<uint8_t>(score, 94);
+        confirmed = true;
+      } else if (has_dot && matchesRedirectParamAuthorityBypass(input)) {
+        verdict.dialect_mask = kDialectRfc3986Url;
+        verdict.addFlag(kSsrfAstUserinfoConfusion, 0, static_cast<uint32_t>(input.size()));
+        if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+        score = std::max<uint8_t>(score, 84);
         confirmed = true;
       }
     }
@@ -207,6 +214,56 @@ public:
   }
 
 private:
+  [[nodiscard]] static bool isPlausibleDomainHost(std::string_view h) noexcept {
+    if (h.size() < 4 || h.size() > 128) return false;
+    const size_t dot = h.rfind('.');
+    if (dot == std::string_view::npos || dot == 0 || dot + 2 >= h.size()) return false;
+    for (size_t i = 0; i < h.size(); ++i) {
+      const char c = h[i];
+      if (!detail::isAsciiAlnum(c) && c != '.' && c != '-') return false;
+    }
+    for (size_t i = dot + 1; i < h.size(); ++i) {
+      if (!detail::isAsciiAlpha(h[i])) return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] static bool matchesRedirectParamAuthorityBypass(std::string_view s) noexcept {
+    if (s.size() > 512) return false;
+    size_t pos = 0;
+    while ((pos = s.find('=', pos)) != std::string_view::npos) {
+      size_t ks = pos;
+      while (ks > 0 && (detail::isAsciiAlnum(s[ks - 1]) || s[ks - 1] == '_')) --ks;
+      const std::string_view key = s.substr(ks, pos - ks);
+      const bool is_redir_key =
+          endsWithIgnoreCase(key, "url") || endsWithIgnoreCase(key, "uri") ||
+          endsWithIgnoreCase(key, "redirect") || endsWithIgnoreCase(key, "next") ||
+          endsWithIgnoreCase(key, "dest") || endsWithIgnoreCase(key, "goto") ||
+          endsWithIgnoreCase(key, "return") || endsWithIgnoreCase(key, "target") ||
+          endsWithIgnoreCase(key, "continue");
+      if (is_redir_key && pos + 5 < s.size()) {
+        std::string_view val = s.substr(pos + 1);
+        const size_t amp = val.find_first_of("&# \t\r\n");
+        if (amp != std::string_view::npos) val = val.substr(0, amp);
+        if (val.starts_with("///") || val.starts_with("//\\") || val.starts_with("/\\")) {
+          size_t hs = 0;
+          while (hs < val.size() && (val[hs] == '/' || val[hs] == '\\')) ++hs;
+          const size_t slash = val.find_first_of("/?:", hs);
+          const std::string_view host =
+              (slash == std::string_view::npos) ? val.substr(hs) : val.substr(hs, slash - hs);
+          if (isPlausibleDomainHost(host)) return true;
+        } else if (!val.empty() && val[0] == '@') {
+          const size_t slash = val.find_first_of("/?:");
+          const std::string_view host =
+              (slash == std::string_view::npos) ? val.substr(1) : val.substr(1, slash - 1);
+          if (isPlausibleDomainHost(host)) return true;
+        }
+      }
+      ++pos;
+    }
+    return false;
+  }
+
   static void evaluateUrlAt(std::string_view input, size_t scheme_sep, SyntaxVerdict& verdict,
                             uint8_t& score, bool& confirmed) noexcept {
     // Locate scheme token immediately preceding `://`
@@ -276,6 +333,12 @@ private:
       std::string_view pre_at = authority.substr(0, at);
       if (const size_t bs = pre_at.find('\\'); bs != std::string_view::npos) {
         pre_at = pre_at.substr(0, bs);
+      }
+      // Passwordless `http://trusted.domain.tld@evil-host` authority-confusion phishing / redirect
+      if (pre_at.find(':') == std::string_view::npos && isPlausibleDomainHost(pre_at) &&
+          !host_port.empty()) {
+        score = std::max<uint8_t>(score, 84);
+        confirmed = true;
       }
       if (const size_t first_at = pre_at.find('@'); first_at != std::string_view::npos) {
         evaluateHostPort(pre_at.substr(first_at + 1), auth_start + first_at + 1, verdict, score,
@@ -399,6 +462,9 @@ private:
     case 'e':
       is_internal_dns = endsWithIgnoreCase(host, ".lvh.me") ||
                         endsWithIgnoreCase(host, ".localtest.me");
+      break;
+    case 'c':
+      is_internal_dns = endsWithIgnoreCase(host, ".svc");
       break;
     default:
       break;
@@ -729,6 +795,14 @@ private:
       if (confirmed && !prev_confirmed) {
         verdict.addFlag(kSsrfAstIpv6Internal, static_cast<uint32_t>(offset),
                         static_cast<uint32_t>(inner.size()));
+      } else if (!confirmed && (is_v4_mapped || is_v4_translated)) {
+        // IPv4-mapped IPv6 literal (`http://[::ffff:216.58.214.206]`) in URL authority is an
+        // SSRF / Open-Redirect filter-evasion representation never emitted by normal browsers.
+        verdict.addFlag(kSsrfAstObfuscatedIp, static_cast<uint32_t>(offset),
+                        static_cast<uint32_t>(inner.size()));
+        if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+        score = std::max<uint8_t>(score, 84);
+        confirmed = true;
       }
       return;
     }

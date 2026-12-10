@@ -470,6 +470,9 @@ namespace explain_detail {
     if (bit & (kProtoAstJwtAlgNone | kProtoAstJwtHeaderAbuse)) {
       return {347, "API2:2023", "T1550", "proto_abuse"};
     }
+    if (bit & kProtoAstLdapFilterBreakout) {
+      return {90, "A03:2021", "T1190", "proto_abuse"};
+    }
     return taxonomyForLang(lang);
   case SyntaxLang::NoSql:
   case SyntaxLang::Any:
@@ -573,6 +576,7 @@ namespace explain_detail {
     if (bit & kProtoAstGraphqlAliasBatch) return "proto.ast.graphql_alias_batch";
     if (bit & kProtoAstJwtAlgNone) return "proto.ast.jwt_alg_none";
     if (bit & kProtoAstJwtHeaderAbuse) return "proto.ast.jwt_header_abuse";
+    if (bit & kProtoAstLdapFilterBreakout) return "proto.ast.ldap_filter_breakout";
     return "proto.ast.signal";
   case SyntaxLang::Any:
   default:

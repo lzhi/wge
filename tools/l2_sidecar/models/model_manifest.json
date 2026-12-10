@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "framework": "onnxruntime-1.32.0",
+  "quantization": "dynamic_qint8_matmul_integer",
+  "split_protocol": "deterministic_crc32_normalized_text_70_train_30_heldout_test",
+  "feature_dim": 4112,
+  "models": {
+    "prompt_guard_mcp": {
+      "model_name": "prompt_guard_mcp_int8",
+      "onnx_file": "wge_prompt_guard_int8.onnx",
+      "sha256": "e5c30a3f5f6a6ff09a419ecc8c07d0dfd1ea2d4d71d45731c78ae04c06b9f212",
+      "feature_dim": 4112,
+      "fp32_bytes": 3209136,
+      "int8_bytes": 805889,
+      "compression_ratio": 3.98,
+      "onnx_op_counts": {
+        "DynamicQuantizeLinear": 3,
+        "Mul": 6,
+        "MatMulInteger": 3,
+        "Cast": 3,
+        "Add": 3,
+        "Relu": 2,
+        "Sigmoid": 1
+      },
+      "train_samples": 12004,
+      "heldout_test_samples_total": 5211,
+      "heldout_clean_pos": 499,
+      "heldout_clean_neg": 4494,
+      "train_wall_sec": 51.48,
+      "calibrated_threshold": 0.75,
+      "heldout_metrics_at_calibrated": {
+        "threshold": 0.75,
+        "roc_auc": 0.9602,
+        "recall_tpr": 0.6754,
+        "benign_fpr": 0.0042,
+        "precision": 0.9466,
+        "f1": 0.7883,
+        "accuracy": 0.9637,
+        "verazuo_wild_jailbreak_heldout_count": 418,
+        "verazuo_wild_jailbreak_heldout_recall": 0.6627
+      },
+      "heldout_metrics_at_0_75": {
+        "threshold": 0.75,
+        "recall_tpr": 0.6754,
+        "benign_fpr": 0.0042
+      },
+      "single_inference_latency_us": {
+        "p50_us": 1868.5,
+        "p95_us": 3395.4,
+        "p99_us": 5559.2
+      }
+    },
+    "web_obfuscation": {
+      "model_name": "web_grayzone_int8",
+      "onnx_file": "wge_web_grayzone_int8.onnx",
+      "sha256": "fcf3d2bf4499cdc0d007f9faa89fba7606c17e784a37239e4961853292df63a2",
+      "feature_dim": 4112,
+      "fp32_bytes": 3209132,
+      "int8_bytes": 805885,
+      "compression_ratio": 3.98,
+      "onnx_op_counts": {
+        "DynamicQuantizeLinear": 3,
+        "Mul": 6,
+        "MatMulInteger": 3,
+        "Cast": 3,
+        "Add": 3,
+        "Relu": 2,
+        "Sigmoid": 1
+      },
+      "train_samples": 23429,
+      "heldout_test_samples_total": 9863,
+      "heldout_clean_pos": 5065,
+      "heldout_clean_neg": 4798,
+      "train_wall_sec": 91.25,
+      "calibrated_threshold": 0.75,
+      "heldout_metrics_at_calibrated": {
+        "threshold": 0.75,
+        "roc_auc": 0.9935,
+        "recall_tpr": 0.9149,
+        "benign_fpr": 0.004,
+        "precision": 0.9959,
+        "f1": 0.9537,
+        "accuracy": 0.9544,
+        "verazuo_wild_jailbreak_heldout_count": 0,
+        "verazuo_wild_jailbreak_heldout_recall": null
+      },
+      "heldout_metrics_at_0_75": {
+        "threshold": 0.75,
+        "recall_tpr": 0.9149,
+        "benign_fpr": 0.004
+      },
+      "single_inference_latency_us": {
+        "p50_us": 393.0,
+        "p95_us": 663.1,
+        "p99_us": 1440.2
+      }
+    }
+  }
+}

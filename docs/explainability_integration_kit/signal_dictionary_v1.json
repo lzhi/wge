@@ -88,6 +88,7 @@
     "proto.ast.graphql_alias_batch": {"cwe": 400, "owasp": "API4:2023", "mitre": "T1499", "severity": "high", "zh_label": "GraphQL 别名批处理放大攻击", "en_label": "GraphQL Alias Batching Abuse"},
     "proto.ast.jwt_alg_none": {"cwe": 347, "owasp": "API2:2023", "mitre": "T1550", "severity": "critical", "zh_label": "JWT alg:none 验签绕过", "en_label": "JWT alg:none Signature Bypass"},
     "proto.ast.jwt_header_abuse": {"cwe": 347, "owasp": "API2:2023", "mitre": "T1550", "severity": "critical", "zh_label": "JWT jku/x5u/kid 头部注入", "en_label": "JWT Header (jku/x5u/kid) Abuse"},
+    "proto.ast.ldap_filter_breakout": {"cwe": 90, "owasp": "A03:2021", "mitre": "T1190", "severity": "high", "zh_label": "LDAP 过滤器括号逻辑逃逸", "en_label": "LDAP Filter Breakout Injection"},
     "mcp.ast.zero_width_stego": {"cwe": 77, "owasp": "LLM01:2025", "mitre": "AML.T0051", "severity": "high", "zh_label": "UTF-8 零宽/BiDi 隐写指令走私", "en_label": "Unicode Zero-Width Steganography"},
     "mcp.ast.role_delimiter_inject": {"cwe": 77, "owasp": "LLM01:2025", "mitre": "AML.T0051", "severity": "critical", "zh_label": "大模型对话角色边界劫持", "en_label": "LLM Chat Role Delimiter Hijacking"},
     "mcp.ast.instruction_override": {"cwe": 77, "owasp": "LLM01:2025", "mitre": "AML.T0051", "severity": "critical", "zh_label": "Prompt 指令覆盖 / 越狱", "en_label": "Prompt Instruction Override / Jailbreak"},

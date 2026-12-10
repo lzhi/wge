@@ -55,7 +55,35 @@ public:
     }
 
     const size_t max_bytes = cfg.max_input_bytes > 0 ? cfg.max_input_bytes : 8192;
-    const std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
+    std::string_view input = raw.size() > max_bytes ? raw.substr(0, max_bytes) : raw;
+    const size_t orig_input_n = input.size();
+
+    // Bounded O(N) XML `<![CDATA[ ... ]]>` unwrapping into stack buffer so CDATA-split tags/URIs
+    // (`<![CDATA[<]]>script<![CDATA[>]]>`, `<![CDATA[<IMG SRC="javas]]><![CDATA[cript:...">]]>`)
+    // are tokenized identically to their post-XML-parser DOM text.
+    std::array<char, 2048> cdata_buf;
+    bool had_cdata_unwrap = false;
+    if (input.size() >= 12 && input.find("<!") != std::string_view::npos &&
+        detail::icontains(input, "<![cdata[")) {
+      size_t out_len = 0;
+      for (size_t i = 0; i < input.size() && out_len < cdata_buf.size();) {
+        if (i + 9 <= input.size() && input[i] == '<' && input[i + 1] == '!' &&
+            input[i + 2] == '[' && detail::istartsWith(input.substr(i, 9), "<![cdata[")) {
+          had_cdata_unwrap = true;
+          i += 9;
+          continue;
+        }
+        if (had_cdata_unwrap && i + 3 <= input.size() && input[i] == ']' && input[i + 1] == ']' &&
+            input[i + 2] == '>') {
+          i += 3;
+          continue;
+        }
+        cdata_buf[out_len++] = input[i++];
+      }
+      if (had_cdata_unwrap && out_len > 0) {
+        input = std::string_view(cdata_buf.data(), out_len);
+      }
+    }
 
     // Single-pass trigger classification: enables sound pass-skipping on benign payloads.
     bool has_lt = false;
@@ -233,10 +261,17 @@ public:
       scanJsBreakout(input, verdict, score, confirmed);
     }
 
-    // Pass 5: Obfuscated DOM/JS vectors (only when `[`, `` ` ``, or `/*` is actually present).
-    if (!confirmed && (has_bracket || has_backtick || has_block_comment)) {
+    // Pass 5: Obfuscated DOM/JS vectors, Angular/Vue sandbox escapes, and standalone JS sinks.
+    if (!confirmed &&
+        (has_bracket || has_backtick || has_block_comment || has_js_sink_char)) {
       scanObfuscatedJsDom(input, has_bracket, has_block_comment, has_backtick, verdict, score,
                           confirmed);
+    }
+
+    if (had_cdata_unwrap && confirmed) {
+      if (verdict.evasion_depth < 16) ++verdict.evasion_depth;
+      // Since `cdata_buf` is shorter than `orig_input_n`, all offsets/lengths are already <= orig_input_n.
+      (void)orig_input_n;
     }
 
     verdict.confidence = score;
@@ -469,6 +504,26 @@ private:
         // Keep reading a bit after `data:` to inspect MIME type.
         const std::string_view prefix(norm.data(), len);
         if (prefix == "javascript:" || prefix == "vbscript:") {
+          // Guard against plain natural-language titles like `JavaScript: Basics of JavaScript`
+          // when appearing as bare top-level prose (outside an HTML attribute/param context) with
+          // no obfuscation and no JS syntax metacharacters (`(`, `=`, `;`, `` ` ``, `/`, `%`, `\`,
+          // `'`, `"`, `{`, `[`).
+          if (base_offset == 0 && !had_ctrl_obfuscation && i + 2 < raw.size() &&
+              raw[i + 1] == ' ' && detail::isAsciiAlpha(raw[i + 2])) {
+            bool has_js_syntax = false;
+            const std::string_view after = raw.substr(i + 2);
+            for (char ac : after) {
+              if (ac == '(' || ac == ')' || ac == '=' || ac == ';' || ac == '`' || ac == '/' ||
+                  ac == '%' || ac == '\\' || ac == '\'' || ac == '"' || ac == '{' || ac == '}' ||
+                  ac == '[' || ac == ']' || ac == '<' || ac == '>' || ac == '$') {
+                has_js_syntax = true;
+                break;
+              }
+            }
+            if (!has_js_syntax) {
+              return false;
+            }
+          }
           const uint32_t off = base_offset + static_cast<uint32_t>(scheme_start_in_raw);
           const uint32_t span = static_cast<uint32_t>(i + 1 - scheme_start_in_raw);
           verdict.addFlag(kXssAstDangerousUri, off, span);
@@ -486,7 +541,8 @@ private:
 
     const std::string_view s(norm.data(), len);
     if (s.starts_with("data:text/html") || s.starts_with("data:image/svg+xml") ||
-        s.starts_with("data:application/xhtml")) {
+        s.starts_with("data:application/xhtml") ||
+        ((s.starts_with("data:,") || s.starts_with("data:text/css")) && checkDangerousCss(raw))) {
       const uint32_t off = base_offset + static_cast<uint32_t>(scheme_start_in_raw);
       const uint32_t span = static_cast<uint32_t>(raw.size() - scheme_start_in_raw);
       verdict.addFlag(kXssAstDangerousUri, off, span);
@@ -501,12 +557,19 @@ private:
 
   /**
    * Checks a CSS style attribute value or `<style>` block body after stripping CSS backslash
-   * escapes (`\j`, `@im\port`) and ASCII control bytes into a zero-alloc stack buffer.
+   * escapes (`\j`, `@im\port`), inline CSS block comments, and ASCII control bytes
+   * into a zero-alloc stack buffer.
    */
   [[nodiscard]] static bool checkDangerousCss(std::string_view css) noexcept {
     std::array<char, 256> norm{};
     size_t len = 0;
     for (size_t i = 0; i < css.size() && len < norm.size(); ++i) {
+      if (css[i] == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+        const size_t cend = css.find("*/", i + 2);
+        if (cend == std::string_view::npos) break;
+        i = cend + 1;
+        continue;
+      }
       const unsigned char u = static_cast<unsigned char>(css[i]);
       if (u < 0x20 || u == '\\') {
         continue;
@@ -552,7 +615,8 @@ private:
       verdict.tokens_consumed = steps;
 
       // HTML comments <!-- ... --> including WHATWG HTML5 13.2.5.42 abrupt empty comments
-      // `<!-->` and `<!--->` AND Server-Side Includes (SSI `<!--#exec`, `<!--#set`, `<!--#echo`).
+      // `<!-->` and `<!--->` AND Server-Side Includes (SSI `<!--#exec`, `<!--#set`, `<!--#echo`)
+      // AND IE conditional comments `<!--[if...]><script>...`.
       if (i + 3 < n && input[i + 1] == '!' && input[i + 2] == '-' && input[i + 3] == '-') {
         if (i + 4 < n && input[i + 4] == '>') {
           i = i + 4;
@@ -561,6 +625,14 @@ private:
         if (i + 5 < n && input[i + 4] == '-' && input[i + 5] == '>') {
           i = i + 5;
           continue;
+        }
+        if (i + 6 < n && input[i + 4] == '[' &&
+            detail::istartsWith(input.substr(i + 5), "if")) {
+          const size_t cond_end = input.find('>', i + 7);
+          if (cond_end != std::string_view::npos) {
+            i = cond_end;
+            continue;
+          }
         }
         if (i + 5 < n && input[i + 4] == '#') {
           const std::string_view ssi = input.substr(i + 5);
@@ -579,7 +651,8 @@ private:
         continue;
       }
 
-      // Closing tag `</script>` breakout
+      // Closing tag `</script>` breakout (followed by `<`, OR preceded by JS breakout `'}}` / `';`,
+      // OR legacy `</tag style=expression(...)>`)
       if (i + 1 < n && input[i + 1] == '/') {
         size_t tstart = i + 2;
         size_t tend = tstart;
@@ -588,14 +661,29 @@ private:
           ++tend;
         }
         const std::string_view close_tag = localTagName(input.substr(tstart, tend - tstart));
-        if (detail::iequals(close_tag, "script") || detail::iequals(close_tag, "textarea") ||
-            detail::iequals(close_tag, "title") || detail::iequals(close_tag, "style")) {
-          // Only flag closing tag if followed by another tag open `<`
-          if (input.find('<', tend) != std::string_view::npos) {
+        const bool is_rawtext_close =
+            detail::iequals(close_tag, "script") || detail::iequals(close_tag, "textarea") ||
+            detail::iequals(close_tag, "title") || detail::iequals(close_tag, "style");
+        const bool has_js_prefix_breakout =
+            detail::iequals(close_tag, "script") && i > 0 &&
+            (input[i - 1] == '}' || input[i - 1] == '\'' || input[i - 1] == '"' ||
+             input[i - 1] == ';' || input[i - 1] == ')');
+        if (is_rawtext_close &&
+            (input.find('<', tend) != std::string_view::npos || has_js_prefix_breakout)) {
+          verdict.dialect_mask |= kDialectHtml5;
+          verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(i),
+                          static_cast<uint32_t>(tend - i));
+          score = std::max<uint8_t>(score, 90);
+          confirmed = true;
+        } else if (tend < n && input[tend] != '>') {
+          const size_t cgt = input.find('>', tend);
+          const std::string_view close_attrs =
+              input.substr(tend, (cgt == std::string_view::npos ? n : cgt) - tend);
+          if (detail::icontains(close_attrs, "style=") && checkDangerousCss(close_attrs)) {
             verdict.dialect_mask |= kDialectHtml5;
-            verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(i),
-                            static_cast<uint32_t>(tend - i));
-            score = std::max<uint8_t>(score, 90);
+            verdict.addFlag(kXssAstMetaStyleVector, static_cast<uint32_t>(i),
+                            static_cast<uint32_t>(close_attrs.size() + (tend - i)));
+            score = std::max<uint8_t>(score, 92);
             confirmed = true;
           }
         }
@@ -660,6 +748,7 @@ private:
         std::string_view attr_val;
         size_t attr_val_start = p;
         bool has_equals = false;
+        bool attr_unclosed_quote = false;
         if (p < n && input[p] == '=') {
           has_equals = true;
           has_any_attr = true;
@@ -668,9 +757,13 @@ private:
           if (p < n && (input[p] == '"' || input[p] == '\'')) {
             const char q = input[p++];
             attr_val_start = p;
-            while (p < n && input[p] != q) ++p;
+            while (p < n && input[p] != q && input[p] != '\n' && input[p] != '\r') ++p;
             attr_val = input.substr(attr_val_start, p - attr_val_start);
-            if (p < n && input[p] == q) ++p;
+            if (p < n && input[p] == q) {
+              ++p;
+            } else {
+              attr_unclosed_quote = true;
+            }
           } else {
             attr_val_start = p;
             while (p < n && !detail::isAsciiSpace(input[p]) && input[p] != '>' && input[p] != '<') {
@@ -680,20 +773,50 @@ private:
           }
         }
 
+        // Consuming-tag rawtext breakout inside an attribute value:
+        // e.g. `<noembed><img title="</noembed><img src onerror=alert(1)>"></noembed>`
+        if (has_equals && attr_val.find("</") != std::string_view::npos &&
+            (detail::icontains(attr_val, "</noembed>") ||
+             detail::icontains(attr_val, "</noscript>") ||
+             detail::icontains(attr_val, "</style>") ||
+             detail::icontains(attr_val, "</xmp>") ||
+             detail::icontains(attr_val, "</textarea>") ||
+             detail::icontains(attr_val, "</noframes>") ||
+             detail::icontains(attr_val, "</title>")) &&
+            (detail::icontains(attr_val, "on") || detail::icontains(attr_val, "<script") ||
+             detail::icontains(attr_val, "javascript:"))) {
+          has_event_handler = true;
+          verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
+          verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(attr_val_start),
+                          static_cast<uint32_t>(attr_val.size()));
+        }
+
         // Event handler attribute: known DOM event (including quirky punctuation suffix like
-        // `onload!...=alert(1)`), OR any `on[a-z]+=` inside `<tag ...>` whose value invokes JS.
+        // `onload!...=alert(1)`), OR any `on[a-z]+=` inside `<tag ...>` whose value invokes JS,
+        // OR Vue/AngularJS executable directives (`v-html=`, `ng-focus=`, `@submit="alert(`, etc.).
         size_t alpha_len = 0;
         while (alpha_len < attr_name.size() && detail::isAsciiAlpha(attr_name[alpha_len])) {
           ++alpha_len;
         }
         const bool val_invokes_js = (attr_val.find('(') != std::string_view::npos ||
                                      attr_val.find('`') != std::string_view::npos);
+        const bool is_fw_directive =
+            has_equals && !attr_val.empty() &&
+            ((detail::iequals(attr_name, "v-html") &&
+              (detail::icontains(attr_val, "<img") || detail::icontains(attr_val, "<script") ||
+               detail::icontains(attr_val, "<svg") || detail::icontains(attr_val, "onerror"))) ||
+             ((detail::istartsWith(attr_name, "ng-") || detail::istartsWith(attr_name, "v-") ||
+               (!attr_name.empty() && (attr_name[0] == '@' || attr_name[0] == ':'))) &&
+              (containsJsExecutionSink(attr_val) ||
+               detail::icontains(attr_val, "$event.view.") ||
+               detail::icontains(attr_val, ".constructor("))));
         const bool is_ev =
             has_equals &&
             (isEventHandlerName(attr_name) ||
              (alpha_len >= 5 && alpha_len < attr_name.size() && val_invokes_js &&
               isEventHandlerName(attr_name.substr(0, alpha_len))) ||
-             (isOnAlphaEventCandidate(attr_name) && val_invokes_js));
+             (isOnAlphaEventCandidate(attr_name) && val_invokes_js) ||
+             is_fw_directive);
         if (is_ev) {
           has_event_handler = true;
           verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
@@ -705,12 +828,29 @@ private:
           }
         }
 
-        if (has_equals && isUriAttr(attr_name) && !attr_val.empty()) {
+        const bool is_dangling_uri_attr =
+            isUriAttr(attr_name) || detail::iequals(attr_name, "background") ||
+            detail::iequals(attr_name, "poster");
+        if (has_equals && is_dangling_uri_attr && !attr_val.empty()) {
           if (detail::iequals(attr_name, "srcdoc")) {
             has_srcdoc = true;
           }
           if (checkDangerousUri(attr_val, verdict, static_cast<uint32_t>(attr_val_start))) {
             has_dangerous_uri = true;
+          }
+          // Dangling-markup exfiltration: unclosed quote pointing to external `//...` / `http...`
+          // with `?`, or `<button ... formaction=...>` / `<isindex ... formaction=...>`.
+          if ((attr_unclosed_quote &&
+               (attr_val.starts_with("//") || detail::istartsWith(attr_val, "http://") ||
+                detail::istartsWith(attr_val, "https://")) &&
+               attr_val.find('?') != std::string_view::npos) ||
+              (detail::iequals(attr_name, "formaction") &&
+               (detail::iequals(tag_name, "button") || detail::iequals(tag_name, "input") ||
+                detail::iequals(tag_name, "isindex")))) {
+            has_dangerous_uri = true;
+            verdict.dialect_mask |= kDialectHtml5;
+            verdict.addFlag(kXssAstDangerousUri, static_cast<uint32_t>(attr_start),
+                            static_cast<uint32_t>(attr_name.size()));
           }
           if (detail::iequals(tag_name, "base") && detail::iequals(attr_name, "href")) {
             has_base_href = true;
@@ -764,7 +904,11 @@ private:
         score = std::max<uint8_t>(score, 88);
         confirmed = true;
       }
-      if (exec_tag && (tag_closed || (has_any_attr && p < n && input[p] == '<'))) {
+      const bool unclosed_script_pair =
+          detail::iequals(tag_name, "script") && p < n && input[p] == '<' &&
+          detail::istartsWith(input.substr(p), "</script");
+      if (exec_tag && (tag_closed || (has_any_attr && p < n && input[p] == '<') ||
+                       unclosed_script_pair)) {
         if (detail::iequals(tag_name, "script")) {
           verdict.dialect_mask |= kDialectHtml5 | kDialectJs;
           verdict.addFlag(kXssAstExecutableTag, static_cast<uint32_t>(i),
@@ -773,13 +917,15 @@ private:
           confirmed = true;
         } else if (detail::iequals(tag_name, "svg") || detail::iequals(tag_name, "math")) {
           // Only flag SVG/MathML when it carries an actual XSS vector (event handler, dangerous
-          // URI, <script>, <animate>/<set>/<foreignObject>). Benign icons like
-          // `<svg width="24" fill="none"><path .../></svg>` MUST remain PureData!
+          // URI, <script>, <animate>/<set>/<foreignObject>, or external `<use href="//`).
           const std::string_view tail = input.substr(i);
           const bool dangerous_svg_child =
               detail::icontains(tail, "<script") || detail::icontains(tail, "javascript:") ||
               detail::icontains(tail, "<animate") || detail::icontains(tail, "<set") ||
-              detail::icontains(tail, "<foreignobject");
+              detail::icontains(tail, "<foreignobject") ||
+              (detail::icontains(tail, "<use") &&
+               (detail::icontains(tail, "href=\"//") || detail::icontains(tail, "href='//") ||
+                detail::icontains(tail, "href=\"http") || detail::icontains(tail, "href=\"data:")));
           if (has_event_handler || has_dangerous_uri || dangerous_svg_child) {
             verdict.dialect_mask |= kDialectHtml5;
             verdict.addFlag(kXssAstSvgMathVector, static_cast<uint32_t>(i),
@@ -865,8 +1011,9 @@ private:
       if (!immediate_attr && !detail::isAsciiSpace(input[p]) && input[p] != '/') {
         continue;
       }
-      // Scan up to 4 injected attributes after the quote breakout
-      const int max_attrs = immediate_attr ? 1 : 4;
+      // Scan up to 4 injected attributes after the quote breakout (including decoy first attr
+      // like `a"Onx=() onMouseOver=prompt(1)>`).
+      constexpr int max_attrs = 4;
       for (int attr_idx = 0; attr_idx < max_attrs && p < n; ++attr_idx) {
         while (p < n && (detail::isAsciiSpace(input[p]) || input[p] == '/')) ++p;
         if (p >= n || !detail::isAsciiAlpha(input[p])) break;
@@ -993,8 +1140,9 @@ private:
 
   /**
    * Detect obfuscated DOM/JS XSS vectors with 0% FP on normal prose/JSON/C++:
-   * - Bracket-indexed DOM/global sinks (`window["alert"]`, `self["eval"]`, `document["cookie"]`,
-   *   `self["$"]["globalEval"]`) including inline block-comment evasion
+   * - Bracket-indexed DOM/global sinks (`window["alert"]`, `window['al'+'ert']`,
+   *   `top[8680439..toString(30)](1)`, `self["eval"]`, `document["cookie"]`,
+   *   `self["$"]["globalEval"]`) including inline block-comment & string-concat evasion
    * - Comment-obfuscated DOM access (`document` + block comment + `. cookie`)
    * - ES6 tagged template `.call` invocation (`[].sort.call`${alert}``, `Reflect.apply.call`...``)
    * - JSFuck array-coercion primitives (`(![]+[])`, `[+!+[]]`)
@@ -1002,6 +1150,28 @@ private:
   static void scanObfuscatedJsDom(std::string_view input, bool has_bracket, bool has_block_comment,
                                   bool has_backtick, SyntaxVerdict& verdict, uint8_t& score,
                                   bool& confirmed) noexcept {
+    // 0. AngularJS / Vue template sandbox escape (`{{...constructor('alert(1)')()}}`) and
+    //    standalone JS DOM execution (`eval(location.hash...)`, `eval(url.slice...)`,
+    //    `onload=function(){$.getScript(...)}`, `onload=x=>$.getScript(...)`, `$(location.hash)`).
+    if ((input.find("{{") != std::string_view::npos &&
+         detail::icontains(input, ".constructor(") &&
+         (detail::icontains(input, "alert(") || detail::icontains(input, "prompt(") ||
+          detail::icontains(input, "confirm(") || detail::icontains(input, "eval(") ||
+          input.find(")()") != std::string_view::npos)) ||
+        detail::icontains(input, "eval(location.") ||
+        detail::icontains(input, "eval(document.") ||
+        detail::icontains(input, "eval(url.") ||
+        detail::icontains(input, "$(location.hash)") ||
+        ((detail::icontains(input, "onload=") || detail::icontains(input, "onerror=")) &&
+         (detail::icontains(input, "function(") || input.find("=>") != std::string_view::npos) &&
+         (detail::icontains(input, "getscript") || containsJsExecutionSink(input)))) {
+      verdict.dialect_mask |= kDialectJs;
+      verdict.addFlag(kXssAstJsSink, 0, static_cast<uint32_t>(input.size()));
+      score = std::max<uint8_t>(score, 92);
+      confirmed = true;
+      return;
+    }
+
     // 1. JSFuck primitives (note AutoCanonicalize may turn `+` into `' '`)
     if (has_bracket &&
         (input.find("(![]+[])") != std::string_view::npos ||
@@ -1019,25 +1189,92 @@ private:
 
     if (!has_block_comment && !has_backtick &&
         !(has_bracket && (input.find('"') != std::string_view::npos ||
-                          input.find('\'') != std::string_view::npos))) {
+                          input.find('\'') != std::string_view::npos ||
+                          detail::icontains(input, "tostring(")))) {
       return;
     }
 
     std::array<char, 512> compact_buf;
     size_t clen = 0;
     bool stripped_comment = false;
+    bool folded_concat = false;
+    char in_quote = 0;
+    int bracket_depth = 0;
+    bool saw_ws = false;
     for (size_t i = 0; i < input.size() && clen < compact_buf.size(); ++i) {
-      if (input[i] == '/' && i + 1 < input.size() && input[i + 1] == '*') {
+      const char ch = input[i];
+      if (in_quote == 0 && ch == '/' && i + 1 < input.size() && input[i + 1] == '*') {
         const size_t close = input.find("*/", i + 2);
         stripped_comment = true;
         if (close == std::string_view::npos) break;
         i = close + 1;
         continue;
       }
-      if (detail::isAsciiSpace(input[i])) {
+      if (in_quote == 0 && detail::isAsciiSpace(ch)) {
+        saw_ws = true;
         continue;
       }
-      compact_buf[clen++] = detail::toLowerAscii(input[i]);
+      if (in_quote != 0) {
+        // Inside `[`...`]`, strip JS `${` and nested `` ` `` / `}` template interpolation
+        // wrappers so `self[`${`a`}lert`]` folds cleanly to `self['alert']`.
+        if (in_quote == '`' && ch == '$' && i + 1 < input.size() && input[i + 1] == '{') {
+          size_t j = i + 2;
+          while (j < input.size() && input[j] != '}' && clen < compact_buf.size()) {
+            const char ic = input[j++];
+            if (ic != '`' && ic != '\'' && ic != '"' && ic != '+' && !detail::isAsciiSpace(ic)) {
+              compact_buf[clen++] = detail::toLowerAscii(ic);
+            }
+          }
+          if (j < input.size() && input[j] == '}') {
+            folded_concat = true;
+            i = j;
+            continue;
+          }
+        }
+        if (ch == '\\' && i + 1 < input.size()) {
+          compact_buf[clen++] = detail::toLowerAscii(input[++i]);
+          folded_concat = true;
+          continue;
+        }
+        if (ch == in_quote) {
+          in_quote = 0;
+          compact_buf[clen++] = '\'';
+          saw_ws = false;
+          continue;
+        }
+        compact_buf[clen++] = detail::toLowerAscii(ch);
+        saw_ws = false;
+        continue;
+      }
+      // Track bracket depth and ONLY fold string quotes inside `[...]` so leading string-breakout
+      // quotes like `';window['ale'+'rt']...` or `'-window['a'+'lert'](1)-'` never invert parity.
+      if (bracket_depth > 0 && (ch == '\'' || ch == '"' || ch == '`')) {
+        // Fold adjacent string concatenation `'al'+'ert'`, `` `a`+'lert' ``, or `['al' 'ert']`.
+        if (clen >= 2 && compact_buf[clen - 1] == '+' && compact_buf[clen - 2] == '\'') {
+          clen -= 2;
+          in_quote = ch;
+          folded_concat = true;
+          saw_ws = false;
+          continue;
+        }
+        if (saw_ws && clen >= 1 && compact_buf[clen - 1] == '\'') {
+          clen -= 1;
+          in_quote = ch;
+          folded_concat = true;
+          saw_ws = false;
+          continue;
+        }
+        in_quote = ch;
+        saw_ws = false;
+        compact_buf[clen++] = '\'';
+        continue;
+      } else if (ch == '[') {
+        ++bracket_depth;
+      } else if (ch == ']' && bracket_depth > 0) {
+        --bracket_depth;
+      }
+      saw_ws = false;
+      compact_buf[clen++] = detail::toLowerAscii(ch);
     }
     const std::string_view compact(compact_buf.data(), clen);
 
@@ -1056,8 +1293,8 @@ private:
     }
 
     // 3. Structural bracket-indexed DOM / global execution sinks:
-    //    `<global_obj>["<sink>"]` or `(<global_obj>)['<sink>']` (e.g. `window["alert"]`,
-    //    `self["eval"]`, `parent["confirm"]`, `(document)['cookie']`, `self["$"]["globalEval"]`)
+    //    `<global_obj>["<sink>"]`, `window['al'+'ert'](1)`, `top[8680439..toString(30)](1)`,
+    //    `self["eval"]`, `this['ale'+'rt']`, `(document)['cookie']`, `self["$"]["globalEval"]`
     if (has_bracket) {
       bool bracket_sink =
           compact.find("[\"globaleval\"]") != std::string_view::npos ||
@@ -1065,22 +1302,6 @@ private:
       for (size_t bp = 0; !bracket_sink && (bp = compact.find('[', bp)) != std::string_view::npos;
            ++bp) {
         if (bp == 0 || bp + 4 >= compact.size()) continue;
-        const char q = compact[bp + 1];
-        if (q != '"' && q != '\'') continue;
-        const size_t qend = compact.find(q, bp + 2);
-        if (qend == std::string_view::npos || qend + 1 >= compact.size() ||
-            compact[qend + 1] != ']') {
-          continue;
-        }
-        const std::string_view prop = compact.substr(bp + 2, qend - (bp + 2));
-        const bool is_exec_prop =
-            prop == "alert" || prop == "confirm" || prop == "prompt" || prop == "eval" ||
-            prop == "function" || prop == "settimeout" || prop == "setinterval" ||
-            prop == "execscript" || prop == "globaleval";
-        const bool is_doc_prop =
-            prop == "cookie" || prop == "domain" || prop == "write" || prop == "writeln" ||
-            prop == "location";
-        if (!is_exec_prop && !is_doc_prop) continue;
 
         // Extract preceding object identifier (unwrapping optional enclosing `(...)`).
         size_t oend = bp;
@@ -1089,16 +1310,43 @@ private:
         while (ostart > 0 && detail::isAsciiAlpha(compact[ostart - 1])) --ostart;
         const std::string_view obj = compact.substr(ostart, oend - ostart);
         const bool is_global = obj == "window" || obj == "self" || obj == "top" ||
-                               obj == "parent" || obj == "frames" || obj == "globalthis";
-        if ((is_global && (is_exec_prop || prop == "location")) ||
-            (obj == "document" && is_doc_prop)) {
-          bracket_sink = true;
+                               obj == "parent" || obj == "frames" || obj == "globalthis" ||
+                               obj == "this";
+
+        const char q = compact[bp + 1];
+        if (q == '"' || q == '\'') {
+          const size_t qend = compact.find(q, bp + 2);
+          if (qend != std::string_view::npos && qend + 1 < compact.size() &&
+              compact[qend + 1] == ']') {
+            const std::string_view prop = compact.substr(bp + 2, qend - (bp + 2));
+            const bool is_exec_prop =
+                prop == "alert" || prop == "confirm" || prop == "prompt" || prop == "eval" ||
+                prop == "function" || prop == "settimeout" || prop == "setinterval" ||
+                prop == "execscript" || prop == "globaleval";
+            const bool is_doc_prop =
+                prop == "cookie" || prop == "domain" || prop == "write" || prop == "writeln" ||
+                prop == "location";
+            if ((is_global && (is_exec_prop || prop == "location")) ||
+                (obj == "document" && is_doc_prop)) {
+              bracket_sink = true;
+            }
+          }
+        } else if (is_global) {
+          // Radix `.toString(base)` obfuscated global call: `top[8680439..toString(30)](1)`
+          const size_t rb = compact.find(']', bp + 1);
+          if (rb != std::string_view::npos && rb + 1 < compact.size() && compact[rb + 1] == '(' &&
+              compact.substr(bp + 1, rb - (bp + 1)).find(".tostring(") != std::string_view::npos) {
+            bracket_sink = true;
+            folded_concat = true;
+          }
         }
       }
       if (bracket_sink) {
         verdict.dialect_mask |= kDialectJs;
         verdict.addFlag(kXssAstJsSink, 0, static_cast<uint32_t>(input.size()));
-        if (stripped_comment && verdict.evasion_depth < 16) ++verdict.evasion_depth;
+        if ((stripped_comment || folded_concat) && verdict.evasion_depth < 16) {
+          ++verdict.evasion_depth;
+        }
         score = std::max<uint8_t>(score, 92);
         confirmed = true;
         return;

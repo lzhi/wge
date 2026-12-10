@@ -1,0 +1,30 @@
+{
+  "dlp_benchmark": {
+    "total_samples": 20000,
+    "positive_samples": 10000,
+    "hard_negative_samples": 10000,
+    "tp": 10000,
+    "fn": 0,
+    "fp": 0,
+    "tn": 10000,
+    "recall_tpr": 1.0000,
+    "hard_negative_fpr": 0.0000,
+    "reversible_leak_failures": 0,
+    "reversible_restore_failures": 0,
+    "p50_us": 0.2980,
+    "p99_us": 1.9090
+  },
+  "db_full_sql_benchmark": {
+    "total_samples": 4000,
+    "malicious_samples": 2000,
+    "legitimate_oltp_bi_samples": 2000,
+    "tp": 2000,
+    "fn": 0,
+    "fp": 0,
+    "tn": 2000,
+    "recall_tpr": 1.0000,
+    "legitimate_fpr": 0.0000,
+    "p50_us": 0.8170,
+    "p99_us": 2.9210
+  }
+}
