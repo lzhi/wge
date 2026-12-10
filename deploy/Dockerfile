@@ -8,16 +8,23 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake ninja-build pkg-config git curl zip unzip tar \
     ca-certificates openjdk-17-jre-headless ragel flex bison autoconf automake \
-    libtool libhyperscan-dev libxml2-dev python3 \
+    libtool nasm libhyperscan-dev libxml2-dev libyajl-dev liblzma-dev \
+    libcurl4-openssl-dev libpcre3-dev python3 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install ANTLR 4.13.2 jar & vcpkg toolchain
 RUN curl -fsSL https://www.antlr.org/download/antlr-4.13.2-complete.jar \
     -o /usr/local/lib/antlr-4.13.2-complete.jar
+ENV CLASSPATH=".:/usr/local/lib/antlr-4.13.2-complete.jar"
 
-ENV VCPKG_ROOT=/opt/vcpkg
-RUN git clone --depth=1 https://github.com/microsoft/vcpkg.git "${VCPKG_ROOT}" \
-    && "${VCPKG_ROOT}/bootstrap-vcpkg.sh" -disableMetrics
+ENV VCPKG_ROOT=/opt/vcpkg \
+    VCPKG_DEFAULT_TRIPLET=x64-linux \
+    VCPKG_OVERLAY_PORTS=/opt/vcpkg-overlay-ports
+RUN git clone --depth=1 https://github.com/stone-rhino/vcpkg.git "${VCPKG_ROOT}" \
+    && "${VCPKG_ROOT}/bootstrap-vcpkg.sh" -disableMetrics \
+    && mkdir -p "${VCPKG_OVERLAY_PORTS}/hyperscan" \
+    && printf '{\n  "name": "hyperscan",\n  "version": "5.4.2",\n  "port-version": 1,\n  "description": "System libhyperscan-dev wrapper",\n  "dependencies": ["boost-property-tree", "boost-algorithm"]\n}\n' > "${VCPKG_OVERLAY_PORTS}/hyperscan/vcpkg.json" \
+    && printf 'set(VCPKG_POLICY_EMPTY_PACKAGE enabled)\nfile(MAKE_DIRECTORY "${CURRENT_PACKAGES_DIR}/include/hs")\nfile(COPY "/usr/include/hs/" DESTINATION "${CURRENT_PACKAGES_DIR}/include/hs")\nfile(MAKE_DIRECTORY "${CURRENT_PACKAGES_DIR}/lib/pkgconfig")\nfile(COPY "/usr/lib/x86_64-linux-gnu/libhs.a" "/usr/lib/x86_64-linux-gnu/libhs_runtime.a" DESTINATION "${CURRENT_PACKAGES_DIR}/lib")\nfile(COPY "/usr/lib/x86_64-linux-gnu/pkgconfig/libhs.pc" DESTINATION "${CURRENT_PACKAGES_DIR}/lib/pkgconfig")\nvcpkg_install_copyright(FILE_LIST "/usr/share/doc/libhyperscan-dev/copyright")\n' > "${VCPKG_OVERLAY_PORTS}/hyperscan/portfile.cmake"
 
 WORKDIR /src/wge
 COPY . .
@@ -25,6 +32,7 @@ COPY . .
 RUN cmake -B build/release -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+    -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}" \
     -DWGE_BUILD_TOOLS=ON \
     && cmake --build build/release -j"$(nproc)" --target wge_gateway wge_explain_cli dlp_dbsql_bench
 

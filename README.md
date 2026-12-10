@@ -23,7 +23,7 @@ This repository unifies core throughput optimizations, 11-language zero-alloc AS
 - **Production C++23 Gateway, L3 Control-Plane Pipeline & Containerized SOC Stack**: First-class CMake `wge_gateway` (`/v1/inspect`, Envoy `/envoy/ext_proc`, `/v1/reload` zero-downtime RCU hot-reload with atomic rollback, `/metrics`), 5-stage `tools/l3_control_plane/pipeline.py`, `122`-signal Explain ABI v1 SOC UI (`tools/soc_platform/`), and `deploy/docker-compose.yml` + `deploy/start_live_stack.sh`.
 - **Full Verification**: **`521/521` GTests** in both Release and **100% unfiltered ASan+UBSan+LSan**, **500k fuzz iterations**, **23,222-sample external unseen cold suite**, and **10/10 live stack smoke & concurrency gates**.
 
-> Architecture, status & go-live docs: [Project Status & Production Go-Live Report](docs/PROJECT_STATUS_AND_ROADMAP.md) | [Optimization & Benchmark Summary](docs/architecture/OPTIMIZATION_SUMMARY.md) | [Tri-Engine Blueprint](docs/architecture/tri_engine_blueprint.md) | [Explainability Raw ABI v1](docs/architecture/explainability_raw_abi.md) | [Visualization Integration Kit](docs/explainability_integration_kit/INTEGRATION_GUIDE.md)
+> Architecture, handover & go-live docs: **[Engineering Handover Guide](docs/ENGINEERING_HANDOVER_GUIDE.md)** | [Project Status & Production Go-Live Report](docs/PROJECT_STATUS_AND_ROADMAP.md) | [Optimization & Benchmark Summary](docs/architecture/OPTIMIZATION_SUMMARY.md) | [Tri-Engine Blueprint](docs/architecture/tri_engine_blueprint.md) | [Explainability Raw ABI v1](docs/architecture/explainability_raw_abi.md) | [Visualization Integration Kit](docs/explainability_integration_kit/INTEGRATION_GUIDE.md)
 
 ## Performance Comparison
 CPU: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz   2.90 GHz  

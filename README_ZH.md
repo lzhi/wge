@@ -23,7 +23,7 @@ WGE 是一个基于 C++ 的高性能 Web 应用防火墙（WAF）库。它已成
 - **C++23 生产安全网关、L3 闭环治理与 SOC 可解释平台**：一等 CMake 构建 `wge_gateway`（支持 `/v1/inspect`、Envoy `/envoy/ext_proc`、`/v1/reload` 零停机 RCU 热更新与非法规则原子回滚、Prometheus `/metrics`）、五阶段自动化治理 `tools/l3_control_plane/pipeline.py`、`122` 信号 Explain ABI v1 与 `deploy/docker-compose.yml` 一键上线栈。
 - **全量工程验证**：Release 与 **100% 无过滤 ASan+UBSan+LSan `521/521` GTest**、**50 万次结构化 Fuzz**、**23,222 外部冷测语料** 与 **10 项在线全栈冒烟压测** 100% 通过。
 
-> 架构、状态与上线文档：[项目进度与生产上线总表](docs/PROJECT_STATUS_AND_ROADMAP.md) | [全栈优化与基准汇总](docs/architecture/OPTIMIZATION_SUMMARY.md) | [三引擎工程蓝图](docs/architecture/tri_engine_blueprint.md) | [可解释性原始 ABI 设计](docs/architecture/explainability_raw_abi.md) | [下游可视化接入套件](docs/explainability_integration_kit/INTEGRATION_GUIDE.md)
+> 架构、交接与上线文档：**[全量工程交接手册](docs/ENGINEERING_HANDOVER_GUIDE.md)** | [项目进度与生产上线总表](docs/PROJECT_STATUS_AND_ROADMAP.md) | [全栈优化与基准汇总](docs/architecture/OPTIMIZATION_SUMMARY.md) | [三引擎工程蓝图](docs/architecture/tri_engine_blueprint.md) | [可解释性原始 ABI 设计](docs/architecture/explainability_raw_abi.md) | [下游可视化接入套件](docs/explainability_integration_kit/INTEGRATION_GUIDE.md)
 
 ## 性能对比
 处理器: Intel(R) Core(TM) i5-10400 CPU @ 2.90GHz   2.90 GHz  
